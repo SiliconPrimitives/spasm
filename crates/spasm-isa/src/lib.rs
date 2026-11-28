@@ -1,5 +1,9 @@
 pub mod rdna4;
 
+pub use rdna4::{
+    Scope, SmemOp, Sop1Op, Sop2Op, SopcOp, SoppOp, Src, VdsOp, VglobalOp, Vop1Op, Vop2Op, Vop3Op,
+    VopcOp, WmmaOp,
+};
 use std::fmt;
 
 /// Target GPU architectures supported by `spasm-isa`.
@@ -24,28 +28,6 @@ impl Arch {
     }
 }
 
-/// RDNA4 (GFX12) memory synchronization scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Scope {
-    Cu = 0,
-    Se = 1,
-    Dev = 2,
-    Sys = 3,
-}
-
-impl Scope {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Cu),
-            1 => Some(Self::Se),
-            2 => Some(Self::Dev),
-            3 => Some(Self::Sys),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum IsaError {
     UnsupportedArch(u32),
@@ -65,24 +47,82 @@ impl fmt::Display for IsaError {
 
 impl std::error::Error for IsaError {}
 
-/// Flat bytecode instruction representation.
+/// Flat bytecode IR operations (architecture-native ops + symbolic labels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
-    Rdna4SNop(u16),
-    Rdna4SEndpgm,
-    Rdna4SWaitKmcnt(u16),
-    Rdna4SWaitStorecnt(u16),
-    Rdna4SLoadB64 {
+    Label(u32),
+    Rdna4Sopp {
+        op: SoppOp,
+        simm16: u16,
+    },
+    Rdna4Branch {
+        op: SoppOp,
+        label: u32,
+    },
+    Rdna4Sop1 {
+        op: Sop1Op,
         sdst: u8,
+        ssrc0: Src,
+    },
+    Rdna4Sop2 {
+        op: Sop2Op,
+        sdst: u8,
+        ssrc0: Src,
+        ssrc1: Src,
+    },
+    Rdna4Sopc {
+        op: SopcOp,
+        ssrc0: Src,
+        ssrc1: Src,
+    },
+    Rdna4Smem {
+        op: SmemOp,
+        sdata: u8,
         sbase: u8,
         offset: i32,
         scope: Scope,
     },
-    Rdna4VMovB32Imm {
+    Rdna4Vop1 {
+        op: Vop1Op,
         vdst: u8,
-        imm: u32,
+        src0: Src,
     },
-    Rdna4GlobalStoreB32 {
+    Rdna4Vop2 {
+        op: Vop2Op,
+        vdst: u8,
+        src0: Src,
+        vsrc1: u8,
+    },
+    Rdna4Vopc {
+        op: VopcOp,
+        src0: Src,
+        vsrc1: u8,
+    },
+    Rdna4Vop3 {
+        op: Vop3Op,
+        vdst: u8,
+        sdst: u8,
+        src0: Src,
+        src1: Src,
+        src2: Option<Src>,
+    },
+    Rdna4Wmma {
+        op: WmmaOp,
+        vdst: u8,
+        vsrc0: u8,
+        vsrc1: u8,
+        vsrc2: u8,
+    },
+    Rdna4Vds {
+        op: VdsOp,
+        vdst: u8,
+        vaddr: u8,
+        vdata: u8,
+        offset: u16,
+    },
+    Rdna4Vglobal {
+        op: VglobalOp,
+        vdst: u8,
         vaddr: u8,
         vsrc: u8,
         saddr: u8,
@@ -92,20 +132,30 @@ pub enum Op {
 }
 
 const BYTECODE_MAGIC: [u8; 4] = *b"SPMB";
-const BYTECODE_VERSION: u16 = 1;
+const BYTECODE_VERSION: u16 = 2;
 
-const TAG_RDNA4_S_NOP: u8 = 0x01;
-const TAG_RDNA4_S_ENDPGM: u8 = 0x02;
-const TAG_RDNA4_S_WAIT_KMCNT: u8 = 0x03;
-const TAG_RDNA4_S_WAIT_STORECNT: u8 = 0x04;
-const TAG_RDNA4_S_LOAD_B64: u8 = 0x05;
-const TAG_RDNA4_V_MOV_B32_IMM: u8 = 0x06;
-const TAG_RDNA4_GLOBAL_STORE_B32: u8 = 0x07;
+const TAG_LABEL: u8 = 0x01;
+const TAG_RDNA4_SOPP: u8 = 0x10;
+const TAG_RDNA4_BRANCH: u8 = 0x11;
+const TAG_RDNA4_SOP1: u8 = 0x12;
+const TAG_RDNA4_SOP2: u8 = 0x13;
+const TAG_RDNA4_SOPC: u8 = 0x14;
+const TAG_RDNA4_SMEM: u8 = 0x15;
+const TAG_RDNA4_VOP1: u8 = 0x16;
+const TAG_RDNA4_VOP2: u8 = 0x17;
+const TAG_RDNA4_VOPC: u8 = 0x18;
+const TAG_RDNA4_VOP3: u8 = 0x19;
+const TAG_RDNA4_WMMA: u8 = 0x1A;
+const TAG_RDNA4_VDS: u8 = 0x1B;
+const TAG_RDNA4_VGLOBAL: u8 = 0x1C;
 
 /// Programmatic kernel builder emitting a flat instruction stream into bytecode.
 #[derive(Debug, Clone)]
 pub struct Builder {
     arch: Arch,
+    lds_bytes: u32,
+    kernarg_size: u32,
+    next_label: u32,
     ops: Vec<Op>,
 }
 
@@ -113,12 +163,37 @@ impl Builder {
     pub fn new(arch: Arch) -> Self {
         Self {
             arch,
+            lds_bytes: 0,
+            kernarg_size: 0,
+            next_label: 0,
             ops: Vec::new(),
         }
     }
 
     pub fn arch(&self) -> Arch {
         self.arch
+    }
+
+    pub fn set_lds_bytes(&mut self, bytes: u32) {
+        self.lds_bytes = bytes;
+    }
+
+    pub fn set_kernarg_size(&mut self, bytes: u32) {
+        self.kernarg_size = bytes;
+    }
+
+    pub fn create_label(&mut self) -> u32 {
+        let id = self.next_label;
+        self.next_label += 1;
+        id
+    }
+
+    pub fn bind_label(&mut self, label: u32) -> Result<(), IsaError> {
+        if label >= self.next_label {
+            return Err(IsaError::InvalidInstruction("unknown label id"));
+        }
+        self.ops.push(Op::Label(label));
+        Ok(())
     }
 
     fn require_rdna4(&self) -> Result<(), IsaError> {
@@ -130,50 +205,81 @@ impl Builder {
         Ok(())
     }
 
-    pub fn emit_rdna4_s_nop(&mut self, simm16: u16) -> Result<(), IsaError> {
+    pub fn emit_rdna4_sopp(&mut self, op: SoppOp, simm16: u16) -> Result<(), IsaError> {
         self.require_rdna4()?;
-        self.ops.push(Op::Rdna4SNop(simm16));
+        self.ops.push(Op::Rdna4Sopp { op, simm16 });
         Ok(())
     }
 
-    pub fn emit_rdna4_s_endpgm(&mut self) -> Result<(), IsaError> {
+    pub fn emit_rdna4_branch(&mut self, op: SoppOp, label: u32) -> Result<(), IsaError> {
         self.require_rdna4()?;
-        self.ops.push(Op::Rdna4SEndpgm);
+        if label >= self.next_label {
+            return Err(IsaError::InvalidInstruction("unknown branch target label"));
+        }
+        self.ops.push(Op::Rdna4Branch { op, label });
         Ok(())
     }
 
-    pub fn emit_rdna4_s_wait_kmcnt(&mut self, cnt: u16) -> Result<(), IsaError> {
+    pub fn emit_rdna4_sop1(&mut self, op: Sop1Op, sdst: u8, ssrc0: Src) -> Result<(), IsaError> {
         self.require_rdna4()?;
-        self.ops.push(Op::Rdna4SWaitKmcnt(cnt));
+        if ssrc0.encode_8bit_scalar().is_none() {
+            return Err(IsaError::InvalidInstruction("SOP1 source cannot be a VGPR"));
+        }
+        self.ops.push(Op::Rdna4Sop1 { op, sdst, ssrc0 });
         Ok(())
     }
 
-    pub fn emit_rdna4_s_wait_storecnt(&mut self, cnt: u16) -> Result<(), IsaError> {
-        self.require_rdna4()?;
-        self.ops.push(Op::Rdna4SWaitStorecnt(cnt));
-        Ok(())
-    }
-
-    /// `s_load_b64 s[sdst:sdst+1], s[sbase:sbase+1], offset` (both SGPR pairs must be even).
-    pub fn emit_rdna4_s_load_b64(
+    pub fn emit_rdna4_sop2(
         &mut self,
+        op: Sop2Op,
         sdst: u8,
+        ssrc0: Src,
+        ssrc1: Src,
+    ) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        if ssrc0.encode_8bit_scalar().is_none() || ssrc1.encode_8bit_scalar().is_none() {
+            return Err(IsaError::InvalidInstruction("SOP2 source cannot be a VGPR"));
+        }
+        self.ops.push(Op::Rdna4Sop2 {
+            op,
+            sdst,
+            ssrc0,
+            ssrc1,
+        });
+        Ok(())
+    }
+
+    pub fn emit_rdna4_sopc(&mut self, op: SopcOp, ssrc0: Src, ssrc1: Src) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        if ssrc0.encode_8bit_scalar().is_none() || ssrc1.encode_8bit_scalar().is_none() {
+            return Err(IsaError::InvalidInstruction("SOPC source cannot be a VGPR"));
+        }
+        self.ops.push(Op::Rdna4Sopc { op, ssrc0, ssrc1 });
+        Ok(())
+    }
+
+    pub fn emit_rdna4_smem(
+        &mut self,
+        op: SmemOp,
+        sdata: u8,
         sbase: u8,
         offset: i32,
         scope: Scope,
     ) -> Result<(), IsaError> {
         self.require_rdna4()?;
-        if sdst > 104 || (sdst & 1) != 0 {
-            return Err(IsaError::InvalidInstruction("sdst must be an even SGPR <= 104"));
-        }
         if sbase > 104 || (sbase & 1) != 0 {
-            return Err(IsaError::InvalidInstruction("sbase must be an even SGPR <= 104"));
+            return Err(IsaError::InvalidInstruction(
+                "sbase must be an even SGPR <= 104",
+            ));
         }
         if !(-(1 << 23)..(1 << 23)).contains(&offset) {
-            return Err(IsaError::InvalidInstruction("offset out of 24-bit signed range"));
+            return Err(IsaError::InvalidInstruction(
+                "SMEM offset out of 24-bit signed range",
+            ));
         }
-        self.ops.push(Op::Rdna4SLoadB64 {
-            sdst,
+        self.ops.push(Op::Rdna4Smem {
+            op,
+            sdata,
             sbase,
             offset,
             scope,
@@ -181,16 +287,99 @@ impl Builder {
         Ok(())
     }
 
-    /// `v_mov_b32_e32 vdst, imm` (uses inline constant if representable, else 32-bit literal).
-    pub fn emit_rdna4_v_mov_b32_imm(&mut self, vdst: u8, imm: u32) -> Result<(), IsaError> {
+    pub fn emit_rdna4_vop1(&mut self, op: Vop1Op, vdst: u8, src0: Src) -> Result<(), IsaError> {
         self.require_rdna4()?;
-        self.ops.push(Op::Rdna4VMovB32Imm { vdst, imm });
+        self.ops.push(Op::Rdna4Vop1 { op, vdst, src0 });
         Ok(())
     }
 
-    /// `global_store_b32 vaddr, vsrc, s[saddr:saddr+1] offset:offset` (`saddr = 0x7C` for `off`).
-    pub fn emit_rdna4_global_store_b32(
+    pub fn emit_rdna4_vop2(
         &mut self,
+        op: Vop2Op,
+        vdst: u8,
+        src0: Src,
+        vsrc1: u8,
+    ) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        self.ops.push(Op::Rdna4Vop2 {
+            op,
+            vdst,
+            src0,
+            vsrc1,
+        });
+        Ok(())
+    }
+
+    pub fn emit_rdna4_vopc(&mut self, op: VopcOp, src0: Src, vsrc1: u8) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        self.ops.push(Op::Rdna4Vopc { op, src0, vsrc1 });
+        Ok(())
+    }
+
+    pub fn emit_rdna4_vop3(
+        &mut self,
+        op: Vop3Op,
+        vdst: u8,
+        sdst: u8,
+        src0: Src,
+        src1: Src,
+        src2: Option<Src>,
+    ) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        self.ops.push(Op::Rdna4Vop3 {
+            op,
+            vdst,
+            sdst,
+            src0,
+            src1,
+            src2,
+        });
+        Ok(())
+    }
+
+    pub fn emit_rdna4_wmma(
+        &mut self,
+        op: WmmaOp,
+        vdst: u8,
+        vsrc0: u8,
+        vsrc1: u8,
+        vsrc2: u8,
+    ) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        self.ops.push(Op::Rdna4Wmma {
+            op,
+            vdst,
+            vsrc0,
+            vsrc1,
+            vsrc2,
+        });
+        Ok(())
+    }
+
+    pub fn emit_rdna4_vds(
+        &mut self,
+        op: VdsOp,
+        vdst: u8,
+        vaddr: u8,
+        vdata: u8,
+        offset: u16,
+    ) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        self.ops.push(Op::Rdna4Vds {
+            op,
+            vdst,
+            vaddr,
+            vdata,
+            offset,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_rdna4_vglobal(
+        &mut self,
+        op: VglobalOp,
+        vdst: u8,
         vaddr: u8,
         vsrc: u8,
         saddr: u8,
@@ -204,9 +393,13 @@ impl Builder {
             ));
         }
         if !(-(1 << 23)..(1 << 23)).contains(&offset) {
-            return Err(IsaError::InvalidInstruction("offset out of 24-bit signed range"));
+            return Err(IsaError::InvalidInstruction(
+                "VGLOBAL offset out of 24-bit signed range",
+            ));
         }
-        self.ops.push(Op::Rdna4GlobalStoreB32 {
+        self.ops.push(Op::Rdna4Vglobal {
+            op,
+            vdst,
             vaddr,
             vsrc,
             saddr,
@@ -218,55 +411,155 @@ impl Builder {
 
     /// Serialize the instruction stream into flat `spasm` bytecode.
     pub fn finalize(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + self.ops.len() * 8);
+        let mut out = Vec::with_capacity(24 + self.ops.len() * 10);
         out.extend_from_slice(&BYTECODE_MAGIC);
         out.extend_from_slice(&BYTECODE_VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
         out.extend_from_slice(&(self.arch as u32).to_le_bytes());
+        out.extend_from_slice(&self.lds_bytes.to_le_bytes());
+        out.extend_from_slice(&self.kernarg_size.to_le_bytes());
         out.extend_from_slice(&(self.ops.len() as u32).to_le_bytes());
 
         for &op in &self.ops {
             match op {
-                Op::Rdna4SNop(imm) => {
-                    out.push(TAG_RDNA4_S_NOP);
-                    out.extend_from_slice(&imm.to_le_bytes());
+                Op::Label(id) => {
+                    out.push(TAG_LABEL);
+                    out.extend_from_slice(&id.to_le_bytes());
                 }
-                Op::Rdna4SEndpgm => {
-                    out.push(TAG_RDNA4_S_ENDPGM);
+                Op::Rdna4Sopp { op, simm16 } => {
+                    out.push(TAG_RDNA4_SOPP);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.extend_from_slice(&simm16.to_le_bytes());
                 }
-                Op::Rdna4SWaitKmcnt(cnt) => {
-                    out.push(TAG_RDNA4_S_WAIT_KMCNT);
-                    out.extend_from_slice(&cnt.to_le_bytes());
+                Op::Rdna4Branch { op, label } => {
+                    out.push(TAG_RDNA4_BRANCH);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.extend_from_slice(&label.to_le_bytes());
                 }
-                Op::Rdna4SWaitStorecnt(cnt) => {
-                    out.push(TAG_RDNA4_S_WAIT_STORECNT);
-                    out.extend_from_slice(&cnt.to_le_bytes());
+                Op::Rdna4Sop1 { op, sdst, ssrc0 } => {
+                    out.push(TAG_RDNA4_SOP1);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(sdst);
+                    write_src(&mut out, ssrc0);
                 }
-                Op::Rdna4SLoadB64 {
+                Op::Rdna4Sop2 {
+                    op,
                     sdst,
+                    ssrc0,
+                    ssrc1,
+                } => {
+                    out.push(TAG_RDNA4_SOP2);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(sdst);
+                    write_src(&mut out, ssrc0);
+                    write_src(&mut out, ssrc1);
+                }
+                Op::Rdna4Sopc { op, ssrc0, ssrc1 } => {
+                    out.push(TAG_RDNA4_SOPC);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    write_src(&mut out, ssrc0);
+                    write_src(&mut out, ssrc1);
+                }
+                Op::Rdna4Smem {
+                    op,
+                    sdata,
                     sbase,
                     offset,
                     scope,
                 } => {
-                    out.push(TAG_RDNA4_S_LOAD_B64);
-                    out.push(sdst);
+                    out.push(TAG_RDNA4_SMEM);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(sdata);
                     out.push(sbase);
                     out.push(scope as u8);
                     out.extend_from_slice(&offset.to_le_bytes());
                 }
-                Op::Rdna4VMovB32Imm { vdst, imm } => {
-                    out.push(TAG_RDNA4_V_MOV_B32_IMM);
+                Op::Rdna4Vop1 { op, vdst, src0 } => {
+                    out.push(TAG_RDNA4_VOP1);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
                     out.push(vdst);
-                    out.extend_from_slice(&imm.to_le_bytes());
+                    write_src(&mut out, src0);
                 }
-                Op::Rdna4GlobalStoreB32 {
+                Op::Rdna4Vop2 {
+                    op,
+                    vdst,
+                    src0,
+                    vsrc1,
+                } => {
+                    out.push(TAG_RDNA4_VOP2);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(vdst);
+                    out.push(vsrc1);
+                    write_src(&mut out, src0);
+                }
+                Op::Rdna4Vopc { op, src0, vsrc1 } => {
+                    out.push(TAG_RDNA4_VOPC);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(vsrc1);
+                    write_src(&mut out, src0);
+                }
+                Op::Rdna4Vop3 {
+                    op,
+                    vdst,
+                    sdst,
+                    src0,
+                    src1,
+                    src2,
+                } => {
+                    out.push(TAG_RDNA4_VOP3);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(vdst);
+                    out.push(sdst);
+                    write_src(&mut out, src0);
+                    write_src(&mut out, src1);
+                    match src2 {
+                        Some(s) => {
+                            out.push(1);
+                            write_src(&mut out, s);
+                        }
+                        None => out.push(0),
+                    }
+                }
+                Op::Rdna4Wmma {
+                    op,
+                    vdst,
+                    vsrc0,
+                    vsrc1,
+                    vsrc2,
+                } => {
+                    out.push(TAG_RDNA4_WMMA);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(vdst);
+                    out.push(vsrc0);
+                    out.push(vsrc1);
+                    out.push(vsrc2);
+                }
+                Op::Rdna4Vds {
+                    op,
+                    vdst,
+                    vaddr,
+                    vdata,
+                    offset,
+                } => {
+                    out.push(TAG_RDNA4_VDS);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(vdst);
+                    out.push(vaddr);
+                    out.push(vdata);
+                    out.extend_from_slice(&offset.to_le_bytes());
+                }
+                Op::Rdna4Vglobal {
+                    op,
+                    vdst,
                     vaddr,
                     vsrc,
                     saddr,
                     offset,
                     scope,
                 } => {
-                    out.push(TAG_RDNA4_GLOBAL_STORE_B32);
+                    out.push(TAG_RDNA4_VGLOBAL);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(vdst);
                     out.push(vaddr);
                     out.push(vsrc);
                     out.push(saddr);
@@ -279,16 +572,30 @@ impl Builder {
     }
 }
 
-/// Decoded bytecode header + instruction stream.
-#[derive(Debug, Clone)]
-pub struct DecodedBytecode {
-    pub arch: Arch,
-    pub ops: Vec<Op>,
+fn write_src(out: &mut Vec<u8>, src: Src) {
+    match src {
+        Src::Scalar(s) => {
+            out.push(0);
+            out.push(s);
+        }
+        Src::Vgpr(v) => {
+            out.push(1);
+            out.push(v);
+        }
+        Src::InlineInt(i) => {
+            out.push(2);
+            out.push(i as u8);
+        }
+        Src::Literal(v) => {
+            out.push(3);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
 }
 
 fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, IsaError> {
     if *pos + 1 > bytes.len() {
-        return Err(IsaError::InvalidBytecode("truncated operand"));
+        return Err(IsaError::InvalidBytecode("truncated byte"));
     }
     let v = bytes[*pos];
     *pos += 1;
@@ -297,7 +604,7 @@ fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, IsaError> {
 
 fn read_u16(bytes: &[u8], pos: &mut usize) -> Result<u16, IsaError> {
     if *pos + 2 > bytes.len() {
-        return Err(IsaError::InvalidBytecode("truncated u16 operand"));
+        return Err(IsaError::InvalidBytecode("truncated u16"));
     }
     let v = u16::from_le_bytes([bytes[*pos], bytes[*pos + 1]]);
     *pos += 2;
@@ -306,7 +613,7 @@ fn read_u16(bytes: &[u8], pos: &mut usize) -> Result<u16, IsaError> {
 
 fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, IsaError> {
     if *pos + 4 > bytes.len() {
-        return Err(IsaError::InvalidBytecode("truncated u32 operand"));
+        return Err(IsaError::InvalidBytecode("truncated u32"));
     }
     let v = u32::from_le_bytes([
         bytes[*pos],
@@ -318,8 +625,201 @@ fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, IsaError> {
     Ok(v)
 }
 
+fn read_src(bytes: &[u8], pos: &mut usize) -> Result<Src, IsaError> {
+    match read_u8(bytes, pos)? {
+        0 => Ok(Src::Scalar(read_u8(bytes, pos)?)),
+        1 => Ok(Src::Vgpr(read_u8(bytes, pos)?)),
+        2 => Ok(Src::InlineInt(read_u8(bytes, pos)? as i8)),
+        3 => Ok(Src::Literal(read_u32(bytes, pos)?)),
+        _ => Err(IsaError::InvalidBytecode("invalid Src tag")),
+    }
+}
+
+fn decode_sopp_op(v: u16) -> Result<SoppOp, IsaError> {
+    match v {
+        0x00 => Ok(SoppOp::SNop),
+        0x07 => Ok(SoppOp::SDelayAlu),
+        0x08 => Ok(SoppOp::SWaitAlu),
+        0x14 => Ok(SoppOp::SBarrierWait),
+        0x1F => Ok(SoppOp::SCodeEnd),
+        0x20 => Ok(SoppOp::SBranch),
+        0x21 => Ok(SoppOp::SCbranchScc0),
+        0x22 => Ok(SoppOp::SCbranchScc1),
+        0x23 => Ok(SoppOp::SCbranchVccz),
+        0x24 => Ok(SoppOp::SCbranchVccnz),
+        0x25 => Ok(SoppOp::SCbranchExecz),
+        0x26 => Ok(SoppOp::SCbranchExecnz),
+        0x30 => Ok(SoppOp::SEndpgm),
+        0x40 => Ok(SoppOp::SWaitLoadcnt),
+        0x41 => Ok(SoppOp::SWaitStorecnt),
+        0x46 => Ok(SoppOp::SWaitDscnt),
+        0x47 => Ok(SoppOp::SWaitKmcnt),
+        0x48 => Ok(SoppOp::SWaitLoadcntDscnt),
+        0x49 => Ok(SoppOp::SWaitStorecntDscnt),
+        _ => Err(IsaError::InvalidBytecode("invalid SOPP opcode")),
+    }
+}
+
+fn decode_sop1_op(v: u16) -> Result<Sop1Op, IsaError> {
+    match v {
+        0x00 => Ok(Sop1Op::SMovB32),
+        0x01 => Ok(Sop1Op::SMovB64),
+        0x1C => Ok(Sop1Op::SWqmB32),
+        0x1E => Ok(Sop1Op::SNotB32),
+        0x20 => Ok(Sop1Op::SAndSaveexecB32),
+        0x4E => Ok(Sop1Op::SBarrierSignal),
+        _ => Err(IsaError::InvalidBytecode("invalid SOP1 opcode")),
+    }
+}
+
+fn decode_sop2_op(v: u16) -> Result<Sop2Op, IsaError> {
+    match v {
+        0x00 => Ok(Sop2Op::SAddCoU32),
+        0x01 => Ok(Sop2Op::SSubCoU32),
+        0x04 => Ok(Sop2Op::SAddCoCiU32),
+        0x08 => Ok(Sop2Op::SLshlB32),
+        0x0A => Ok(Sop2Op::SLshrB32),
+        0x16 => Ok(Sop2Op::SAndB32),
+        0x18 => Ok(Sop2Op::SOrB32),
+        0x1A => Ok(Sop2Op::SXorB32),
+        0x2C => Ok(Sop2Op::SMulI32),
+        0x30 => Ok(Sop2Op::SCselectB32),
+        _ => Err(IsaError::InvalidBytecode("invalid SOP2 opcode")),
+    }
+}
+
+fn decode_sopc_op(v: u16) -> Result<SopcOp, IsaError> {
+    match v {
+        0x03 => Ok(SopcOp::SCmpGeI32),
+        0x04 => Ok(SopcOp::SCmpLtI32),
+        0x06 => Ok(SopcOp::SCmpEqU32),
+        0x07 => Ok(SopcOp::SCmpLgU32),
+        0x09 => Ok(SopcOp::SCmpGeU32),
+        0x0A => Ok(SopcOp::SCmpLtU32),
+        _ => Err(IsaError::InvalidBytecode("invalid SOPC opcode")),
+    }
+}
+
+fn decode_smem_op(v: u16) -> Result<SmemOp, IsaError> {
+    match v {
+        0x00 => Ok(SmemOp::SLoadB32),
+        0x01 => Ok(SmemOp::SLoadB64),
+        0x02 => Ok(SmemOp::SLoadB128),
+        0x03 => Ok(SmemOp::SLoadB256),
+        0x04 => Ok(SmemOp::SLoadB512),
+        _ => Err(IsaError::InvalidBytecode("invalid SMEM opcode")),
+    }
+}
+
+fn decode_vop1_op(v: u16) -> Result<Vop1Op, IsaError> {
+    match v {
+        0x00 => Ok(Vop1Op::VNop),
+        0x01 => Ok(Vop1Op::VMovB32),
+        0x05 => Ok(Vop1Op::VCvtF32I32),
+        0x06 => Ok(Vop1Op::VCvtF32U32),
+        0x08 => Ok(Vop1Op::VCvtI32F32),
+        0x25 => Ok(Vop1Op::VExpF32),
+        0x27 => Ok(Vop1Op::VLogF32),
+        0x2A => Ok(Vop1Op::VRcpF32),
+        0x2E => Ok(Vop1Op::VRsqF32),
+        0x33 => Ok(Vop1Op::VSqrtF32),
+        0x35 => Ok(Vop1Op::VSinF32),
+        0x36 => Ok(Vop1Op::VCosF32),
+        _ => Err(IsaError::InvalidBytecode("invalid VOP1 opcode")),
+    }
+}
+
+fn decode_vop2_op(v: u16) -> Result<Vop2Op, IsaError> {
+    match v {
+        0x01 => Ok(Vop2Op::VCndmaskB32),
+        0x03 => Ok(Vop2Op::VAddF32),
+        0x04 => Ok(Vop2Op::VSubF32),
+        0x08 => Ok(Vop2Op::VMulF32),
+        0x15 => Ok(Vop2Op::VMinNumF32),
+        0x16 => Ok(Vop2Op::VMaxNumF32),
+        0x18 => Ok(Vop2Op::VLshlrevB32),
+        0x19 => Ok(Vop2Op::VLshrrevB32),
+        0x1B => Ok(Vop2Op::VAndB32),
+        0x1C => Ok(Vop2Op::VOrB32),
+        0x1D => Ok(Vop2Op::VXorB32),
+        0x20 => Ok(Vop2Op::VAddCoCiU32),
+        0x25 => Ok(Vop2Op::VAddNcU32),
+        0x26 => Ok(Vop2Op::VSubNcU32),
+        0x2B => Ok(Vop2Op::VFmacF32),
+        _ => Err(IsaError::InvalidBytecode("invalid VOP2 opcode")),
+    }
+}
+
+fn decode_vopc_op(v: u16) -> Result<VopcOp, IsaError> {
+    match v {
+        0x11 => Ok(VopcOp::VCmpLtF32),
+        0x14 => Ok(VopcOp::VCmpGtF32),
+        0x41 => Ok(VopcOp::VCmpLtI32),
+        0x49 => Ok(VopcOp::VCmpLtU32),
+        0x4A => Ok(VopcOp::VCmpEqU32),
+        0x4E => Ok(VopcOp::VCmpGeU32),
+        _ => Err(IsaError::InvalidBytecode("invalid VOPC opcode")),
+    }
+}
+
+fn decode_vop3_op(v: u16) -> Result<Vop3Op, IsaError> {
+    match v {
+        0x20B => Ok(Vop3Op::VMadU32U24),
+        0x213 => Ok(Vop3Op::VFmaF32),
+        0x246 => Ok(Vop3Op::VLshlAddU32),
+        0x255 => Ok(Vop3Op::VAdd3U32),
+        0x300 => Ok(Vop3Op::VAddCoU32),
+        0x32C => Ok(Vop3Op::VMulLoU32),
+        _ => Err(IsaError::InvalidBytecode("invalid VOP3 opcode")),
+    }
+}
+
+fn decode_wmma_op(v: u16) -> Result<WmmaOp, IsaError> {
+    match v {
+        0x040 => Ok(WmmaOp::F32_16x16x16F16),
+        0x041 => Ok(WmmaOp::F32_16x16x16Bf16),
+        0x046 => Ok(WmmaOp::F32_16x16x16Fp8Fp8),
+        0x049 => Ok(WmmaOp::F32_16x16x16Bf8Bf8),
+        _ => Err(IsaError::InvalidBytecode("invalid WMMA opcode")),
+    }
+}
+
+fn decode_vds_op(v: u16) -> Result<VdsOp, IsaError> {
+    match v {
+        0x0D => Ok(VdsOp::DsStoreB32),
+        0x36 => Ok(VdsOp::DsLoadB32),
+        0x4D => Ok(VdsOp::DsStoreB64),
+        0x76 => Ok(VdsOp::DsLoadB64),
+        0xDF => Ok(VdsOp::DsStoreB128),
+        0xFF => Ok(VdsOp::DsLoadB128),
+        _ => Err(IsaError::InvalidBytecode("invalid VDS opcode")),
+    }
+}
+
+fn decode_vglobal_op(v: u16) -> Result<VglobalOp, IsaError> {
+    match v {
+        0x14 => Ok(VglobalOp::GlobalLoadB32),
+        0x15 => Ok(VglobalOp::GlobalLoadB64),
+        0x17 => Ok(VglobalOp::GlobalLoadB128),
+        0x1A => Ok(VglobalOp::GlobalStoreB32),
+        0x1B => Ok(VglobalOp::GlobalStoreB64),
+        0x1D => Ok(VglobalOp::GlobalStoreB128),
+        0x35 => Ok(VglobalOp::GlobalAtomicAddU32),
+        _ => Err(IsaError::InvalidBytecode("invalid VGLOBAL opcode")),
+    }
+}
+
+/// Decoded bytecode header + instruction stream.
+#[derive(Debug, Clone)]
+pub struct DecodedBytecode {
+    pub arch: Arch,
+    pub lds_bytes: u32,
+    pub kernarg_size: u32,
+    pub ops: Vec<Op>,
+}
+
 pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
-    if bytes.len() < 16 {
+    if bytes.len() < 24 {
         return Err(IsaError::InvalidBytecode("header too short"));
     }
     if bytes[0..4] != BYTECODE_MAGIC {
@@ -329,55 +829,152 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
     if version != BYTECODE_VERSION {
         return Err(IsaError::InvalidBytecode("unsupported bytecode version"));
     }
-    let arch_raw = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let mut pos = 8;
+    let arch_raw = read_u32(bytes, &mut pos)?;
     let arch = Arch::from_u32(arch_raw).ok_or(IsaError::UnsupportedArch(arch_raw))?;
-    let op_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let lds_bytes = read_u32(bytes, &mut pos)?;
+    let kernarg_size = read_u32(bytes, &mut pos)?;
+    let op_count = read_u32(bytes, &mut pos)? as usize;
 
-    let mut pos = 16;
     let mut ops = Vec::with_capacity(op_count);
     for _ in 0..op_count {
         let tag = read_u8(bytes, &mut pos)?;
         match tag {
-            TAG_RDNA4_S_NOP => {
-                ops.push(Op::Rdna4SNop(read_u16(bytes, &mut pos)?));
+            TAG_LABEL => ops.push(Op::Label(read_u32(bytes, &mut pos)?)),
+            TAG_RDNA4_SOPP => {
+                let op = decode_sopp_op(read_u16(bytes, &mut pos)?)?;
+                let simm16 = read_u16(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Sopp { op, simm16 });
             }
-            TAG_RDNA4_S_ENDPGM => {
-                ops.push(Op::Rdna4SEndpgm);
+            TAG_RDNA4_BRANCH => {
+                let op = decode_sopp_op(read_u16(bytes, &mut pos)?)?;
+                let label = read_u32(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Branch { op, label });
             }
-            TAG_RDNA4_S_WAIT_KMCNT => {
-                ops.push(Op::Rdna4SWaitKmcnt(read_u16(bytes, &mut pos)?));
-            }
-            TAG_RDNA4_S_WAIT_STORECNT => {
-                ops.push(Op::Rdna4SWaitStorecnt(read_u16(bytes, &mut pos)?));
-            }
-            TAG_RDNA4_S_LOAD_B64 => {
+            TAG_RDNA4_SOP1 => {
+                let op = decode_sop1_op(read_u16(bytes, &mut pos)?)?;
                 let sdst = read_u8(bytes, &mut pos)?;
-                let sbase = read_u8(bytes, &mut pos)?;
-                let scope_raw = read_u8(bytes, &mut pos)?;
-                let scope = Scope::from_u8(scope_raw)
-                    .ok_or(IsaError::InvalidBytecode("invalid scope value"))?;
-                let offset = read_u32(bytes, &mut pos)? as i32;
-                ops.push(Op::Rdna4SLoadB64 {
+                let ssrc0 = read_src(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Sop1 { op, sdst, ssrc0 });
+            }
+            TAG_RDNA4_SOP2 => {
+                let op = decode_sop2_op(read_u16(bytes, &mut pos)?)?;
+                let sdst = read_u8(bytes, &mut pos)?;
+                let ssrc0 = read_src(bytes, &mut pos)?;
+                let ssrc1 = read_src(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Sop2 {
+                    op,
                     sdst,
+                    ssrc0,
+                    ssrc1,
+                });
+            }
+            TAG_RDNA4_SOPC => {
+                let op = decode_sopc_op(read_u16(bytes, &mut pos)?)?;
+                let ssrc0 = read_src(bytes, &mut pos)?;
+                let ssrc1 = read_src(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Sopc { op, ssrc0, ssrc1 });
+            }
+            TAG_RDNA4_SMEM => {
+                let op = decode_smem_op(read_u16(bytes, &mut pos)?)?;
+                let sdata = read_u8(bytes, &mut pos)?;
+                let sbase = read_u8(bytes, &mut pos)?;
+                let scope = Scope::from_u8(read_u8(bytes, &mut pos)?)
+                    .ok_or(IsaError::InvalidBytecode("invalid scope"))?;
+                let offset = read_u32(bytes, &mut pos)? as i32;
+                ops.push(Op::Rdna4Smem {
+                    op,
+                    sdata,
                     sbase,
                     offset,
                     scope,
                 });
             }
-            TAG_RDNA4_V_MOV_B32_IMM => {
+            TAG_RDNA4_VOP1 => {
+                let op = decode_vop1_op(read_u16(bytes, &mut pos)?)?;
                 let vdst = read_u8(bytes, &mut pos)?;
-                let imm = read_u32(bytes, &mut pos)?;
-                ops.push(Op::Rdna4VMovB32Imm { vdst, imm });
+                let src0 = read_src(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Vop1 { op, vdst, src0 });
             }
-            TAG_RDNA4_GLOBAL_STORE_B32 => {
+            TAG_RDNA4_VOP2 => {
+                let op = decode_vop2_op(read_u16(bytes, &mut pos)?)?;
+                let vdst = read_u8(bytes, &mut pos)?;
+                let vsrc1 = read_u8(bytes, &mut pos)?;
+                let src0 = read_src(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Vop2 {
+                    op,
+                    vdst,
+                    src0,
+                    vsrc1,
+                });
+            }
+            TAG_RDNA4_VOPC => {
+                let op = decode_vopc_op(read_u16(bytes, &mut pos)?)?;
+                let vsrc1 = read_u8(bytes, &mut pos)?;
+                let src0 = read_src(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Vopc { op, src0, vsrc1 });
+            }
+            TAG_RDNA4_VOP3 => {
+                let op = decode_vop3_op(read_u16(bytes, &mut pos)?)?;
+                let vdst = read_u8(bytes, &mut pos)?;
+                let sdst = read_u8(bytes, &mut pos)?;
+                let src0 = read_src(bytes, &mut pos)?;
+                let src1 = read_src(bytes, &mut pos)?;
+                let has_src2 = read_u8(bytes, &mut pos)?;
+                let src2 = if has_src2 != 0 {
+                    Some(read_src(bytes, &mut pos)?)
+                } else {
+                    None
+                };
+                ops.push(Op::Rdna4Vop3 {
+                    op,
+                    vdst,
+                    sdst,
+                    src0,
+                    src1,
+                    src2,
+                });
+            }
+            TAG_RDNA4_WMMA => {
+                let op = decode_wmma_op(read_u16(bytes, &mut pos)?)?;
+                let vdst = read_u8(bytes, &mut pos)?;
+                let vsrc0 = read_u8(bytes, &mut pos)?;
+                let vsrc1 = read_u8(bytes, &mut pos)?;
+                let vsrc2 = read_u8(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Wmma {
+                    op,
+                    vdst,
+                    vsrc0,
+                    vsrc1,
+                    vsrc2,
+                });
+            }
+            TAG_RDNA4_VDS => {
+                let op = decode_vds_op(read_u16(bytes, &mut pos)?)?;
+                let vdst = read_u8(bytes, &mut pos)?;
+                let vaddr = read_u8(bytes, &mut pos)?;
+                let vdata = read_u8(bytes, &mut pos)?;
+                let offset = read_u16(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Vds {
+                    op,
+                    vdst,
+                    vaddr,
+                    vdata,
+                    offset,
+                });
+            }
+            TAG_RDNA4_VGLOBAL => {
+                let op = decode_vglobal_op(read_u16(bytes, &mut pos)?)?;
+                let vdst = read_u8(bytes, &mut pos)?;
                 let vaddr = read_u8(bytes, &mut pos)?;
                 let vsrc = read_u8(bytes, &mut pos)?;
                 let saddr = read_u8(bytes, &mut pos)?;
-                let scope_raw = read_u8(bytes, &mut pos)?;
-                let scope = Scope::from_u8(scope_raw)
-                    .ok_or(IsaError::InvalidBytecode("invalid scope value"))?;
+                let scope = Scope::from_u8(read_u8(bytes, &mut pos)?)
+                    .ok_or(IsaError::InvalidBytecode("invalid scope"))?;
                 let offset = read_u32(bytes, &mut pos)? as i32;
-                ops.push(Op::Rdna4GlobalStoreB32 {
+                ops.push(Op::Rdna4Vglobal {
+                    op,
+                    vdst,
                     vaddr,
                     vsrc,
                     saddr,
@@ -393,75 +990,221 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
         return Err(IsaError::InvalidBytecode("trailing bytes in bytecode"));
     }
 
-    Ok(DecodedBytecode { arch, ops })
+    Ok(DecodedBytecode {
+        arch,
+        lds_bytes,
+        kernarg_size,
+        ops,
+    })
+}
+
+/// Disassemble `spasm` bytecode by lowering it to native machine words and decoding via the table.
+pub fn disassemble_bytecode(bytecode: &[u8]) -> Result<String, IsaError> {
+    let (words, _, _, _) = rdna4::lower_to_words(bytecode)?;
+    rdna4::disassemble_to_string(&words, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rdna4::{disassemble, encode};
+
+    fn to_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
 
     #[test]
-    fn golden_gfx12_encodings() {
-        // Verified bit-for-bit against LLVM AMDGPU GFX12 MC test vectors:
-        // s_nop 0x1234 -> [0x34, 0x12, 0x80, 0xbf]
-        assert_eq!(rdna4::encode_s_nop(0x1234).to_le_bytes(), [0x34, 0x12, 0x80, 0xbf]);
-        // s_code_end -> [0x00, 0x00, 0x9f, 0xbf]
-        assert_eq!(rdna4::encode_s_code_end().to_le_bytes(), [0x00, 0x00, 0x9f, 0xbf]);
-        // s_endpgm -> [0x00, 0x00, 0xb0, 0xbf]
-        assert_eq!(rdna4::encode_s_endpgm().to_le_bytes(), [0x00, 0x00, 0xb0, 0xbf]);
-        // s_wait_kmcnt 0x1234 -> [0x34, 0x12, 0xc7, 0xbf]
-        assert_eq!(rdna4::encode_s_wait_kmcnt(0x1234).to_le_bytes(), [0x34, 0x12, 0xc7, 0xbf]);
-        // s_wait_storecnt 0x1234 -> [0x34, 0x12, 0xc1, 0xbf]
-        assert_eq!(rdna4::encode_s_wait_storecnt(0x1234).to_le_bytes(), [0x34, 0x12, 0xc1, 0xbf]);
+    fn golden_gfx12_all_format_classes() {
+        // Every golden byte array below is copied verbatim from LLVM AMDGPU GFX12 MC tests.
 
-        // s_load_b64 s[10:11], s[2:3], 0x0 -> [0x81,0x22,0x00,0xf4,0x00,0x00,0x00,0xf8]
-        let sload = rdna4::encode_s_load_b64(10, 2, 0, Scope::Cu);
-        let sload_bytes: Vec<u8> = sload.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(sload_bytes, [0x81, 0x22, 0x00, 0xf4, 0x00, 0x00, 0x00, 0xf8]);
+        // 1. SOPP
+        assert_eq!(encode::encode_sopp(SoppOp::SNop, 0x1234).to_le_bytes(), [0x34, 0x12, 0x80, 0xbf]);
+        assert_eq!(encode::encode_sopp(SoppOp::SCodeEnd, 0).to_le_bytes(), [0x00, 0x00, 0x9f, 0xbf]);
+        assert_eq!(encode::encode_sopp(SoppOp::SEndpgm, 0).to_le_bytes(), [0x00, 0x00, 0xb0, 0xbf]);
+        assert_eq!(encode::encode_sopp(SoppOp::SBranch, 0).to_le_bytes(), [0x00, 0x00, 0xa0, 0xbf]);
+        assert_eq!(encode::encode_sopp(SoppOp::SCbranchExecz, 0).to_le_bytes(), [0x00, 0x00, 0xa5, 0xbf]);
+        assert_eq!(encode::encode_sopp(SoppOp::SBarrierWait, 0xffff).to_le_bytes(), [0xff, 0xff, 0x94, 0xbf]);
+        assert_eq!(encode::encode_sopp(SoppOp::SWaitLoadcnt, 0x1234).to_le_bytes(), [0x34, 0x12, 0xc0, 0xbf]);
+        assert_eq!(encode::encode_sopp(SoppOp::SWaitStorecnt, 0x1234).to_le_bytes(), [0x34, 0x12, 0xc1, 0xbf]);
+        assert_eq!(encode::encode_sopp(SoppOp::SWaitDscnt, 0x1234).to_le_bytes(), [0x34, 0x12, 0xc6, 0xbf]);
+        assert_eq!(encode::encode_sopp(SoppOp::SWaitKmcnt, 0x1234).to_le_bytes(), [0x34, 0x12, 0xc7, 0xbf]);
 
-        // v_mov_b32_e32 v255, 0xaf123456 -> [0xff,0x02,0xfe,0x7f,0x56,0x34,0x12,0xaf]
-        let mut vmov = Vec::new();
-        rdna4::encode_v_mov_b32_imm(255, 0xaf12_3456, &mut vmov);
-        let vmov_bytes: Vec<u8> = vmov.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(vmov_bytes, [0xff, 0x02, 0xfe, 0x7f, 0x56, 0x34, 0x12, 0xaf]);
+        // 2. SOP1
+        let mut w = Vec::new();
+        encode::encode_sop1(Sop1Op::SMovB32, 0, Src::Scalar(1), &mut w).unwrap();
+        assert_eq!(to_bytes(&w), [0x01, 0x00, 0x80, 0xbe]);
+        w.clear();
+        encode::encode_sop1(Sop1Op::SAndSaveexecB32, 0, Src::Scalar(1), &mut w).unwrap();
+        assert_eq!(to_bytes(&w), [0x01, 0x20, 0x80, 0xbe]);
+        w.clear();
+        encode::encode_sop1(Sop1Op::SBarrierSignal, 0, Src::InlineInt(-2), &mut w).unwrap();
+        assert_eq!(to_bytes(&w), [0xc2, 0x4e, 0x80, 0xbe]);
 
-        // global_store_b32 v3, v1, s[2:3] offset:16 ->
-        // [0x02,0x80,0x06,0xee,0x00,0x00,0x80,0x00,0x03,0x10,0x00,0x00]
-        let gstore1 = rdna4::encode_global_store_b32(3, 1, 2, 16, Scope::Cu);
-        let gstore1_bytes: Vec<u8> = gstore1.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // 3. SOP2
+        w.clear();
+        encode::encode_sop2(Sop2Op::SAddCoU32, 0, Src::Scalar(1), Src::Scalar(2), &mut w).unwrap();
+        assert_eq!(to_bytes(&w), [0x01, 0x02, 0x00, 0x80]);
+        w.clear();
+        encode::encode_sop2(Sop2Op::SMulI32, 0, Src::Scalar(1), Src::Scalar(2), &mut w).unwrap();
+        assert_eq!(to_bytes(&w), [0x01, 0x02, 0x00, 0x96]);
+
+        // 4. SOPC
+        w.clear();
+        encode::encode_sopc(SopcOp::SCmpLtU32, Src::Scalar(0), Src::Scalar(1), &mut w).unwrap();
+        assert_eq!(to_bytes(&w), [0x00, 0x01, 0x0a, 0xbf]);
+
+        // 5. SMEM
         assert_eq!(
-            gstore1_bytes,
-            [0x02, 0x80, 0x06, 0xee, 0x00, 0x00, 0x80, 0x00, 0x03, 0x10, 0x00, 0x00]
+            to_bytes(&encode::encode_smem(SmemOp::SLoadB64, 10, 2, 0, Scope::Cu, 0).unwrap()),
+            [0x81, 0x22, 0x00, 0xf4, 0x00, 0x00, 0x00, 0xf8]
+        );
+        assert_eq!(
+            to_bytes(&encode::encode_smem(SmemOp::SLoadB128, rdna4::SGPR_NULL, 2, 0, Scope::Cu, 0).unwrap()),
+            [0x01, 0x5f, 0x00, 0xf4, 0x00, 0x00, 0x00, 0xf8]
         );
 
-        // global_store_b32 v0, v2, s[0:1] offset:-64 ->
-        // [0x00,0x80,0x06,0xee,0x00,0x00,0x00,0x01,0x00,0xc0,0xff,0xff]
-        let gstore2 = rdna4::encode_global_store_b32(0, 2, 0, -64, Scope::Cu);
-        let gstore2_bytes: Vec<u8> = gstore2.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // 6. VOP1
+        w.clear();
+        encode::encode_vop1(Vop1Op::VMovB32, 255, Src::Literal(0xaf12_3456), &mut w);
+        assert_eq!(to_bytes(&w), [0xff, 0x02, 0xfe, 0x7f, 0x56, 0x34, 0x12, 0xaf]);
+        w.clear();
+        encode::encode_vop1(Vop1Op::VRsqF32, 5, Src::Vgpr(1), &mut w);
+        assert_eq!(to_bytes(&w), [0x01, 0x5d, 0x0a, 0x7e]);
+
+        // 7. VOP2
+        w.clear();
+        encode::encode_vop2(Vop2Op::VAddF32, 5, Src::Vgpr(1), 2, &mut w);
+        assert_eq!(to_bytes(&w), [0x01, 0x05, 0x0a, 0x06]);
+        w.clear();
+        encode::encode_vop2(Vop2Op::VLshlrevB32, 5, Src::Vgpr(1), 2, &mut w);
+        assert_eq!(to_bytes(&w), [0x01, 0x05, 0x0a, 0x30]);
+        w.clear();
+        encode::encode_vop2(Vop2Op::VFmacF32, 5, Src::Vgpr(1), 2, &mut w);
+        assert_eq!(to_bytes(&w), [0x01, 0x05, 0x0a, 0x56]);
+
+        // 8. VOPC
+        w.clear();
+        encode::encode_vopc(VopcOp::VCmpLtU32, Src::InlineInt(-1), 2, &mut w);
+        assert_eq!(to_bytes(&w), [0xc1, 0x04, 0x92, 0x7c]);
+
+        // 9. VOP3
+        w.clear();
+        encode::encode_vop3(
+            Vop3Op::VFmaF32,
+            5,
+            0,
+            Src::Vgpr(1),
+            Src::Vgpr(2),
+            Some(Src::Scalar(3)),
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(to_bytes(&w), [0x05, 0x00, 0x13, 0xd6, 0x01, 0x05, 0x0e, 0x00]);
+        w.clear();
+        encode::encode_vop3(
+            Vop3Op::VMadU32U24,
+            5,
+            0,
+            Src::Vgpr(1),
+            Src::Vgpr(2),
+            Some(Src::Scalar(3)),
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(to_bytes(&w), [0x05, 0x00, 0x0b, 0xd6, 0x01, 0x05, 0x0e, 0x00]);
+        w.clear();
+        encode::encode_vop3(
+            Vop3Op::VMulLoU32,
+            5,
+            0,
+            Src::Vgpr(1),
+            Src::Vgpr(2),
+            None,
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(to_bytes(&w), [0x05, 0x00, 0x2c, 0xd7, 0x01, 0x05, 0x02, 0x02]);
+
+        // 10. VOP3P-WMMA (Wave32)
         assert_eq!(
-            gstore2_bytes,
-            [0x00, 0x80, 0x06, 0xee, 0x00, 0x00, 0x00, 0x01, 0x00, 0xc0, 0xff, 0xff]
+            to_bytes(&encode::encode_wmma(WmmaOp::F32_16x16x16F16, 8, 0, 4, 8)),
+            [0x08, 0x40, 0x40, 0xcc, 0x00, 0x09, 0x22, 0x1c]
+        );
+        assert_eq!(
+            to_bytes(&encode::encode_wmma(WmmaOp::F32_16x16x16Bf16, 8, 0, 4, 8)),
+            [0x08, 0x40, 0x41, 0xcc, 0x00, 0x09, 0x22, 0x1c]
+        );
+        assert_eq!(
+            to_bytes(&encode::encode_wmma(WmmaOp::F32_16x16x16Fp8Fp8, 4, 0, 2, 4)),
+            [0x04, 0x40, 0x46, 0xcc, 0x00, 0x05, 0x12, 0x1c]
+        );
+        assert_eq!(
+            to_bytes(&encode::encode_wmma(WmmaOp::F32_16x16x16Bf8Bf8, 4, 0, 2, 4)),
+            [0x04, 0x40, 0x49, 0xcc, 0x00, 0x05, 0x12, 0x1c]
+        );
+
+        // 11. VDS (LDS)
+        assert_eq!(
+            to_bytes(&encode::encode_vds(VdsOp::DsLoadB32, 255, 255, 0, 4)),
+            [0x04, 0x00, 0xd8, 0xd8, 0xff, 0x00, 0x00, 0xff]
+        );
+        assert_eq!(
+            to_bytes(&encode::encode_vds(VdsOp::DsStoreB64, 0, 1, 2, 0)),
+            [0x00, 0x00, 0x34, 0xd9, 0x01, 0x02, 0x00, 0x00]
+        );
+        assert_eq!(
+            to_bytes(&encode::encode_vds(VdsOp::DsLoadB128, 252, 255, 0, 4)),
+            [0x04, 0x00, 0xfc, 0xdb, 0xff, 0x00, 0x00, 0xfc]
+        );
+
+        // 12. VGLOBAL
+        assert_eq!(
+            to_bytes(&encode::encode_vglobal(VglobalOp::GlobalLoadB32, 1, 0, 0, 0, -64, Scope::Cu, 0).unwrap()),
+            [0x00, 0x00, 0x05, 0xee, 0x01, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff]
+        );
+        assert_eq!(
+            to_bytes(&encode::encode_vglobal(VglobalOp::GlobalStoreB32, 0, 3, 1, 2, 16, Scope::Cu, 0).unwrap()),
+            [0x02, 0x80, 0x06, 0xee, 0x00, 0x00, 0x80, 0x00, 0x03, 0x10, 0x00, 0x00]
+        );
+        assert_eq!(
+            to_bytes(&encode::encode_vglobal(VglobalOp::GlobalStoreB128, 0, 0, 2, 0, -64, Scope::Cu, 0).unwrap()),
+            [0x00, 0x40, 0x07, 0xee, 0x00, 0x00, 0x00, 0x01, 0x00, 0xc0, 0xff, 0xff]
+        );
+        assert_eq!(
+            to_bytes(&encode::encode_vglobal(VglobalOp::GlobalAtomicAddU32, 0, 0, 2, 0, -64, Scope::Cu, 0).unwrap()),
+            [0x00, 0x40, 0x0d, 0xee, 0x00, 0x00, 0x00, 0x01, 0x00, 0xc0, 0xff, 0xff]
         );
     }
 
     #[test]
-    fn roundtrip_memory_write_kernel() {
+    fn label_branch_and_disassembler_roundtrip() {
         let mut b = Builder::new(Arch::Rdna4Gfx1201);
-        b.emit_rdna4_s_load_b64(2, 0, 0, Scope::Cu).unwrap();
-        b.emit_rdna4_s_wait_kmcnt(0).unwrap();
-        b.emit_rdna4_v_mov_b32_imm(2, 0).unwrap();
-        b.emit_rdna4_v_mov_b32_imm(1, 0xCAFE_BABE).unwrap();
-        b.emit_rdna4_global_store_b32(2, 1, 2, 0, Scope::Sys)
-            .unwrap();
-        b.emit_rdna4_s_wait_storecnt(0).unwrap();
-        b.emit_rdna4_s_endpgm().unwrap();
+        let l_done = b.create_label();
+        b.emit_rdna4_smem(SmemOp::SLoadB128, 4, 0, 0, Scope::Cu).unwrap();
+        b.emit_rdna4_sopp(SoppOp::SWaitKmcnt, 0).unwrap();
+        b.emit_rdna4_vop3(Vop3Op::VMadU32U24, 1, 0, Src::Scalar(2), Src::InlineInt(64), Some(Src::Vgpr(0))).unwrap();
+        b.emit_rdna4_vop1(Vop1Op::VMovB32, 2, Src::Scalar(10)).unwrap();
+        b.emit_rdna4_vopc(VopcOp::VCmpLtU32, Src::Vgpr(1), 2).unwrap();
+        b.emit_rdna4_sop1(Sop1Op::SAndSaveexecB32, 3, Src::VCC_LO).unwrap();
+        b.emit_rdna4_branch(SoppOp::SCbranchExecz, l_done).unwrap();
+        b.emit_rdna4_vop2(Vop2Op::VLshlrevB32, 2, Src::InlineInt(2), 1).unwrap();
+        b.emit_rdna4_vglobal(VglobalOp::GlobalLoadB32, 3, 2, 0, 4, 0, Scope::Cu).unwrap();
+        b.emit_rdna4_sopp(SoppOp::SWaitLoadcnt, 0).unwrap();
+        b.emit_rdna4_vop2(Vop2Op::VAddF32, 5, Src::Vgpr(3), 4).unwrap();
+        b.emit_rdna4_vglobal(VglobalOp::GlobalStoreB32, 0, 2, 5, 8, 0, Scope::Sys).unwrap();
+        b.emit_rdna4_sopp(SoppOp::SWaitStorecnt, 0).unwrap();
+        b.bind_label(l_done).unwrap();
+        b.emit_rdna4_sopp(SoppOp::SEndpgm, 0).unwrap();
 
         let bc = b.finalize();
-        let decoded = decode_bytecode(&bc).unwrap();
-        assert_eq!(decoded.ops.len(), 7);
+        let (words, vgprs, _, _) = rdna4::lower_to_words(&bc).unwrap();
+        assert_eq!(vgprs, 6); // v0..v5
 
-        let image = rdna4::lower_to_code_object(&bc).unwrap();
-        assert_eq!(image.len() % 4, 0);
-        assert!(image.len() > rdna4::CODE_ENTRY_OFFSET + 32);
+        let insts = disassemble(&words).unwrap();
+        assert_eq!(insts.len(), 14);
+        assert_eq!(insts[0].text, "s_load_b128 s[4:7], s[0:1], 0x0");
+        assert_eq!(insts[2].text, "v_mad_u32_u24 v1, s2, 64, v0");
+        assert!(insts[6].text.starts_with("s_cbranch_execz +10"));
+        assert_eq!(insts[13].text, "s_endpgm");
     }
 }

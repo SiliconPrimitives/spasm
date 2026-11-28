@@ -21,6 +21,7 @@ typedef struct spasm_buffer spasm_buffer;
 typedef struct spasm_builder spasm_builder;
 typedef struct spasm_bytecode spasm_bytecode;
 typedef struct spasm_kernel spasm_kernel;
+typedef struct spasm_text spasm_text;
 
 /* Named 32-bit enums (sentinel locks width to 32-bit across compilers/flags). */
 typedef enum spasm_status {
@@ -101,12 +102,23 @@ uint64_t spasm_buffer_gpu_va(const spasm_buffer *buf);
 spasm_status spasm_builder_create(spasm_ctx *ctx, spasm_arch arch,
                                   spasm_builder **out);
 void spasm_builder_destroy(spasm_builder *builder);
+spasm_status spasm_builder_set_lds_bytes(spasm_builder *builder,
+                                         uint32_t lds_bytes);
+spasm_status spasm_builder_create_label(spasm_builder *builder,
+                                        uint32_t *out_label);
+spasm_status spasm_builder_bind_label(spasm_builder *builder, uint32_t label);
 spasm_status spasm_builder_finalize(spasm_builder *builder,
                                     spasm_bytecode **out);
 
 void spasm_bytecode_destroy(spasm_bytecode *bc);
 const uint8_t *spasm_bytecode_data(const spasm_bytecode *bc);
 size_t spasm_bytecode_size(const spasm_bytecode *bc);
+
+/* Disassemble bytecode into native architecture assembly text. */
+spasm_status spasm_bytecode_disassemble(spasm_ctx *ctx, const uint8_t *bytecode,
+                                        size_t bytecode_size, spasm_text **out);
+const char *spasm_text_cstr(const spasm_text *text);
+void spasm_text_destroy(spasm_text *text);
 
 /* Load bytecode onto device (lowers to native machine code + kernel descriptor). */
 spasm_status spasm_kernel_load(spasm_device *dev, const uint8_t *bytecode,

@@ -198,6 +198,20 @@ pub struct spasm_kernel {
     alloc: HostAllocator,
 }
 
+pub struct spasm_text {
+    data: *mut u8,
+    len_with_nul: usize,
+    alloc: HostAllocator,
+}
+
+impl Drop for spasm_text {
+    fn drop(&mut self) {
+        unsafe {
+            self.alloc.free_bytes(self.data, self.len_with_nul);
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn spasm_version(major: *mut u32, minor: *mut u32, patch: *mut u32) {
     if !major.is_null() {
@@ -564,6 +578,53 @@ pub unsafe extern "C" fn spasm_builder_destroy(builder: *mut spasm_builder) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn spasm_builder_set_lds_bytes(
+    builder: *mut spasm_builder,
+    lds_bytes: u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if builder.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        (*builder).inner.set_lds_bytes(lds_bytes);
+        SPASM_OK
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_builder_create_label(
+    builder: *mut spasm_builder,
+    out_label: *mut u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if builder.is_null() || out_label.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        *out_label = (*builder).inner.create_label();
+        SPASM_OK
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_builder_bind_label(
+    builder: *mut spasm_builder,
+    label: u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if builder.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        match (*builder).inner.bind_label(label) {
+            Ok(()) => SPASM_OK,
+            Err(e) => {
+                set_last_error(e.to_string());
+                SPASM_ERR_INVALID_ARG
+            }
+        }
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn spasm_builder_finalize(
     builder: *mut spasm_builder,
     out: *mut *mut spasm_bytecode,
@@ -620,6 +681,68 @@ pub unsafe extern "C" fn spasm_bytecode_size(bc: *const spasm_bytecode) -> usize
         return 0;
     }
     (*bc).size
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_bytecode_disassemble(
+    ctx: *mut spasm_ctx,
+    bytecode: *const u8,
+    bytecode_size: usize,
+    out: *mut *mut spasm_text,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || bytecode.is_null() || bytecode_size == 0 || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let slice = std::slice::from_raw_parts(bytecode, bytecode_size);
+        let text = match spasm_isa::disassemble_bytecode(slice) {
+            Ok(t) => t,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return SPASM_ERR_INVALID_ARG;
+            }
+        };
+        let mut nul_bytes = text.into_bytes();
+        nul_bytes.push(0);
+        let host_alloc = (*ctx).alloc;
+        let (data, len_with_nul) = match host_alloc.alloc_bytes(&nul_bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match host_alloc.alloc_val(spasm_text {
+            data,
+            len_with_nul,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => {
+                host_alloc.free_bytes(data, len_with_nul);
+                code
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_text_cstr(text: *const spasm_text) -> *const c_char {
+    if text.is_null() || (*text).data.is_null() {
+        return ptr::null();
+    }
+    (*text).data as *const c_char
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_text_destroy(text: *mut spasm_text) {
+    if text.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let host_alloc = (*text).alloc;
+        host_alloc.free_val(text);
+    }));
 }
 
 #[no_mangle]
