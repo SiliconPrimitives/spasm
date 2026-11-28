@@ -1,0 +1,703 @@
+//! SemVer-stable, 100% opaque C ABI for `spasm`.
+
+#![allow(non_camel_case_types)]
+
+pub mod rdna4;
+
+use spasm_isa::{Arch, Builder};
+use spasm_runtime::{Context, Device, GpuBuffer, Kernel, Queue, RuntimeError};
+use std::alloc::{alloc, dealloc, Layout};
+use std::cell::RefCell;
+use std::ffi::CString;
+use std::os::raw::{c_char, c_void};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr;
+use std::sync::Arc;
+
+/// ABI-compatible wrapper for C `enum spasm_status` (32-bit signed).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct spasm_status(pub i32);
+
+/// ABI-compatible wrapper for C `enum spasm_arch` (32-bit unsigned).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct spasm_arch(pub u32);
+
+pub const SPASM_OK: spasm_status = spasm_status(0);
+pub const SPASM_ERR_INVALID_ARG: spasm_status = spasm_status(-1);
+pub const SPASM_ERR_NO_DEVICE: spasm_status = spasm_status(-2);
+pub const SPASM_ERR_OS: spasm_status = spasm_status(-3);
+pub const SPASM_ERR_TIMEOUT: spasm_status = spasm_status(-4);
+pub const SPASM_ERR_OUT_OF_MEMORY: spasm_status = spasm_status(-5);
+pub const SPASM_ERR_UNSUPPORTED: spasm_status = spasm_status(-6);
+pub const SPASM_ERR_INTERNAL: spasm_status = spasm_status(-7);
+
+pub type spasm_alloc_fn = Option<unsafe extern "C" fn(usize, usize, *mut c_void) -> *mut c_void>;
+pub type spasm_realloc_fn =
+    Option<unsafe extern "C" fn(*mut c_void, usize, usize, usize, *mut c_void) -> *mut c_void>;
+pub type spasm_free_fn = Option<unsafe extern "C" fn(*mut c_void, usize, usize, *mut c_void)>;
+
+#[derive(Clone, Copy)]
+struct HostAllocator {
+    alloc_fn: spasm_alloc_fn,
+    _realloc_fn: spasm_realloc_fn,
+    free_fn: spasm_free_fn,
+    user_data: *mut c_void,
+}
+
+unsafe impl Send for HostAllocator {}
+unsafe impl Sync for HostAllocator {}
+
+impl Default for HostAllocator {
+    fn default() -> Self {
+        Self {
+            alloc_fn: None,
+            _realloc_fn: None,
+            free_fn: None,
+            user_data: ptr::null_mut(),
+        }
+    }
+}
+
+impl HostAllocator {
+    unsafe fn alloc_val<T>(&self, val: T) -> Result<*mut T, spasm_status> {
+        let layout = Layout::new::<T>();
+        let raw = if let Some(f) = self.alloc_fn {
+            f(layout.size(), layout.align(), self.user_data)
+        } else {
+            alloc(layout) as *mut c_void
+        };
+        if raw.is_null() {
+            return Err(SPASM_ERR_OUT_OF_MEMORY);
+        }
+        let ptr = raw as *mut T;
+        ptr.write(val);
+        Ok(ptr)
+    }
+
+    unsafe fn free_val<T>(&self, ptr: *mut T) {
+        if ptr.is_null() {
+            return;
+        }
+        let layout = Layout::new::<T>();
+        ptr::drop_in_place(ptr);
+        if let Some(f) = self.free_fn {
+            f(ptr as *mut c_void, layout.size(), layout.align(), self.user_data);
+        } else {
+            dealloc(ptr as *mut u8, layout);
+        }
+    }
+
+    unsafe fn alloc_bytes(&self, bytes: &[u8]) -> Result<(*mut u8, usize), spasm_status> {
+        let len = bytes.len();
+        if len == 0 {
+            return Ok((ptr::null_mut(), 0));
+        }
+        let layout = Layout::from_size_align(len, 1).map_err(|_| SPASM_ERR_OUT_OF_MEMORY)?;
+        let raw = if let Some(f) = self.alloc_fn {
+            f(layout.size(), layout.align(), self.user_data)
+        } else {
+            alloc(layout) as *mut c_void
+        };
+        if raw.is_null() {
+            return Err(SPASM_ERR_OUT_OF_MEMORY);
+        }
+        ptr::copy_nonoverlapping(bytes.as_ptr(), raw as *mut u8, len);
+        Ok((raw as *mut u8, len))
+    }
+
+    unsafe fn free_bytes(&self, ptr: *mut u8, len: usize) {
+        if ptr.is_null() || len == 0 {
+            return;
+        }
+        if let Some(f) = self.free_fn {
+            f(ptr as *mut c_void, len, 1, self.user_data);
+        } else if let Ok(layout) = Layout::from_size_align(len, 1) {
+            dealloc(ptr, layout);
+        }
+    }
+}
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
+}
+
+pub(crate) fn set_last_error(msg: impl Into<String>) {
+    let s = msg.into().replace('\0', " ");
+    let cs = CString::new(s).unwrap_or_else(|_| CString::new("unknown error").unwrap());
+    LAST_ERROR.with(|cell| {
+        *cell.borrow_mut() = cs;
+    });
+}
+
+fn map_runtime_err(err: RuntimeError) -> spasm_status {
+    set_last_error(err.to_string());
+    match err {
+        RuntimeError::InvalidArg(_) => SPASM_ERR_INVALID_ARG,
+        RuntimeError::NoDevice => SPASM_ERR_NO_DEVICE,
+        RuntimeError::Os(_, _) | RuntimeError::Io(_) => SPASM_ERR_OS,
+        RuntimeError::Timeout(_) => SPASM_ERR_TIMEOUT,
+        RuntimeError::OutOfMemory(_) => SPASM_ERR_OUT_OF_MEMORY,
+        RuntimeError::Isa(_) => SPASM_ERR_UNSUPPORTED,
+    }
+}
+
+pub(crate) fn ffi_guard<F: FnOnce() -> spasm_status>(f: F) -> spasm_status {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(status) => status,
+        Err(_) => {
+            set_last_error("internal panic caught at FFI boundary");
+            SPASM_ERR_INTERNAL
+        }
+    }
+}
+
+// Opaque C handles.
+pub struct spasm_ctx {
+    inner: Arc<Context>,
+    alloc: HostAllocator,
+}
+
+pub struct spasm_device {
+    inner: Arc<Device>,
+    alloc: HostAllocator,
+}
+
+pub struct spasm_queue {
+    inner: Queue,
+    alloc: HostAllocator,
+}
+
+pub struct spasm_buffer {
+    inner: GpuBuffer,
+    alloc: HostAllocator,
+}
+
+pub struct spasm_builder {
+    pub(crate) inner: Builder,
+    alloc: HostAllocator,
+}
+
+pub struct spasm_bytecode {
+    data: *mut u8,
+    size: usize,
+    alloc: HostAllocator,
+}
+
+impl Drop for spasm_bytecode {
+    fn drop(&mut self) {
+        unsafe {
+            self.alloc.free_bytes(self.data, self.size);
+        }
+    }
+}
+
+pub struct spasm_kernel {
+    inner: Kernel,
+    alloc: HostAllocator,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_version(major: *mut u32, minor: *mut u32, patch: *mut u32) {
+    if !major.is_null() {
+        *major = 0;
+    }
+    if !minor.is_null() {
+        *minor = 1;
+    }
+    if !patch.is_null() {
+        *patch = 0;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn spasm_last_error() -> *const c_char {
+    LAST_ERROR.with(|cell| cell.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_ctx_create(out: *mut *mut spasm_ctx) -> spasm_status {
+    spasm_ctx_create_with_allocator(None, None, None, ptr::null_mut(), out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_ctx_create_with_allocator(
+    alloc_fn: spasm_alloc_fn,
+    realloc_fn: spasm_realloc_fn,
+    free_fn: spasm_free_fn,
+    user_data: *mut c_void,
+    out: *mut *mut spasm_ctx,
+) -> spasm_status {
+    ffi_guard(|| {
+        if out.is_null() {
+            set_last_error("out pointer is NULL");
+            return SPASM_ERR_INVALID_ARG;
+        }
+        if alloc_fn.is_some() != free_fn.is_some() {
+            set_last_error("alloc_fn and free_fn must either both be set or both be NULL");
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let host_alloc = HostAllocator {
+            alloc_fn,
+            _realloc_fn: realloc_fn,
+            free_fn,
+            user_data,
+        };
+        let ctx = match Context::new() {
+            Ok(c) => c,
+            Err(e) => return map_runtime_err(e),
+        };
+        match host_alloc.alloc_val(spasm_ctx {
+            inner: ctx,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_ctx_destroy(ctx: *mut spasm_ctx) {
+    if ctx.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let host_alloc = (*ctx).alloc;
+        host_alloc.free_val(ctx);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_ctx_device_count(ctx: *const spasm_ctx) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    (*ctx).inner.gpus().len() as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_ctx_device_arch(
+    ctx: *const spasm_ctx,
+    index: u32,
+    out: *mut spasm_arch,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let Some(gpu) = (*ctx).inner.gpus().get(index as usize) else {
+            return SPASM_ERR_NO_DEVICE;
+        };
+        *out = spasm_arch(gpu.gfx_target_version);
+        SPASM_OK
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_ctx_device_render_minor(
+    ctx: *const spasm_ctx,
+    index: u32,
+    out: *mut u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let Some(gpu) = (*ctx).inner.gpus().get(index as usize) else {
+            return SPASM_ERR_NO_DEVICE;
+        };
+        *out = gpu.drm_render_minor;
+        SPASM_OK
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_ctx_device_has_display(
+    ctx: *const spasm_ctx,
+    index: u32,
+    out: *mut u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let Some(gpu) = (*ctx).inner.gpus().get(index as usize) else {
+            return SPASM_ERR_NO_DEVICE;
+        };
+        *out = u32::from(gpu.has_display);
+        SPASM_OK
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_ctx_device_vram_bytes(
+    ctx: *const spasm_ctx,
+    index: u32,
+    out: *mut u64,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let Some(gpu) = (*ctx).inner.gpus().get(index as usize) else {
+            return SPASM_ERR_NO_DEVICE;
+        };
+        *out = gpu.vram_bytes;
+        SPASM_OK
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_ctx_device_cu_count(
+    ctx: *const spasm_ctx,
+    index: u32,
+    out: *mut u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let Some(gpu) = (*ctx).inner.gpus().get(index as usize) else {
+            return SPASM_ERR_NO_DEVICE;
+        };
+        *out = gpu.cu_count;
+        SPASM_OK
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_device_open(
+    ctx: *mut spasm_ctx,
+    index: u32,
+    out: *mut *mut spasm_device,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let dev = match (*ctx).inner.open_device(index as usize) {
+            Ok(d) => d,
+            Err(e) => return map_runtime_err(e),
+        };
+        let host_alloc = (*ctx).alloc;
+        match host_alloc.alloc_val(spasm_device {
+            inner: dev,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_device_close(dev: *mut spasm_device) {
+    if dev.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let host_alloc = (*dev).alloc;
+        host_alloc.free_val(dev);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_queue_create(
+    dev: *mut spasm_device,
+    out: *mut *mut spasm_queue,
+) -> spasm_status {
+    ffi_guard(|| {
+        if dev.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let queue = match (*dev).inner.create_queue() {
+            Ok(q) => q,
+            Err(e) => return map_runtime_err(e),
+        };
+        let host_alloc = (*dev).alloc;
+        match host_alloc.alloc_val(spasm_queue {
+            inner: queue,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_queue_destroy(queue: *mut spasm_queue) {
+    if queue.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let host_alloc = (*queue).alloc;
+        host_alloc.free_val(queue);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_queue_barrier_sync(
+    queue: *mut spasm_queue,
+    timeout_ms: u32,
+    out_rptr: *mut u64,
+) -> spasm_status {
+    ffi_guard(|| {
+        if queue.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        match (*queue).inner.barrier_sync(timeout_ms) {
+            Ok(rptr) => {
+                if !out_rptr.is_null() {
+                    *out_rptr = rptr;
+                }
+                SPASM_OK
+            }
+            Err(e) => map_runtime_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_buffer_alloc(
+    dev: *mut spasm_device,
+    size: usize,
+    out: *mut *mut spasm_buffer,
+) -> spasm_status {
+    ffi_guard(|| {
+        if dev.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let buf = match (*dev).inner.alloc_buffer(size) {
+            Ok(b) => b,
+            Err(e) => return map_runtime_err(e),
+        };
+        let host_alloc = (*dev).alloc;
+        match host_alloc.alloc_val(spasm_buffer {
+            inner: buf,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_buffer_free(buf: *mut spasm_buffer) {
+    if buf.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let host_alloc = (*buf).alloc;
+        host_alloc.free_val(buf);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_buffer_host_ptr(buf: *mut spasm_buffer) -> *mut c_void {
+    if buf.is_null() {
+        return ptr::null_mut();
+    }
+    (*buf).inner.host_ptr() as *mut c_void
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_buffer_gpu_va(buf: *const spasm_buffer) -> u64 {
+    if buf.is_null() {
+        return 0;
+    }
+    (*buf).inner.gpu_va()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_builder_create(
+    ctx: *mut spasm_ctx,
+    arch: spasm_arch,
+    out: *mut *mut spasm_builder,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let Some(arch) = Arch::from_u32(arch.0) else {
+            set_last_error(format!("unsupported arch {}", arch.0));
+            return SPASM_ERR_UNSUPPORTED;
+        };
+        let host_alloc = (*ctx).alloc;
+        match host_alloc.alloc_val(spasm_builder {
+            inner: Builder::new(arch),
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_builder_destroy(builder: *mut spasm_builder) {
+    if builder.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let host_alloc = (*builder).alloc;
+        host_alloc.free_val(builder);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_builder_finalize(
+    builder: *mut spasm_builder,
+    out: *mut *mut spasm_bytecode,
+) -> spasm_status {
+    ffi_guard(|| {
+        if builder.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let host_alloc = (*builder).alloc;
+        let bytes = (*builder).inner.finalize();
+        let (data, size) = match host_alloc.alloc_bytes(&bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match host_alloc.alloc_val(spasm_bytecode {
+            data,
+            size,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => {
+                host_alloc.free_bytes(data, size);
+                code
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_bytecode_destroy(bc: *mut spasm_bytecode) {
+    if bc.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let host_alloc = (*bc).alloc;
+        host_alloc.free_val(bc);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_bytecode_data(bc: *const spasm_bytecode) -> *const u8 {
+    if bc.is_null() {
+        return ptr::null();
+    }
+    (*bc).data
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_bytecode_size(bc: *const spasm_bytecode) -> usize {
+    if bc.is_null() {
+        return 0;
+    }
+    (*bc).size
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_kernel_load(
+    dev: *mut spasm_device,
+    bytecode: *const u8,
+    bytecode_size: usize,
+    out: *mut *mut spasm_kernel,
+) -> spasm_status {
+    ffi_guard(|| {
+        if dev.is_null() || bytecode.is_null() || bytecode_size == 0 || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let slice = std::slice::from_raw_parts(bytecode, bytecode_size);
+        let kernel = match (*dev).inner.load_kernel(slice) {
+            Ok(k) => k,
+            Err(e) => return map_runtime_err(e),
+        };
+        let host_alloc = (*dev).alloc;
+        match host_alloc.alloc_val(spasm_kernel {
+            inner: kernel,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_kernel_unload(kernel: *mut spasm_kernel) {
+    if kernel.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let host_alloc = (*kernel).alloc;
+        host_alloc.free_val(kernel);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_queue_dispatch_sync(
+    queue: *mut spasm_queue,
+    kernel: *mut spasm_kernel,
+    grid_x: u32,
+    grid_y: u32,
+    grid_z: u32,
+    workgroup_x: u16,
+    workgroup_y: u16,
+    workgroup_z: u16,
+    kernarg: *const c_void,
+    kernarg_size: usize,
+    timeout_ms: u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if queue.is_null() || kernel.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let args_slice = if !kernarg.is_null() && kernarg_size > 0 {
+            Some(std::slice::from_raw_parts(
+                kernarg as *const u8,
+                kernarg_size,
+            ))
+        } else {
+            None
+        };
+        match (*queue).inner.dispatch_sync(
+            &(*kernel).inner,
+            [grid_x, grid_y, grid_z],
+            [workgroup_x, workgroup_y, workgroup_z],
+            args_slice,
+            timeout_ms,
+        ) {
+            Ok(_) => SPASM_OK,
+            Err(e) => map_runtime_err(e),
+        }
+    })
+}

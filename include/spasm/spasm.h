@@ -1,0 +1,132 @@
+#ifndef SPASM_SPASM_H
+#define SPASM_SPASM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* SemVer version macros (ABI compatibility follows major version). */
+#define SPASM_VERSION_MAJOR 0
+#define SPASM_VERSION_MINOR 1
+#define SPASM_VERSION_PATCH 0
+
+/* 100% opaque handles — POSIX-clean naming (no *_t suffix). */
+typedef struct spasm_ctx spasm_ctx;
+typedef struct spasm_device spasm_device;
+typedef struct spasm_queue spasm_queue;
+typedef struct spasm_buffer spasm_buffer;
+typedef struct spasm_builder spasm_builder;
+typedef struct spasm_bytecode spasm_bytecode;
+typedef struct spasm_kernel spasm_kernel;
+
+/* Named 32-bit enums (sentinel locks width to 32-bit across compilers/flags). */
+typedef enum spasm_status {
+    SPASM_OK = 0,
+    SPASM_ERR_INVALID_ARG = -1,
+    SPASM_ERR_NO_DEVICE = -2,
+    SPASM_ERR_OS = -3,
+    SPASM_ERR_TIMEOUT = -4,
+    SPASM_ERR_OUT_OF_MEMORY = -5,
+    SPASM_ERR_UNSUPPORTED = -6,
+    SPASM_ERR_INTERNAL = -7,
+    SPASM_STATUS_FORCE_I32 = 0x7FFFFFFF
+} spasm_status;
+
+/* Target GPU architectures. */
+typedef enum spasm_arch {
+    SPASM_ARCH_UNKNOWN = 0,
+    SPASM_ARCH_RDNA4_GFX1200 = 120000,
+    SPASM_ARCH_RDNA4_GFX1201 = 120001,
+    SPASM_ARCH_FORCE_U32 = 0x7FFFFFFF
+} spasm_arch;
+
+/* Optional custom host allocator callbacks (all 3 may be NULL for default). */
+typedef void *(*spasm_alloc_fn)(size_t size, size_t align, void *user_data);
+typedef void *(*spasm_realloc_fn)(void *ptr, size_t old_size, size_t new_size,
+                                  size_t align, void *user_data);
+typedef void (*spasm_free_fn)(void *ptr, size_t size, size_t align,
+                              void *user_data);
+
+/* Library version & error diagnostics. */
+void spasm_version(uint32_t *major, uint32_t *minor, uint32_t *patch);
+const char *spasm_last_error(void);
+
+/* Context lifecycle (discovers KFD topology, opens /dev/kfd). */
+spasm_status spasm_ctx_create(spasm_ctx **out);
+spasm_status spasm_ctx_create_with_allocator(spasm_alloc_fn alloc_fn,
+                                             spasm_realloc_fn realloc_fn,
+                                             spasm_free_fn free_fn,
+                                             void *user_data,
+                                             spasm_ctx **out);
+void spasm_ctx_destroy(spasm_ctx *ctx);
+
+/* Device enumeration & properties (opaque queries, zero exposed structs). */
+uint32_t spasm_ctx_device_count(const spasm_ctx *ctx);
+spasm_status spasm_ctx_device_arch(const spasm_ctx *ctx, uint32_t index,
+                                   spasm_arch *out);
+spasm_status spasm_ctx_device_render_minor(const spasm_ctx *ctx, uint32_t index,
+                                           uint32_t *out);
+spasm_status spasm_ctx_device_has_display(const spasm_ctx *ctx, uint32_t index,
+                                          uint32_t *out);
+spasm_status spasm_ctx_device_vram_bytes(const spasm_ctx *ctx, uint32_t index,
+                                         uint64_t *out);
+spasm_status spasm_ctx_device_cu_count(const spasm_ctx *ctx, uint32_t index,
+                                       uint32_t *out);
+
+spasm_status spasm_device_open(spasm_ctx *ctx, uint32_t index,
+                               spasm_device **out);
+void spasm_device_close(spasm_device *dev);
+
+/* Device queues (user-mode AQL compute queue). */
+spasm_status spasm_queue_create(spasm_device *dev, spasm_queue **out);
+void spasm_queue_destroy(spasm_queue *queue);
+
+/* Submit an empty AQL barrier packet and wait for GPU completion. */
+spasm_status spasm_queue_barrier_sync(spasm_queue *queue, uint32_t timeout_ms,
+                                      uint64_t *out_rptr);
+
+/* GPU memory buffer (CPU-accessible coherent memory). */
+spasm_status spasm_buffer_alloc(spasm_device *dev, size_t size,
+                                spasm_buffer **out);
+void spasm_buffer_free(spasm_buffer *buf);
+void *spasm_buffer_host_ptr(spasm_buffer *buf);
+uint64_t spasm_buffer_gpu_va(const spasm_buffer *buf);
+
+/* Programmatic kernel builder -> flat bytecode -> device kernel.
+ * Architecture-specific emitters live in <spasm/<arch>.h> (e.g. <spasm/rdna4.h>).
+ */
+spasm_status spasm_builder_create(spasm_ctx *ctx, spasm_arch arch,
+                                  spasm_builder **out);
+void spasm_builder_destroy(spasm_builder *builder);
+spasm_status spasm_builder_finalize(spasm_builder *builder,
+                                    spasm_bytecode **out);
+
+void spasm_bytecode_destroy(spasm_bytecode *bc);
+const uint8_t *spasm_bytecode_data(const spasm_bytecode *bc);
+size_t spasm_bytecode_size(const spasm_bytecode *bc);
+
+/* Load bytecode onto device (lowers to native machine code + kernel descriptor). */
+spasm_status spasm_kernel_load(spasm_device *dev, const uint8_t *bytecode,
+                               size_t bytecode_size, spasm_kernel **out);
+void spasm_kernel_unload(spasm_kernel *kernel);
+
+/* Dispatch kernel synchronously on an AQL queue. */
+spasm_status spasm_queue_dispatch_sync(spasm_queue *queue,
+                                       spasm_kernel *kernel,
+                                       uint32_t grid_x, uint32_t grid_y,
+                                       uint32_t grid_z,
+                                       uint16_t workgroup_x,
+                                       uint16_t workgroup_y,
+                                       uint16_t workgroup_z,
+                                       const void *kernarg,
+                                       size_t kernarg_size,
+                                       uint32_t timeout_ms);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SPASM_SPASM_H */

@@ -1,0 +1,13 @@
+[package]
+name = "spasm-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "spasm"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+spasm-isa = { path = "../spasm-isa" }
+spasm-runtime = { path = "../spasm-runtime" }
