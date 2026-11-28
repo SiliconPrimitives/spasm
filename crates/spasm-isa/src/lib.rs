@@ -1,5 +1,7 @@
+pub mod asm;
 pub mod rdna4;
 
+pub use asm::{assemble, AsmError};
 pub use rdna4::{
     Scope, SmemOp, Sop1Op, Sop2Op, SopcOp, SoppOp, Src, VdsOp, VglobalOp, Vop1Op, Vop2Op, Vop3Op,
     VopcOp, WmmaOp,
@@ -635,7 +637,7 @@ fn read_src(bytes: &[u8], pos: &mut usize) -> Result<Src, IsaError> {
     }
 }
 
-fn decode_sopp_op(v: u16) -> Result<SoppOp, IsaError> {
+pub(crate) fn decode_sopp_op(v: u16) -> Result<SoppOp, IsaError> {
     match v {
         0x00 => Ok(SoppOp::SNop),
         0x07 => Ok(SoppOp::SDelayAlu),
@@ -660,7 +662,7 @@ fn decode_sopp_op(v: u16) -> Result<SoppOp, IsaError> {
     }
 }
 
-fn decode_sop1_op(v: u16) -> Result<Sop1Op, IsaError> {
+pub(crate) fn decode_sop1_op(v: u16) -> Result<Sop1Op, IsaError> {
     match v {
         0x00 => Ok(Sop1Op::SMovB32),
         0x01 => Ok(Sop1Op::SMovB64),
@@ -672,7 +674,7 @@ fn decode_sop1_op(v: u16) -> Result<Sop1Op, IsaError> {
     }
 }
 
-fn decode_sop2_op(v: u16) -> Result<Sop2Op, IsaError> {
+pub(crate) fn decode_sop2_op(v: u16) -> Result<Sop2Op, IsaError> {
     match v {
         0x00 => Ok(Sop2Op::SAddCoU32),
         0x01 => Ok(Sop2Op::SSubCoU32),
@@ -688,7 +690,7 @@ fn decode_sop2_op(v: u16) -> Result<Sop2Op, IsaError> {
     }
 }
 
-fn decode_sopc_op(v: u16) -> Result<SopcOp, IsaError> {
+pub(crate) fn decode_sopc_op(v: u16) -> Result<SopcOp, IsaError> {
     match v {
         0x03 => Ok(SopcOp::SCmpGeI32),
         0x04 => Ok(SopcOp::SCmpLtI32),
@@ -700,7 +702,7 @@ fn decode_sopc_op(v: u16) -> Result<SopcOp, IsaError> {
     }
 }
 
-fn decode_smem_op(v: u16) -> Result<SmemOp, IsaError> {
+pub(crate) fn decode_smem_op(v: u16) -> Result<SmemOp, IsaError> {
     match v {
         0x00 => Ok(SmemOp::SLoadB32),
         0x01 => Ok(SmemOp::SLoadB64),
@@ -711,7 +713,7 @@ fn decode_smem_op(v: u16) -> Result<SmemOp, IsaError> {
     }
 }
 
-fn decode_vop1_op(v: u16) -> Result<Vop1Op, IsaError> {
+pub(crate) fn decode_vop1_op(v: u16) -> Result<Vop1Op, IsaError> {
     match v {
         0x00 => Ok(Vop1Op::VNop),
         0x01 => Ok(Vop1Op::VMovB32),
@@ -729,7 +731,7 @@ fn decode_vop1_op(v: u16) -> Result<Vop1Op, IsaError> {
     }
 }
 
-fn decode_vop2_op(v: u16) -> Result<Vop2Op, IsaError> {
+pub(crate) fn decode_vop2_op(v: u16) -> Result<Vop2Op, IsaError> {
     match v {
         0x01 => Ok(Vop2Op::VCndmaskB32),
         0x03 => Ok(Vop2Op::VAddF32),
@@ -750,7 +752,7 @@ fn decode_vop2_op(v: u16) -> Result<Vop2Op, IsaError> {
     }
 }
 
-fn decode_vopc_op(v: u16) -> Result<VopcOp, IsaError> {
+pub(crate) fn decode_vopc_op(v: u16) -> Result<VopcOp, IsaError> {
     match v {
         0x11 => Ok(VopcOp::VCmpLtF32),
         0x14 => Ok(VopcOp::VCmpGtF32),
@@ -762,7 +764,7 @@ fn decode_vopc_op(v: u16) -> Result<VopcOp, IsaError> {
     }
 }
 
-fn decode_vop3_op(v: u16) -> Result<Vop3Op, IsaError> {
+pub(crate) fn decode_vop3_op(v: u16) -> Result<Vop3Op, IsaError> {
     match v {
         0x20B => Ok(Vop3Op::VMadU32U24),
         0x213 => Ok(Vop3Op::VFmaF32),
@@ -774,7 +776,7 @@ fn decode_vop3_op(v: u16) -> Result<Vop3Op, IsaError> {
     }
 }
 
-fn decode_wmma_op(v: u16) -> Result<WmmaOp, IsaError> {
+pub(crate) fn decode_wmma_op(v: u16) -> Result<WmmaOp, IsaError> {
     match v {
         0x040 => Ok(WmmaOp::F32_16x16x16F16),
         0x041 => Ok(WmmaOp::F32_16x16x16Bf16),
@@ -784,7 +786,7 @@ fn decode_wmma_op(v: u16) -> Result<WmmaOp, IsaError> {
     }
 }
 
-fn decode_vds_op(v: u16) -> Result<VdsOp, IsaError> {
+pub(crate) fn decode_vds_op(v: u16) -> Result<VdsOp, IsaError> {
     match v {
         0x0D => Ok(VdsOp::DsStoreB32),
         0x36 => Ok(VdsOp::DsLoadB32),
@@ -796,7 +798,7 @@ fn decode_vds_op(v: u16) -> Result<VdsOp, IsaError> {
     }
 }
 
-fn decode_vglobal_op(v: u16) -> Result<VglobalOp, IsaError> {
+pub(crate) fn decode_vglobal_op(v: u16) -> Result<VglobalOp, IsaError> {
     match v {
         0x14 => Ok(VglobalOp::GlobalLoadB32),
         0x15 => Ok(VglobalOp::GlobalLoadB64),

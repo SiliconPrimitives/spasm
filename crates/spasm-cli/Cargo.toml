@@ -1,0 +1,12 @@
+[package]
+name = "spasm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "spasm"
+path = "src/main.rs"
+
+[dependencies]
+spasm-isa = { path = "../spasm-isa" }

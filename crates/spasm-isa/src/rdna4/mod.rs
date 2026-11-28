@@ -5,7 +5,10 @@ pub mod table;
 
 pub use decode::{disassemble, disassemble_to_string, DecodedInst};
 pub use encode::{build_code_object, AmdhsaKernelDescriptor, CODE_ENTRY_OFFSET};
-pub use operand::{Scope, Src, SGPR_EXEC_HI, SGPR_EXEC_LO, SGPR_M0, SGPR_NULL, SGPR_VCC_HI, SGPR_VCC_LO};
+pub use operand::{
+    Scope, Src, SGPR_EXEC_HI, SGPR_EXEC_LO, SGPR_M0, SGPR_NULL, SGPR_TTMP0, SGPR_TTMP7, SGPR_TTMP9,
+    SGPR_VCC_HI, SGPR_VCC_LO,
+};
 pub use table::{
     lookup, lookup_mnemonic, Format, InstDesc, SmemOp, Sop1Op, Sop2Op, SopcOp, SoppOp, VdsOp,
     VglobalOp, Vop1Op, Vop2Op, Vop3Op, VopcOp, WmmaOp, ISA_TABLE,

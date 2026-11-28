@@ -1,0 +1,35 @@
+; Multi-workgroup bounds-checked FP32 vector_add for RDNA4 (gfx1201)
+;
+; Kernarg layout (pointed to by s[0:1]):
+;   [0x00..0x08] ptr_a : u64
+;   [0x08..0x10] ptr_b : u64
+;   [0x10..0x18] ptr_c : u64
+;   [0x18..0x1c] n     : u32
+;
+; Hardware inputs (workgroup_size_x = 64):
+;   ttmp9 = workgroup_id_x
+;   v0    = workitem_id_x (0..63)
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
+    s_wait_kmcnt       0
+
+    v_mad_u32_u24      v1, ttmp9, 64, v0
+    v_mov_b32          v2, s10
+    v_cmp_lt_u32       vcc_lo, v1, v2
+    s_and_saveexec_b32 s3, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[4:5] scope:SCOPE_SYS
+    global_load_b32    v4, v2, s[6:7] scope:SCOPE_SYS
+    s_wait_loadcnt     0
+
+    v_add_f32          v5, v3, v4
+    global_store_b32   v2, v5, s[8:9] scope:SCOPE_SYS
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

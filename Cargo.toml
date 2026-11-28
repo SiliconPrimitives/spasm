@@ -4,6 +4,7 @@ members = [
     "crates/spasm-isa",
     "crates/spasm-runtime",
     "crates/spasm-capi",
+    "crates/spasm-cli",
 ]
 
 [workspace.package]

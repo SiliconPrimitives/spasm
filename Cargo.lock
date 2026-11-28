@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "spasm-cli"
+version = "0.1.0"
+dependencies = [
+ "spasm-isa",
+]
+
+[[package]]
 name = "spasm-isa"
 version = "0.1.0"
 

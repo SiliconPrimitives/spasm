@@ -29,6 +29,7 @@
         spasm_bytecode_destroy;
         spasm_bytecode_data;
         spasm_bytecode_size;
+        spasm_assemble;
         spasm_bytecode_disassemble;
         spasm_text_cstr;
         spasm_text_destroy;

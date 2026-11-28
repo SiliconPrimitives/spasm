@@ -114,6 +114,14 @@ void spasm_bytecode_destroy(spasm_bytecode *bc);
 const uint8_t *spasm_bytecode_data(const spasm_bytecode *bc);
 size_t spasm_bytecode_size(const spasm_bytecode *bc);
 
+/* Assemble text source into flat bytecode.
+ * `default_arch` may be SPASM_ARCH_UNKNOWN if `.arch` is specified in source.
+ * `source_len` may be 0 to treat `source` as a NUL-terminated C string.
+ */
+spasm_status spasm_assemble(spasm_ctx *ctx, spasm_arch default_arch,
+                            const char *source, size_t source_len,
+                            spasm_bytecode **out);
+
 /* Disassemble bytecode into native architecture assembly text. */
 spasm_status spasm_bytecode_disassemble(spasm_ctx *ctx, const uint8_t *bytecode,
                                         size_t bytecode_size, spasm_text **out);

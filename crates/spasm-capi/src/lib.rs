@@ -684,6 +684,75 @@ pub unsafe extern "C" fn spasm_bytecode_size(bc: *const spasm_bytecode) -> usize
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn spasm_assemble(
+    ctx: *mut spasm_ctx,
+    default_arch: spasm_arch,
+    source: *const c_char,
+    source_len: usize,
+    out: *mut *mut spasm_bytecode,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || source.is_null() || out.is_null() {
+            set_last_error("NULL pointer passed to spasm_assemble");
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let default = if default_arch.0 == 0 {
+            None
+        } else {
+            let Some(a) = Arch::from_u32(default_arch.0) else {
+                set_last_error(format!("unsupported default_arch {}", default_arch.0));
+                return SPASM_ERR_UNSUPPORTED;
+            };
+            Some(a)
+        };
+        let src_str = if source_len == 0 {
+            match std::ffi::CStr::from_ptr(source).to_str() {
+                Ok(s) => s,
+                Err(_) => {
+                    set_last_error("source is not valid UTF-8");
+                    return SPASM_ERR_INVALID_ARG;
+                }
+            }
+        } else {
+            let bytes = std::slice::from_raw_parts(source as *const u8, source_len);
+            match std::str::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    set_last_error("source is not valid UTF-8");
+                    return SPASM_ERR_INVALID_ARG;
+                }
+            }
+        };
+        let bytes = match spasm_isa::assemble(src_str, default) {
+            Ok(b) => b,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return SPASM_ERR_INVALID_ARG;
+            }
+        };
+        let host_alloc = (*ctx).alloc;
+        let (data, size) = match host_alloc.alloc_bytes(&bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match host_alloc.alloc_val(spasm_bytecode {
+            data,
+            size,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => {
+                host_alloc.free_bytes(data, size);
+                code
+            }
+        }
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn spasm_bytecode_disassemble(
     ctx: *mut spasm_ctx,
     bytecode: *const u8,
