@@ -209,6 +209,15 @@ pub struct KfdIoctlUnmapMemoryFromGpuArgs {
 }
 const _: () = assert!(size_of::<KfdIoctlUnmapMemoryFromGpuArgs>() == 24);
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KfdIoctlGetAvailableMemoryArgs {
+    pub available: u64,
+    pub gpu_id: u32,
+    pub pad: u32,
+}
+const _: () = assert!(size_of::<KfdIoctlGetAvailableMemoryArgs>() == 16);
+
 pub const AMDKFD_IOC_GET_VERSION: c_ulong = kfd_ior::<KfdIoctlGetVersionArgs>(0x01);
 pub const AMDKFD_IOC_CREATE_QUEUE: c_ulong = kfd_iowr::<KfdIoctlCreateQueueArgs>(0x02);
 pub const AMDKFD_IOC_DESTROY_QUEUE: c_ulong = kfd_iowr::<KfdIoctlDestroyQueueArgs>(0x03);
@@ -221,6 +230,8 @@ pub const AMDKFD_IOC_FREE_MEMORY_OF_GPU: c_ulong = kfd_iow::<KfdIoctlFreeMemoryO
 pub const AMDKFD_IOC_MAP_MEMORY_TO_GPU: c_ulong = kfd_iowr::<KfdIoctlMapMemoryToGpuArgs>(0x18);
 pub const AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU: c_ulong =
     kfd_iowr::<KfdIoctlUnmapMemoryFromGpuArgs>(0x19);
+pub const AMDKFD_IOC_AVAILABLE_MEMORY: c_ulong =
+    kfd_iowr::<KfdIoctlGetAvailableMemoryArgs>(0x23);
 
 pub fn kfd_ioctl<T>(fd: c_int, req: c_ulong, arg: &mut T) -> Result<(), i32> {
     let rc: c_long = unsafe { ioctl(fd, req, arg as *mut T) as c_long };

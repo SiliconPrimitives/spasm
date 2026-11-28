@@ -1,0 +1,64 @@
+; RDNA4 (gfx1201) FP16 GEMV: y[row] = dot(W[row, 0..K], x[0..K])
+; Uses hardware `v_dot2_f32_f16` (2 FP16 FMAs/inst) + zero-LDS Wave32 `ds_swizzle_b32` reduction.
+;
+; Launch: grid = (32 * M, 1, 1), workgroup = (32, 1, 1) (1 Wave32 per output row)
+; Kernarg (s[0:1]):
+;   [0x00..0x08] ptr_w   : u64 (FP16 row-major [M, K], K multiple of 64)
+;   [0x08..0x10] ptr_x   : u64 (FP16 [K])
+;   [0x10..0x18] ptr_y   : u64 (FP32 [M])
+;   [0x18..0x1c] k_bytes : u32 (K * 2, multiple of 128)
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
+    s_wait_kmcnt       0
+
+    ; row_ptr_w = ptr_w + workgroup_id_x * k_bytes (64-bit add with carry)
+    s_mul_i32          s12, ttmp9, s10
+    s_add_co_u32       s4, s4, s12
+    s_add_co_ci_u32    s5, s5, 0
+
+    v_mov_b32          v1, 0               ; acc = 0.0f
+    v_lshlrev_b32      v2, 2, v0           ; lane_byte_off = lane_id * 4
+    s_mov_b32          s13, 0              ; k_off = 0
+
+k_loop:
+    v_add_nc_u32       v3, s13, v2
+    global_load_b32    v4, v3, s[4:5] scope:SCOPE_DEV
+    global_load_b32    v5, v3, s[6:7] scope:SCOPE_DEV
+    s_wait_loadcnt     0
+    v_dot2_f32_f16     v1, v4, v5, v1
+    s_add_co_u32       s13, s13, 128
+    s_cmp_lt_u32       s13, s10
+    s_cbranch_scc1     k_loop
+
+    ; Zero-LDS Wave32 butterfly sum reduction via ds_swizzle_b32 (XOR 16, 8, 4, 2, 1)
+    ds_swizzle_b32     v6, v1 offset:0x401f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x201f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x101f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x081f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x041f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ; Lane 0 stores y[row]
+    v_cmp_eq_u32       vcc_lo, 0, v0
+    s_and_saveexec_b32 s14, vcc_lo
+    s_lshl_b32         s15, ttmp9, 2
+    v_mov_b32          v7, s15
+    global_store_b32   v7, v1, s[8:9] scope:SCOPE_DEV
+    s_wait_storecnt    0
+    s_endpgm

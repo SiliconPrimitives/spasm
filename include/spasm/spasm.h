@@ -44,6 +44,14 @@ typedef enum spasm_arch {
     SPASM_ARCH_FORCE_U32 = 0x7FFFFFFF
 } spasm_arch;
 
+/* GPU buffer memory placement. */
+typedef enum spasm_mem_kind {
+    SPASM_MEM_HOST_COHERENT = 0, /* CPU-mapped coherent GTT (system RAM) */
+    SPASM_MEM_VRAM_PUBLIC = 1,   /* CPU-mapped public VRAM (Resizable BAR) */
+    SPASM_MEM_VRAM_LOCAL = 2,    /* Device-local VRAM (no CPU mapping) */
+    SPASM_MEM_KIND_FORCE_U32 = 0x7FFFFFFF
+} spasm_mem_kind;
+
 /* Optional custom host allocator callbacks (all 3 may be NULL for default). */
 typedef void *(*spasm_alloc_fn)(size_t size, size_t align, void *user_data);
 typedef void *(*spasm_realloc_fn)(void *ptr, size_t old_size, size_t new_size,
@@ -74,6 +82,11 @@ spasm_status spasm_ctx_device_has_display(const spasm_ctx *ctx, uint32_t index,
                                           uint32_t *out);
 spasm_status spasm_ctx_device_vram_bytes(const spasm_ctx *ctx, uint32_t index,
                                          uint64_t *out);
+spasm_status spasm_ctx_device_available_vram_bytes(const spasm_ctx *ctx,
+                                                   uint32_t index,
+                                                   uint64_t *out);
+spasm_status spasm_ctx_device_pci_bus_id(const spasm_ctx *ctx, uint32_t index,
+                                         char *buf, size_t buf_size);
 spasm_status spasm_ctx_device_cu_count(const spasm_ctx *ctx, uint32_t index,
                                        uint32_t *out);
 
@@ -88,13 +101,24 @@ void spasm_queue_destroy(spasm_queue *queue);
 /* Submit an empty AQL barrier packet and wait for GPU completion. */
 spasm_status spasm_queue_barrier_sync(spasm_queue *queue, uint32_t timeout_ms,
                                       uint64_t *out_rptr);
+/* Wait for all previously enqueued async dispatches on `queue` to finish. */
+spasm_status spasm_queue_sync(spasm_queue *queue, uint32_t timeout_ms);
 
-/* GPU memory buffer (CPU-accessible coherent memory). */
+/* GPU memory buffer (host-coherent GTT, public VRAM, or device-local VRAM). */
 spasm_status spasm_buffer_alloc(spasm_device *dev, size_t size,
                                 spasm_buffer **out);
+spasm_status spasm_buffer_alloc_ex(spasm_device *dev, size_t size,
+                                   spasm_mem_kind mem_kind, spasm_buffer **out);
 void spasm_buffer_free(spasm_buffer *buf);
 void *spasm_buffer_host_ptr(spasm_buffer *buf);
 uint64_t spasm_buffer_gpu_va(const spasm_buffer *buf);
+size_t spasm_buffer_size(const spasm_buffer *buf);
+spasm_status spasm_buffer_upload(spasm_buffer *buf, size_t offset,
+                                 const void *src, size_t size);
+spasm_status spasm_buffer_download(const spasm_buffer *buf, size_t offset,
+                                   void *dst, size_t size);
+spasm_status spasm_buffer_memset(spasm_buffer *buf, size_t offset,
+                                 uint8_t value, size_t size);
 
 /* Programmatic kernel builder -> flat bytecode -> device kernel.
  * Architecture-specific emitters live in <spasm/<arch>.h> (e.g. <spasm/rdna4.h>).
@@ -132,6 +156,16 @@ void spasm_text_destroy(spasm_text *text);
 spasm_status spasm_kernel_load(spasm_device *dev, const uint8_t *bytecode,
                                size_t bytecode_size, spasm_kernel **out);
 void spasm_kernel_unload(spasm_kernel *kernel);
+
+/* Enqueue a kernel dispatch asynchronously on an AQL queue (zero syscalls).
+ * Call `spasm_queue_sync` when host visibility is required.
+ */
+spasm_status spasm_queue_dispatch(spasm_queue *queue, spasm_kernel *kernel,
+                                  uint32_t grid_x, uint32_t grid_y,
+                                  uint32_t grid_z, uint16_t workgroup_x,
+                                  uint16_t workgroup_y, uint16_t workgroup_z,
+                                  uint32_t dynamic_lds_bytes,
+                                  const void *kernarg, size_t kernarg_size);
 
 /* Dispatch kernel synchronously on an AQL queue. */
 spasm_status spasm_queue_dispatch_sync(spasm_queue *queue,

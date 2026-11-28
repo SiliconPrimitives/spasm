@@ -174,6 +174,9 @@ pub fn disassemble(words: &[u32]) -> Result<Vec<DecodedInst>, IsaError> {
             };
             match lookup(Format::Vop1, op) {
                 Some(d) if d.num_srcs == 0 => d.mnemonic.to_string(),
+                Some(d) if d.mnemonic == "v_readfirstlane_b32" => {
+                    format!("{} {}, {}", d.mnemonic, format_scalar_reg(vdst), Src::format_code(src0, lit))
+                }
                 Some(d) => format!("{} v{}, {}", d.mnemonic, vdst, Src::format_code(src0, lit)),
                 None => format!(".long 0x{w0:08x} ; unknown VOP1 op 0x{op:02x}"),
             }
@@ -247,19 +250,24 @@ pub fn disassemble(words: &[u32]) -> Result<Vec<DecodedInst>, IsaError> {
                 None
             };
             if let Some(d) = lookup(Format::Vop3, op) {
+                let dst_str = if d.mnemonic == "v_readlane_b32" {
+                    format_scalar_reg(vdst)
+                } else {
+                    format!("v{vdst}")
+                };
                 if d.num_srcs == 2 {
                     format!(
-                        "{} v{}, {}, {}",
+                        "{} {}, {}, {}",
                         d.mnemonic,
-                        vdst,
+                        dst_str,
                         Src::format_code(src0, lit),
                         Src::format_code(src1, lit)
                     )
                 } else {
                     format!(
-                        "{} v{}, {}, {}, {}",
+                        "{} {}, {}, {}, {}",
                         d.mnemonic,
-                        vdst,
+                        dst_str,
                         Src::format_code(src0, lit),
                         Src::format_code(src1, lit),
                         Src::format_code(src2, lit)
@@ -278,7 +286,7 @@ pub fn disassemble(words: &[u32]) -> Result<Vec<DecodedInst>, IsaError> {
                 format!(".long 0x{w0:08x}, 0x{w1:08x} ; unknown VOP3 op 0x{op:03x}")
             }
         } else if (w0 & 0xFC00_0000) == (0x33 << 26) {
-            // VOP3P / WMMA (64-bit)
+            // VOP3P / WMMA (64-bit + optional literal)
             let w1 = *words
                 .get(i)
                 .ok_or(IsaError::InvalidBytecode("truncated VOP3P word 1"))?;
@@ -288,16 +296,35 @@ pub fn disassemble(words: &[u32]) -> Result<Vec<DecodedInst>, IsaError> {
             let src0 = (w1 & 0x1FF) as u16;
             let src1 = ((w1 >> 9) & 0x1FF) as u16;
             let src2 = ((w1 >> 18) & 0x1FF) as u16;
-            match lookup(Format::Wmma, op) {
-                Some(d) => format!(
+            let lit = if src0 == SRC_LITERAL || src1 == SRC_LITERAL || src2 == SRC_LITERAL {
+                let v = *words
+                    .get(i)
+                    .ok_or(IsaError::InvalidBytecode("truncated VOP3P literal"))?;
+                i += 1;
+                Some(v)
+            } else {
+                None
+            };
+            if let Some(d) = lookup(Format::Wmma, op) {
+                format!(
                     "{} {}, {}, {}, {}",
                     d.mnemonic,
                     format_vgpr_range(vdst, d.dst_regs),
                     format_vgpr_range(src0.saturating_sub(256) as u8, d.src_regs),
                     format_vgpr_range(src1.saturating_sub(256) as u8, d.src_regs),
                     format_vgpr_range(src2.saturating_sub(256) as u8, d.dst_regs),
-                ),
-                None => format!(".long 0x{w0:08x}, 0x{w1:08x} ; unknown VOP3P op 0x{op:03x}"),
+                )
+            } else if let Some(d) = lookup(Format::Vop3p, op) {
+                format!(
+                    "{} v{}, {}, {}, {}",
+                    d.mnemonic,
+                    vdst,
+                    Src::format_code(src0, lit),
+                    Src::format_code(src1, lit),
+                    Src::format_code(src2, lit),
+                )
+            } else {
+                format!(".long 0x{w0:08x}, 0x{w1:08x} ; unknown VOP3P op 0x{op:03x}")
             }
         } else if (w0 & 0xFC00_0000) == (0x36 << 26) {
             // VDS / LDS (64-bit)
@@ -319,6 +346,14 @@ pub fn disassemble(words: &[u32]) -> Result<Vec<DecodedInst>, IsaError> {
                             vaddr,
                             format_vgpr_range(vdata, d.src_regs)
                         )
+                    } else if d.num_srcs == 2 {
+                        format!(
+                            "{} {}, v{}, v{}",
+                            d.mnemonic,
+                            format_vgpr_range(vdst, d.dst_regs),
+                            vaddr,
+                            vdata
+                        )
                     } else {
                         format!(
                             "{} {}, v{}",
@@ -328,7 +363,7 @@ pub fn disassemble(words: &[u32]) -> Result<Vec<DecodedInst>, IsaError> {
                         )
                     };
                     if offset != 0 {
-                        s.push_str(&format!(" offset:{offset}"));
+                        s.push_str(&format!(" offset:0x{offset:x}"));
                     }
                     s
                 }

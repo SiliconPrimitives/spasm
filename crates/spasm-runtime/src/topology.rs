@@ -18,7 +18,19 @@ pub struct GpuNodeInfo {
     pub cwsr_size: u32,
     pub ctl_stack_size: u32,
     pub vram_bytes: u64,
+    pub pci_domain: u32,
+    pub pci_location_id: u32,
     pub has_display: bool,
+}
+
+impl GpuNodeInfo {
+    /// Lowercase PCI bus ID formatted as `"domain:bus:device.function"` (e.g. `"0000:09:00.0"`).
+    pub fn pci_bus_id(&self) -> String {
+        let bus = (self.pci_location_id >> 8) & 0xFF;
+        let dev = (self.pci_location_id >> 3) & 0x1F;
+        let func = self.pci_location_id & 0x07;
+        format!("{:04x}:{:02x}:{:02x}.{:x}", self.pci_domain, bus, dev, func)
+    }
 }
 
 fn parse_kv_file(path: &Path) -> Vec<(String, u64)> {
@@ -134,6 +146,8 @@ pub fn discover_gpus() -> Result<Vec<GpuNodeInfo>, std::io::Error> {
             cwsr_size: get_prop(&props, "cwsr_size") as u32,
             ctl_stack_size: get_prop(&props, "ctl_stack_size") as u32,
             vram_bytes,
+            pci_domain: get_prop(&props, "domain") as u32,
+            pci_location_id: get_prop(&props, "location_id") as u32,
             has_display,
         });
     }

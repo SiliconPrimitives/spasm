@@ -195,6 +195,40 @@ pub fn encode_vop3(
     Ok(())
 }
 
+/// Encode GFX12 VOP3P dot-product instruction (`v_dot2_f32_f16`, `v_dot2_f32_bf16`).
+pub fn encode_vop3p(
+    op: Vop3pOp,
+    vdst: u8,
+    src0: Src,
+    src1: Src,
+    src2: Src,
+    out: &mut Vec<u32>,
+) -> Result<(), IsaError> {
+    let (c0, l0) = src0.encode_9bit();
+    let (c1, l1) = src1.encode_9bit();
+    let (c2, l2) = src2.encode_9bit();
+    let mut lit: Option<u32> = None;
+    for l in [l0, l1, l2].into_iter().flatten() {
+        if let Some(prev) = lit {
+            if prev != l {
+                return Err(IsaError::InvalidInstruction(
+                    "VOP3P supports at most one distinct 32-bit literal",
+                ));
+            }
+        } else {
+            lit = Some(l);
+        }
+    }
+    let w0 = VOP3P_PREFIX | (((op as u32) & 0x3FF) << 16) | (1 << 14) | (vdst as u32);
+    let w1 = (3 << 27) | ((c2 as u32) << 18) | ((c1 as u32) << 9) | (c0 as u32);
+    out.push(w0);
+    out.push(w1);
+    if let Some(v) = lit {
+        out.push(v);
+    }
+    Ok(())
+}
+
 /// Encode GFX12 Wave32 VOP3P-WMMA instruction (`v_wmma_f32_16x16x16_*`).
 #[inline]
 pub const fn encode_wmma(op: WmmaOp, vdst: u8, vsrc0: u8, vsrc1: u8, vsrc2: u8) -> [u32; 2] {
@@ -268,12 +302,30 @@ const _: () = assert!(size_of::<AmdhsaKernelDescriptor>() == 64);
 pub const CODE_ENTRY_OFFSET: usize = 256;
 
 /// Build a ready-to-load RDNA4 (GFX12) code object blob from encoded machine words
-/// plus resource metadata (VGPR count, LDS bytes, kernarg size).
+/// plus resource metadata (VGPR count, LDS bytes, kernarg size, and `rsrc2` grid flags).
 pub fn build_code_object(
     words: &[u32],
     vgpr_count: u32,
     lds_bytes: u32,
     kernarg_size: u32,
+) -> Vec<u8> {
+    build_code_object_with_flags(words, vgpr_count, lds_bytes, kernarg_size, 0)
+}
+
+/// Bit flags packed into `spasm` bytecode header `flags` for RDNA4 kernel launch dimensions:
+/// - bit 0: enable `TGID_Y_EN` (2D/3D workgroup IDs)
+/// - bit 1: enable `TGID_Z_EN` (3D workgroup IDs)
+/// - bits 3..2: `TIDIG_COMP_CNT` (0 = X only, 1 = X+Y, 2 = X+Y+Z packed in `v0`)
+pub const KERNEL_FLAG_TGID_Y: u16 = 1 << 0;
+pub const KERNEL_FLAG_TGID_Z: u16 = 1 << 1;
+pub const KERNEL_FLAG_TIDIG_SHIFT: u16 = 2;
+
+pub fn build_code_object_with_flags(
+    words: &[u32],
+    vgpr_count: u32,
+    lds_bytes: u32,
+    kernarg_size: u32,
+    kernel_flags: u16,
 ) -> Vec<u8> {
     // Pad with 64 DWORDs (256 bytes) of `s_code_end` for SQ prefetch safety.
     let total_words = words.len() + 64;
@@ -288,8 +340,14 @@ pub fn build_code_object(
 
     // COMPUTE_PGM_RSRC2:
     // - USER_SGPR_COUNT [5:1] = 2 (kernarg_segment_ptr in s[0:1])
-    // - ENABLE_SGPR_WORKGROUP_ID_X [7] = 1 (workgroup_id_x in s2)
-    let rsrc2: u32 = (2 << 1) | (1 << 7);
+    // - ENABLE_SGPR_WORKGROUP_ID_X [7] = 1
+    // - ENABLE_SGPR_WORKGROUP_ID_Y [8] = from kernel_flags bit 0
+    // - ENABLE_SGPR_WORKGROUP_ID_Z [9] = from kernel_flags bit 1
+    // - ENABLE_VGPR_WORKITEM_ID [12:11] = from kernel_flags bits [3:2]
+    let tgid_y = u32::from((kernel_flags & KERNEL_FLAG_TGID_Y) != 0);
+    let tgid_z = u32::from((kernel_flags & KERNEL_FLAG_TGID_Z) != 0);
+    let tidig = ((kernel_flags >> KERNEL_FLAG_TIDIG_SHIFT) & 0x3) as u32;
+    let rsrc2: u32 = (2 << 1) | (1 << 7) | (tgid_y << 8) | (tgid_z << 9) | (tidig << 11);
 
     // kernel_code_properties:
     // - ENABLE_SGPR_KERNARG_SEGMENT_PTR [3] = 1

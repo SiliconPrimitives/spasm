@@ -96,6 +96,19 @@ impl Context {
         &self.gpus
     }
 
+    /// Query live free VRAM in bytes for `index` via `AMDKFD_IOC_AVAILABLE_MEMORY`.
+    pub fn available_vram_bytes(&self, index: usize) -> Result<u64, RuntimeError> {
+        let info = self.gpus.get(index).ok_or(RuntimeError::NoDevice)?;
+        let mut args = KfdIoctlGetAvailableMemoryArgs {
+            available: 0,
+            gpu_id: info.gpu_id,
+            pad: 0,
+        };
+        kfd_ioctl(self.kfd_fd, AMDKFD_IOC_AVAILABLE_MEMORY, &mut args)
+            .map_err(|e| RuntimeError::Os("AMDKFD_IOC_AVAILABLE_MEMORY", e))?;
+        Ok(args.available)
+    }
+
     pub fn open_device(self: &Arc<Self>, index: usize) -> Result<Arc<Device>, RuntimeError> {
         let info = self.gpus.get(index).ok_or(RuntimeError::NoDevice)?.clone();
         Device::open(Arc::clone(self), info)
@@ -161,6 +174,29 @@ impl VaAllocator {
         Err(RuntimeError::OutOfMemory(
             "failed to find free VA slot in GPUVM aperture",
         ))
+    }
+}
+
+/// Memory placement for GPU buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MemKind {
+    /// CPU-mapped coherent GTT (system RAM accessible by GPU).
+    HostCoherent = 0,
+    /// CPU-mapped public VRAM (Resizable BAR — fast GPU bandwidth + direct host access).
+    VramPublic = 1,
+    /// Device-local VRAM (no CPU mapping).
+    VramLocal = 2,
+}
+
+impl MemKind {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::HostCoherent),
+            1 => Some(Self::VramPublic),
+            2 => Some(Self::VramLocal),
+            _ => None,
+        }
     }
 }
 
@@ -260,17 +296,46 @@ impl Device {
     }
 
     pub fn alloc_buffer(self: &Arc<Self>, size: usize) -> Result<GpuBuffer, RuntimeError> {
+        self.alloc_buffer_ex(size, MemKind::HostCoherent)
+    }
+
+    pub fn alloc_buffer_ex(
+        self: &Arc<Self>,
+        size: usize,
+        kind: MemKind,
+    ) -> Result<GpuBuffer, RuntimeError> {
         if size == 0 {
             return Err(RuntimeError::InvalidArg("buffer size must be > 0"));
         }
-        // CPU-visible coherent GTT allocation (zero-copy between host and GPU).
-        let flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
-            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-            | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
-            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
-            | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
-            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-        self.alloc_raw(size, flags, true, false)
+        let (flags, cpu_map) = match kind {
+            MemKind::HostCoherent => (
+                KFD_IOC_ALLOC_MEM_FLAGS_GTT
+                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+                    | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
+                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
+                true,
+            ),
+            MemKind::VramPublic => (
+                KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+                    | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
+                true,
+            ),
+            MemKind::VramLocal => (
+                KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
+                false,
+            ),
+        };
+        self.alloc_raw(size, flags, cpu_map, false)
     }
 
     pub(crate) fn alloc_raw(
@@ -427,8 +492,14 @@ impl Device {
     }
 
     pub fn load_kernel(self: &Arc<Self>, bytecode: &[u8]) -> Result<Kernel, RuntimeError> {
-        let code_obj = rdna4::lower_to_code_object(bytecode)?;
-        // Code object lives in executable public VRAM (or coherent GTT).
+        let l = rdna4::lower_detailed(bytecode)?;
+        let code_obj = rdna4::build_code_object_with_flags(
+            &l.words,
+            l.vgpr_count,
+            l.lds_bytes,
+            l.kernarg_size,
+            l.kernel_flags,
+        );
         let flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
             | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
@@ -440,7 +511,10 @@ impl Device {
             ptr::copy_nonoverlapping(code_obj.as_ptr(), buf.host_ptr, code_obj.len());
         }
         fence(Ordering::SeqCst);
-        Ok(Kernel { code_buf: buf })
+        Ok(Kernel {
+            code_buf: buf,
+            lds_bytes: l.lds_bytes,
+        })
     }
 }
 
@@ -477,6 +551,57 @@ impl GpuBuffer {
     pub fn size(&self) -> usize {
         self.size
     }
+
+    pub fn upload(&self, offset: usize, src: &[u8]) -> Result<(), RuntimeError> {
+        if self.host_ptr.is_null() {
+            return Err(RuntimeError::InvalidArg("buffer is not CPU-mapped"));
+        }
+        let end = offset
+            .checked_add(src.len())
+            .ok_or(RuntimeError::InvalidArg("upload offset overflow"))?;
+        if end > self.size {
+            return Err(RuntimeError::InvalidArg("upload out of bounds"));
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), self.host_ptr.add(offset), src.len());
+        }
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    pub fn download(&self, offset: usize, dst: &mut [u8]) -> Result<(), RuntimeError> {
+        if self.host_ptr.is_null() {
+            return Err(RuntimeError::InvalidArg("buffer is not CPU-mapped"));
+        }
+        let end = offset
+            .checked_add(dst.len())
+            .ok_or(RuntimeError::InvalidArg("download offset overflow"))?;
+        if end > self.size {
+            return Err(RuntimeError::InvalidArg("download out of bounds"));
+        }
+        fence(Ordering::Acquire);
+        unsafe {
+            ptr::copy_nonoverlapping(self.host_ptr.add(offset), dst.as_mut_ptr(), dst.len());
+        }
+        Ok(())
+    }
+
+    pub fn memset(&self, offset: usize, value: u8, len: usize) -> Result<(), RuntimeError> {
+        if self.host_ptr.is_null() {
+            return Err(RuntimeError::InvalidArg("buffer is not CPU-mapped"));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or(RuntimeError::InvalidArg("memset offset overflow"))?;
+        if end > self.size {
+            return Err(RuntimeError::InvalidArg("memset out of bounds"));
+        }
+        unsafe {
+            ptr::write_bytes(self.host_ptr.add(offset), value, len);
+        }
+        fence(Ordering::Release);
+        Ok(())
+    }
 }
 
 impl Drop for GpuBuffer {
@@ -509,28 +634,37 @@ impl Drop for GpuBuffer {
 
 pub struct Kernel {
     code_buf: GpuBuffer,
+    lds_bytes: u32,
 }
 
 impl Kernel {
     pub fn descriptor_va(&self) -> u64 {
         self.code_buf.gpu_va()
     }
+
+    pub fn lds_bytes(&self) -> u32 {
+        self.lds_bytes
+    }
 }
 
 const AQL_RING_SIZE: usize = 64 * 1024; // 1024 packets of 64 bytes
 const AQL_RING_PACKETS: u64 = (AQL_RING_SIZE / 64) as u64;
+const KERNARG_RING_SIZE: usize = 4 * 1024 * 1024; // 4 MiB zero-syscall kernarg arena
 const DOORBELL_MAP_SIZE: usize = 8192; // 2 pages on GFX10/11/12
 
-/// User-mode HSA AQL compute queue on `/dev/kfd`.
+/// User-mode HSA AQL compute queue on `/dev/kfd` with persistent kernarg ring.
 pub struct Queue {
     dev: Arc<Device>,
     queue_id: u32,
     doorbell_map: *mut c_void,
     doorbell_ptr: *const AtomicU64,
     next_packet_id: u64,
+    in_flight: u64,
+    kernarg_cursor: usize,
     // Backing buffers MUST live longer than `queue_id` (destroyed first in Drop).
     ring_buf: GpuBuffer,
     ctrl_buf: GpuBuffer, // [0..8] wptr, [64..72] rptr, [128..192] AmdSignal
+    kernarg_buf: GpuBuffer,
     _eop_buf: GpuBuffer,
     _cwsr_buf: GpuBuffer,
 }
@@ -567,6 +701,9 @@ impl Queue {
         unsafe {
             ptr::write_bytes(ctrl_buf.host_ptr, 0, 4096);
         }
+
+        // 2b. Persistent 4 MiB coherent kernarg ring (zero syscalls per kernel dispatch).
+        let kernarg_buf = dev.alloc_raw(KERNARG_RING_SIZE, gtt_flags, true, false)?;
 
         // 3. EOP (End-of-Pipe) buffer in VRAM (4 KiB).
         let eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
@@ -644,8 +781,11 @@ impl Queue {
             doorbell_map: db_map,
             doorbell_ptr,
             next_packet_id: 0,
+            in_flight: 0,
+            kernarg_cursor: 0,
             ring_buf,
             ctrl_buf,
+            kernarg_buf,
             _eop_buf: eop_buf,
             _cwsr_buf: cwsr_buf,
         })
@@ -672,6 +812,7 @@ impl Queue {
             (*self.doorbell_ptr).store(packet_id, Ordering::Release);
         }
         self.next_packet_id = packet_id + 1;
+        self.in_flight += 1;
     }
 
     fn wait_signal(&self, timeout_ms: u32) -> Result<u64, RuntimeError> {
@@ -719,46 +860,61 @@ impl Queue {
         }
 
         self.ring_doorbell(idx);
-        self.wait_signal(timeout_ms)
+        let rptr = self.wait_signal(timeout_ms)?;
+        self.in_flight = 0;
+        self.kernarg_cursor = 0;
+        Ok(rptr)
     }
 
-    /// Dispatch an RDNA4 kernel synchronously on this AQL queue.
+    /// Wait until all previously submitted async packets on this queue complete.
+    pub fn sync(&mut self, timeout_ms: u32) -> Result<(), RuntimeError> {
+        if self.in_flight == 0 {
+            return Ok(());
+        }
+        self.barrier_sync(timeout_ms)?;
+        Ok(())
+    }
+
+    /// Enqueue a kernel dispatch asynchronously using the persistent kernarg ring (zero syscalls).
     #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_sync(
+    pub fn dispatch_async(
         &mut self,
         kernel: &Kernel,
         grid: [u32; 3],
         workgroup: [u16; 3],
+        dynamic_lds_bytes: u32,
         kernarg: Option<&[u8]>,
-        timeout_ms: u32,
-    ) -> Result<u64, RuntimeError> {
-        // Optional kernarg buffer kept alive until dispatch completes.
-        let kernarg_buf = if let Some(bytes) = kernarg {
-            if !bytes.is_empty() {
-                let buf = self.dev.alloc_buffer(bytes.len())?;
-                unsafe {
-                    ptr::copy_nonoverlapping(bytes.as_ptr(), buf.host_ptr(), bytes.len());
-                }
-                fence(Ordering::SeqCst);
-                Some(buf)
-            } else {
-                None
+    ) -> Result<(), RuntimeError> {
+        let arg_bytes = kernarg.unwrap_or(&[]);
+        let arg_aligned = align_up(arg_bytes.len(), 64);
+        if arg_aligned > KERNARG_RING_SIZE {
+            return Err(RuntimeError::InvalidArg("kernarg exceeds kernarg ring size"));
+        }
+
+        // Flush queue automatically before AQL ring or kernarg ring wraps around live entries.
+        if self.in_flight >= AQL_RING_PACKETS - 4
+            || (arg_aligned > 0 && self.kernarg_cursor + arg_aligned > KERNARG_RING_SIZE)
+        {
+            self.sync(10_000)?;
+        }
+
+        let kernarg_va = if !arg_bytes.is_empty() {
+            let off = self.kernarg_cursor;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    arg_bytes.as_ptr(),
+                    self.kernarg_buf.host_ptr.add(off),
+                    arg_bytes.len(),
+                );
             }
+            self.kernarg_cursor += arg_aligned;
+            self.kernarg_buf.gpu_va() + off as u64
         } else {
-            None
+            0
         };
 
         let idx = self.next_packet_id;
         let slot = (idx % AQL_RING_PACKETS) as usize;
-
-        let (sig, sig_va) = self.signal_mut();
-        sig.kind = AMD_SIGNAL_KIND_USER;
-        sig.value.store(1, Ordering::Relaxed);
-        sig.event_mailbox_ptr = 0;
-        sig.event_id = 0;
-        sig.start_ts = 0;
-        sig.end_ts = 0;
-        sig.queue_ptr = 0;
 
         let dims: u16 = if grid[2] > 1 || workgroup[2] > 1 {
             3
@@ -767,6 +923,8 @@ impl Queue {
         } else {
             1
         };
+
+        let total_lds = kernel.lds_bytes().saturating_add(dynamic_lds_bytes);
 
         unsafe {
             let pkt = &mut *(self.ring_buf.host_ptr.add(slot * 64) as *mut HsaKernelDispatchPacket);
@@ -779,12 +937,12 @@ impl Queue {
             pkt.grid_size_y = grid[1];
             pkt.grid_size_z = grid[2];
             pkt.private_segment_size = 0;
-            pkt.group_segment_size = 0;
+            pkt.group_segment_size = total_lds;
             pkt.kernel_object = kernel.descriptor_va();
-            pkt.kernarg_address = kernarg_buf.as_ref().map_or(0, |b| b.gpu_va());
+            pkt.kernarg_address = kernarg_va;
             pkt.reserved2 = 0;
-            pkt.completion_signal = sig_va;
-            // Write header LAST with release ordering.
+            pkt.completion_signal = 0;
+            // Write header LAST with release ordering (barrier=true keeps queue ordered).
             pkt.header.store(
                 aql_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, true),
                 Ordering::Release,
@@ -792,9 +950,21 @@ impl Queue {
         }
 
         self.ring_doorbell(idx);
-        let rptr = self.wait_signal(timeout_ms)?;
-        drop(kernarg_buf);
-        Ok(rptr)
+        Ok(())
+    }
+
+    /// Dispatch an RDNA4 kernel synchronously on this AQL queue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_sync(
+        &mut self,
+        kernel: &Kernel,
+        grid: [u32; 3],
+        workgroup: [u16; 3],
+        kernarg: Option<&[u8]>,
+        timeout_ms: u32,
+    ) -> Result<u64, RuntimeError> {
+        self.dispatch_async(kernel, grid, workgroup, 0, kernarg)?;
+        self.barrier_sync(timeout_ms)
     }
 }
 

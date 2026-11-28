@@ -4,29 +4,50 @@ pub mod operand;
 pub mod table;
 
 pub use decode::{disassemble, disassemble_to_string, DecodedInst};
-pub use encode::{build_code_object, AmdhsaKernelDescriptor, CODE_ENTRY_OFFSET};
+pub use encode::{
+    build_code_object, build_code_object_with_flags, AmdhsaKernelDescriptor, CODE_ENTRY_OFFSET,
+    KERNEL_FLAG_TGID_Y, KERNEL_FLAG_TGID_Z, KERNEL_FLAG_TIDIG_SHIFT,
+};
 pub use operand::{
     Scope, Src, SGPR_EXEC_HI, SGPR_EXEC_LO, SGPR_M0, SGPR_NULL, SGPR_TTMP0, SGPR_TTMP7, SGPR_TTMP9,
     SGPR_VCC_HI, SGPR_VCC_LO,
 };
 pub use table::{
     lookup, lookup_mnemonic, Format, InstDesc, SmemOp, Sop1Op, Sop2Op, SopcOp, SoppOp, VdsOp,
-    VglobalOp, Vop1Op, Vop2Op, Vop3Op, VopcOp, WmmaOp, ISA_TABLE,
+    VglobalOp, Vop1Op, Vop2Op, Vop3Op, Vop3pOp, VopcOp, WmmaOp, ISA_TABLE,
 };
 
 use crate::{decode_bytecode, IsaError, Op};
 
-/// Lower `spasm` bytecode to a ready-to-load RDNA4 (GFX12) code object blob:
-/// - Resolves symbolic labels and relative SOPP branches
-/// - Automatically computes Wave32 VGPR usage for `COMPUTE_PGM_RSRC1`
-/// - Prepends the 64-byte `AmdhsaKernelDescriptor` + 256-byte alignment + `s_code_end` pad
+/// Lowered RDNA4 machine code + kernel descriptor resource metadata.
+#[derive(Debug, Clone)]
+pub struct LoweredRdna4 {
+    pub words: Vec<u32>,
+    pub vgpr_count: u32,
+    pub lds_bytes: u32,
+    pub kernarg_size: u32,
+    pub kernel_flags: u16,
+}
+
+/// Lower `spasm` bytecode to a ready-to-load RDNA4 (GFX12) code object blob.
 pub fn lower_to_code_object(bytecode: &[u8]) -> Result<Vec<u8>, IsaError> {
-    let (words, vgpr_count, lds_bytes, kernarg_size) = lower_to_words(bytecode)?;
-    Ok(build_code_object(&words, vgpr_count, lds_bytes, kernarg_size))
+    let l = lower_detailed(bytecode)?;
+    Ok(build_code_object_with_flags(
+        &l.words,
+        l.vgpr_count,
+        l.lds_bytes,
+        l.kernarg_size,
+        l.kernel_flags,
+    ))
 }
 
 /// Lower `spasm` bytecode to raw GFX12 machine words + `(vgpr_count, lds_bytes, kernarg_size)`.
 pub fn lower_to_words(bytecode: &[u8]) -> Result<(Vec<u32>, u32, u32, u32), IsaError> {
+    let l = lower_detailed(bytecode)?;
+    Ok((l.words, l.vgpr_count, l.lds_bytes, l.kernarg_size))
+}
+
+pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredRdna4, IsaError> {
     let decoded = decode_bytecode(bytecode)?;
     if !decoded.arch.is_rdna4() {
         return Err(IsaError::UnsupportedArch(decoded.arch as u32));
@@ -81,7 +102,9 @@ pub fn lower_to_words(bytecode: &[u8]) -> Result<(Vec<u32>, u32, u32, u32), IsaE
                 words.extend_from_slice(&encode::encode_smem(op, sdata, sbase, offset, scope, 0)?);
             }
             Op::Rdna4Vop1 { op, vdst, src0 } => {
-                max_vgpr = max_vgpr.max(vdst as u32 + 1);
+                if op != Vop1Op::VReadfirstlaneB32 {
+                    max_vgpr = max_vgpr.max(vdst as u32 + 1);
+                }
                 if let Some(v) = src0.vgpr_index() {
                     max_vgpr = max_vgpr.max(v as u32 + 1);
                 }
@@ -114,13 +137,30 @@ pub fn lower_to_words(bytecode: &[u8]) -> Result<(Vec<u32>, u32, u32, u32), IsaE
                 src1,
                 src2,
             } => {
-                max_vgpr = max_vgpr.max(vdst as u32 + 1);
+                if op != Vop3Op::VReadlaneB32 {
+                    max_vgpr = max_vgpr.max(vdst as u32 + 1);
+                }
                 for s in [Some(src0), Some(src1), src2].into_iter().flatten() {
                     if let Some(v) = s.vgpr_index() {
                         max_vgpr = max_vgpr.max(v as u32 + 1);
                     }
                 }
                 encode::encode_vop3(op, vdst, sdst, src0, src1, src2, &mut words)?;
+            }
+            Op::Rdna4Vop3p {
+                op,
+                vdst,
+                src0,
+                src1,
+                src2,
+            } => {
+                max_vgpr = max_vgpr.max(vdst as u32 + 1);
+                for s in [src0, src1, src2] {
+                    if let Some(v) = s.vgpr_index() {
+                        max_vgpr = max_vgpr.max(v as u32 + 1);
+                    }
+                }
+                encode::encode_vop3p(op, vdst, src0, src1, src2, &mut words)?;
             }
             Op::Rdna4Wmma {
                 op,
@@ -196,5 +236,11 @@ pub fn lower_to_words(bytecode: &[u8]) -> Result<(Vec<u32>, u32, u32, u32), IsaE
         words[pos] = encode::encode_sopp(op, rel_i16 as u16);
     }
 
-    Ok((words, max_vgpr, decoded.lds_bytes, decoded.kernarg_size))
+    Ok(LoweredRdna4 {
+        words,
+        vgpr_count: max_vgpr,
+        lds_bytes: decoded.lds_bytes,
+        kernarg_size: decoded.kernarg_size,
+        kernel_flags: decoded.flags,
+    })
 }

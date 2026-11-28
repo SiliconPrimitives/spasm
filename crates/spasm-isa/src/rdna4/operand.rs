@@ -167,16 +167,27 @@ pub fn format_vgpr_range(base: u8, count: u8) -> String {
     }
 }
 
-/// Check if a 32-bit bit pattern matches a standard AMD inline integer constant (`-16..=64`).
+/// Check if a 32-bit bit pattern matches a standard AMD inline integer (`-16..=64`)
+/// or inline IEEE-754 f32 constant (`±0.5, ±1.0, ±2.0, ±4.0`).
 #[inline]
 pub fn inline_const_u32(v: u32) -> Option<u16> {
     let signed = v as i32;
     if (0..=64).contains(&signed) {
-        Some(0x80 + signed as u16)
-    } else if (-16..=-1).contains(&signed) {
-        Some(0xC0 + (-signed) as u16)
-    } else {
-        None
+        return Some(0x80 + signed as u16);
+    }
+    if (-16..=-1).contains(&signed) {
+        return Some(0xC0 + (-signed) as u16);
+    }
+    match v {
+        0x3F00_0000 => Some(0xF0), //  0.5f
+        0xBF00_0000 => Some(0xF1), // -0.5f
+        0x3F80_0000 => Some(0xF2), //  1.0f
+        0xBF80_0000 => Some(0xF3), // -1.0f
+        0x4000_0000 => Some(0xF4), //  2.0f
+        0xC000_0000 => Some(0xF5), // -2.0f
+        0x4080_0000 => Some(0xF6), //  4.0f
+        0xC080_0000 => Some(0xF7), // -4.0f
+        _ => None,
     }
 }
 

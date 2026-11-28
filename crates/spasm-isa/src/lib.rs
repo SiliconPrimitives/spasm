@@ -4,7 +4,7 @@ pub mod rdna4;
 pub use asm::{assemble, AsmError};
 pub use rdna4::{
     Scope, SmemOp, Sop1Op, Sop2Op, SopcOp, SoppOp, Src, VdsOp, VglobalOp, Vop1Op, Vop2Op, Vop3Op,
-    VopcOp, WmmaOp,
+    Vop3pOp, VopcOp, WmmaOp,
 };
 use std::fmt;
 
@@ -108,6 +108,13 @@ pub enum Op {
         src1: Src,
         src2: Option<Src>,
     },
+    Rdna4Vop3p {
+        op: Vop3pOp,
+        vdst: u8,
+        src0: Src,
+        src1: Src,
+        src2: Src,
+    },
     Rdna4Wmma {
         op: WmmaOp,
         vdst: u8,
@@ -150,11 +157,13 @@ const TAG_RDNA4_VOP3: u8 = 0x19;
 const TAG_RDNA4_WMMA: u8 = 0x1A;
 const TAG_RDNA4_VDS: u8 = 0x1B;
 const TAG_RDNA4_VGLOBAL: u8 = 0x1C;
+const TAG_RDNA4_VOP3P: u8 = 0x1D;
 
 /// Programmatic kernel builder emitting a flat instruction stream into bytecode.
 #[derive(Debug, Clone)]
 pub struct Builder {
     arch: Arch,
+    flags: u16,
     lds_bytes: u32,
     kernarg_size: u32,
     next_label: u32,
@@ -165,6 +174,7 @@ impl Builder {
     pub fn new(arch: Arch) -> Self {
         Self {
             arch,
+            flags: 0,
             lds_bytes: 0,
             kernarg_size: 0,
             next_label: 0,
@@ -174,6 +184,26 @@ impl Builder {
 
     pub fn arch(&self) -> Arch {
         self.arch
+    }
+
+    pub fn set_flags(&mut self, flags: u16) {
+        self.flags = flags;
+    }
+
+    pub fn set_wg_dims(&mut self, dims: u8) {
+        self.flags &= !(rdna4::KERNEL_FLAG_TGID_Y | rdna4::KERNEL_FLAG_TGID_Z);
+        if dims >= 2 {
+            self.flags |= rdna4::KERNEL_FLAG_TGID_Y;
+        }
+        if dims >= 3 {
+            self.flags |= rdna4::KERNEL_FLAG_TGID_Z;
+        }
+    }
+
+    pub fn set_tid_dims(&mut self, dims: u8) {
+        let cnt = dims.saturating_sub(1).min(2) as u16;
+        self.flags &= !(0x3 << rdna4::KERNEL_FLAG_TIDIG_SHIFT);
+        self.flags |= cnt << rdna4::KERNEL_FLAG_TIDIG_SHIFT;
     }
 
     pub fn set_lds_bytes(&mut self, bytes: u32) {
@@ -339,6 +369,25 @@ impl Builder {
         Ok(())
     }
 
+    pub fn emit_rdna4_vop3p(
+        &mut self,
+        op: Vop3pOp,
+        vdst: u8,
+        src0: Src,
+        src1: Src,
+        src2: Src,
+    ) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        self.ops.push(Op::Rdna4Vop3p {
+            op,
+            vdst,
+            src0,
+            src1,
+            src2,
+        });
+        Ok(())
+    }
+
     pub fn emit_rdna4_wmma(
         &mut self,
         op: WmmaOp,
@@ -416,7 +465,7 @@ impl Builder {
         let mut out = Vec::with_capacity(24 + self.ops.len() * 10);
         out.extend_from_slice(&BYTECODE_MAGIC);
         out.extend_from_slice(&BYTECODE_VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&self.flags.to_le_bytes());
         out.extend_from_slice(&(self.arch as u32).to_le_bytes());
         out.extend_from_slice(&self.lds_bytes.to_le_bytes());
         out.extend_from_slice(&self.kernarg_size.to_le_bytes());
@@ -521,6 +570,20 @@ impl Builder {
                         }
                         None => out.push(0),
                     }
+                }
+                Op::Rdna4Vop3p {
+                    op,
+                    vdst,
+                    src0,
+                    src1,
+                    src2,
+                } => {
+                    out.push(TAG_RDNA4_VOP3P);
+                    out.extend_from_slice(&(op as u16).to_le_bytes());
+                    out.push(vdst);
+                    write_src(&mut out, src0);
+                    write_src(&mut out, src1);
+                    write_src(&mut out, src2);
                 }
                 Op::Rdna4Wmma {
                     op,
@@ -678,9 +741,13 @@ pub(crate) fn decode_sop2_op(v: u16) -> Result<Sop2Op, IsaError> {
     match v {
         0x00 => Ok(Sop2Op::SAddCoU32),
         0x01 => Ok(Sop2Op::SSubCoU32),
+        0x02 => Ok(Sop2Op::SAddCoI32),
+        0x03 => Ok(Sop2Op::SSubCoI32),
         0x04 => Ok(Sop2Op::SAddCoCiU32),
         0x08 => Ok(Sop2Op::SLshlB32),
         0x0A => Ok(Sop2Op::SLshrB32),
+        0x13 => Ok(Sop2Op::SMinU32),
+        0x15 => Ok(Sop2Op::SMaxU32),
         0x16 => Ok(Sop2Op::SAndB32),
         0x18 => Ok(Sop2Op::SOrB32),
         0x1A => Ok(Sop2Op::SXorB32),
@@ -717,9 +784,13 @@ pub(crate) fn decode_vop1_op(v: u16) -> Result<Vop1Op, IsaError> {
     match v {
         0x00 => Ok(Vop1Op::VNop),
         0x01 => Ok(Vop1Op::VMovB32),
+        0x02 => Ok(Vop1Op::VReadfirstlaneB32),
         0x05 => Ok(Vop1Op::VCvtF32I32),
         0x06 => Ok(Vop1Op::VCvtF32U32),
+        0x07 => Ok(Vop1Op::VCvtU32F32),
         0x08 => Ok(Vop1Op::VCvtI32F32),
+        0x0A => Ok(Vop1Op::VCvtF16F32),
+        0x0B => Ok(Vop1Op::VCvtF32F16),
         0x25 => Ok(Vop1Op::VExpF32),
         0x27 => Ok(Vop1Op::VLogF32),
         0x2A => Ok(Vop1Op::VRcpF32),
@@ -736,11 +807,13 @@ pub(crate) fn decode_vop2_op(v: u16) -> Result<Vop2Op, IsaError> {
         0x01 => Ok(Vop2Op::VCndmaskB32),
         0x03 => Ok(Vop2Op::VAddF32),
         0x04 => Ok(Vop2Op::VSubF32),
+        0x05 => Ok(Vop2Op::VSubrevF32),
         0x08 => Ok(Vop2Op::VMulF32),
         0x15 => Ok(Vop2Op::VMinNumF32),
         0x16 => Ok(Vop2Op::VMaxNumF32),
         0x18 => Ok(Vop2Op::VLshlrevB32),
         0x19 => Ok(Vop2Op::VLshrrevB32),
+        0x1A => Ok(Vop2Op::VAshrrevI32),
         0x1B => Ok(Vop2Op::VAndB32),
         0x1C => Ok(Vop2Op::VOrB32),
         0x1D => Ok(Vop2Op::VXorB32),
@@ -755,10 +828,16 @@ pub(crate) fn decode_vop2_op(v: u16) -> Result<Vop2Op, IsaError> {
 pub(crate) fn decode_vopc_op(v: u16) -> Result<VopcOp, IsaError> {
     match v {
         0x11 => Ok(VopcOp::VCmpLtF32),
+        0x12 => Ok(VopcOp::VCmpEqF32),
+        0x13 => Ok(VopcOp::VCmpLeF32),
         0x14 => Ok(VopcOp::VCmpGtF32),
+        0x16 => Ok(VopcOp::VCmpGeF32),
         0x41 => Ok(VopcOp::VCmpLtI32),
         0x49 => Ok(VopcOp::VCmpLtU32),
         0x4A => Ok(VopcOp::VCmpEqU32),
+        0x4B => Ok(VopcOp::VCmpLeU32),
+        0x4C => Ok(VopcOp::VCmpGtU32),
+        0x4D => Ok(VopcOp::VCmpNeU32),
         0x4E => Ok(VopcOp::VCmpGeU32),
         _ => Err(IsaError::InvalidBytecode("invalid VOPC opcode")),
     }
@@ -767,12 +846,28 @@ pub(crate) fn decode_vopc_op(v: u16) -> Result<VopcOp, IsaError> {
 pub(crate) fn decode_vop3_op(v: u16) -> Result<Vop3Op, IsaError> {
     match v {
         0x20B => Ok(Vop3Op::VMadU32U24),
+        0x210 => Ok(Vop3Op::VBfeU32),
+        0x211 => Ok(Vop3Op::VBfeI32),
         0x213 => Ok(Vop3Op::VFmaF32),
+        0x244 => Ok(Vop3Op::VPermB32),
         0x246 => Ok(Vop3Op::VLshlAddU32),
         0x255 => Ok(Vop3Op::VAdd3U32),
+        0x257 => Ok(Vop3Op::VAndOrB32),
+        0x25B => Ok(Vop3Op::VPermlane16B32),
         0x300 => Ok(Vop3Op::VAddCoU32),
+        0x301 => Ok(Vop3Op::VSubCoU32),
         0x32C => Ok(Vop3Op::VMulLoU32),
+        0x32D => Ok(Vop3Op::VMulHiU32),
+        0x360 => Ok(Vop3Op::VReadlaneB32),
         _ => Err(IsaError::InvalidBytecode("invalid VOP3 opcode")),
+    }
+}
+
+pub(crate) fn decode_vop3p_op(v: u16) -> Result<Vop3pOp, IsaError> {
+    match v {
+        0x013 => Ok(Vop3pOp::VDot2F32F16),
+        0x01A => Ok(Vop3pOp::VDot2F32Bf16),
+        _ => Err(IsaError::InvalidBytecode("invalid VOP3P opcode")),
     }
 }
 
@@ -789,9 +884,11 @@ pub(crate) fn decode_wmma_op(v: u16) -> Result<WmmaOp, IsaError> {
 pub(crate) fn decode_vds_op(v: u16) -> Result<VdsOp, IsaError> {
     match v {
         0x0D => Ok(VdsOp::DsStoreB32),
+        0x35 => Ok(VdsOp::DsSwizzleB32),
         0x36 => Ok(VdsOp::DsLoadB32),
         0x4D => Ok(VdsOp::DsStoreB64),
         0x76 => Ok(VdsOp::DsLoadB64),
+        0xB3 => Ok(VdsOp::DsBpermuteB32),
         0xDF => Ok(VdsOp::DsStoreB128),
         0xFF => Ok(VdsOp::DsLoadB128),
         _ => Err(IsaError::InvalidBytecode("invalid VDS opcode")),
@@ -800,9 +897,15 @@ pub(crate) fn decode_vds_op(v: u16) -> Result<VdsOp, IsaError> {
 
 pub(crate) fn decode_vglobal_op(v: u16) -> Result<VglobalOp, IsaError> {
     match v {
+        0x10 => Ok(VglobalOp::GlobalLoadU8),
+        0x11 => Ok(VglobalOp::GlobalLoadI8),
+        0x12 => Ok(VglobalOp::GlobalLoadU16),
+        0x13 => Ok(VglobalOp::GlobalLoadI16),
         0x14 => Ok(VglobalOp::GlobalLoadB32),
         0x15 => Ok(VglobalOp::GlobalLoadB64),
         0x17 => Ok(VglobalOp::GlobalLoadB128),
+        0x18 => Ok(VglobalOp::GlobalStoreB8),
+        0x19 => Ok(VglobalOp::GlobalStoreB16),
         0x1A => Ok(VglobalOp::GlobalStoreB32),
         0x1B => Ok(VglobalOp::GlobalStoreB64),
         0x1D => Ok(VglobalOp::GlobalStoreB128),
@@ -815,6 +918,7 @@ pub(crate) fn decode_vglobal_op(v: u16) -> Result<VglobalOp, IsaError> {
 #[derive(Debug, Clone)]
 pub struct DecodedBytecode {
     pub arch: Arch,
+    pub flags: u16,
     pub lds_bytes: u32,
     pub kernarg_size: u32,
     pub ops: Vec<Op>,
@@ -831,6 +935,7 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
     if version != BYTECODE_VERSION {
         return Err(IsaError::InvalidBytecode("unsupported bytecode version"));
     }
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
     let mut pos = 8;
     let arch_raw = read_u32(bytes, &mut pos)?;
     let arch = Arch::from_u32(arch_raw).ok_or(IsaError::UnsupportedArch(arch_raw))?;
@@ -937,6 +1042,20 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
                     src2,
                 });
             }
+            TAG_RDNA4_VOP3P => {
+                let op = decode_vop3p_op(read_u16(bytes, &mut pos)?)?;
+                let vdst = read_u8(bytes, &mut pos)?;
+                let src0 = read_src(bytes, &mut pos)?;
+                let src1 = read_src(bytes, &mut pos)?;
+                let src2 = read_src(bytes, &mut pos)?;
+                ops.push(Op::Rdna4Vop3p {
+                    op,
+                    vdst,
+                    src0,
+                    src1,
+                    src2,
+                });
+            }
             TAG_RDNA4_WMMA => {
                 let op = decode_wmma_op(read_u16(bytes, &mut pos)?)?;
                 let vdst = read_u8(bytes, &mut pos)?;
@@ -994,6 +1113,7 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
 
     Ok(DecodedBytecode {
         arch,
+        flags,
         lds_bytes,
         kernarg_size,
         ops,

@@ -2,8 +2,8 @@
 
 use crate::rdna4::{
     self, Format, Scope, SmemOp, Sop1Op, Sop2Op, SopcOp, SoppOp, Src, VdsOp, VglobalOp, Vop1Op,
-    Vop2Op, Vop3Op, VopcOp, WmmaOp, SGPR_EXEC_HI, SGPR_EXEC_LO, SGPR_M0, SGPR_NULL, SGPR_TTMP0,
-    SGPR_VCC_HI, SGPR_VCC_LO,
+    Vop2Op, Vop3Op, Vop3pOp, VopcOp, WmmaOp, SGPR_EXEC_HI, SGPR_EXEC_LO, SGPR_M0, SGPR_NULL,
+    SGPR_TTMP0, SGPR_VCC_HI, SGPR_VCC_LO,
 };
 use crate::{Arch, Builder, IsaError};
 use std::collections::HashMap;
@@ -300,6 +300,8 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
     let mut arch = default_arch;
     let mut lds_bytes: u32 = 0;
     let mut kernarg_size: u32 = 0;
+    let mut wg_dims: u8 = 1;
+    let mut tid_dims: u8 = 1;
     let mut parsed_lines: Vec<ParsedLine<'_>> = Vec::new();
     let mut label_names: Vec<&str> = Vec::new();
 
@@ -359,6 +361,20 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
                     }
                     kernarg_size = v as u32;
                 }
+                ".wg_dims" => {
+                    let v = parse_i64(arg).map_err(|e| AsmError::new(line_no, e))?;
+                    if !(1..=3).contains(&v) {
+                        return Err(AsmError::new(line_no, ".wg_dims must be 1, 2, or 3"));
+                    }
+                    wg_dims = v as u8;
+                }
+                ".tid_dims" => {
+                    let v = parse_i64(arg).map_err(|e| AsmError::new(line_no, e))?;
+                    if !(1..=3).contains(&v) {
+                        return Err(AsmError::new(line_no, ".tid_dims must be 1, 2, or 3"));
+                    }
+                    tid_dims = v as u8;
+                }
                 _ => {
                     return Err(AsmError::new(line_no, format!("unknown directive '{dir}'")));
                 }
@@ -391,6 +407,8 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
     let mut builder = Builder::new(arch);
     builder.set_lds_bytes(lds_bytes);
     builder.set_kernarg_size(kernarg_size);
+    builder.set_wg_dims(wg_dims);
+    builder.set_tid_dims(tid_dims);
 
     // Pre-create all labels so forward branches resolve cleanly.
     let mut label_map: HashMap<&str, u32> = HashMap::new();
@@ -567,10 +585,14 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
                     if ops.len() != 2 {
                         return Err(format!("{} expects 2 operands", desc.mnemonic));
                     }
-                    let vdst = parse_vgpr(ops[0])?;
+                    let dst = if desc.mnemonic == "v_readfirstlane_b32" {
+                        parse_scalar(ops[0])?
+                    } else {
+                        parse_vgpr(ops[0])?
+                    };
                     let s0 = parse_src(ops[1])?;
                     builder
-                        .emit_rdna4_vop1(op, vdst, s0)
+                        .emit_rdna4_vop1(op, dst, s0)
                         .map_err(|e| e.to_string())
                 }
             }
@@ -622,7 +644,11 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
                         desc.mnemonic, expected
                     ));
                 }
-                let vdst = parse_vgpr(ops[0])?;
+                let vdst = if desc.mnemonic == "v_readlane_b32" {
+                    parse_scalar(ops[0])?
+                } else {
+                    parse_vgpr(ops[0])?
+                };
                 let s0 = parse_src(ops[1])?;
                 let s1 = parse_src(ops[2])?;
                 let s2 = if desc.num_srcs == 3 {
@@ -632,6 +658,19 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
                 };
                 builder
                     .emit_rdna4_vop3(op, vdst, 0, s0, s1, s2)
+                    .map_err(|e| e.to_string())
+            }
+            Format::Vop3p => {
+                let op = vop3p_from_u16(desc.opcode)?;
+                if ops.len() != 4 {
+                    return Err(format!("{} expects `vdst, src0, src1, src2`", desc.mnemonic));
+                }
+                let vdst = parse_vgpr(ops[0])?;
+                let s0 = parse_src(ops[1])?;
+                let s1 = parse_src(ops[2])?;
+                let s2 = parse_src(ops[3])?;
+                builder
+                    .emit_rdna4_vop3p(op, vdst, s0, s1, s2)
                     .map_err(|e| e.to_string())
             }
             Format::Vop3b => {
@@ -680,9 +719,6 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
             }
             Format::Vds => {
                 let op = vds_from_u16(desc.opcode)?;
-                if ops.len() != 2 {
-                    return Err(format!("{} expects 2 operands", desc.mnemonic));
-                }
                 let mut offset: u16 = 0;
                 for (k, v) in &mods {
                     match *k {
@@ -697,6 +733,9 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
                     }
                 }
                 if desc.is_store {
+                    if ops.len() != 2 {
+                        return Err(format!("{} expects 2 operands", desc.mnemonic));
+                    }
                     let vaddr = parse_vgpr(ops[0])?;
                     let (vdata, cnt) = parse_vgpr_range(ops[1])?;
                     if cnt != desc.src_regs {
@@ -708,7 +747,20 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
                     builder
                         .emit_rdna4_vds(op, 0, vaddr, vdata, offset)
                         .map_err(|e| e.to_string())
+                } else if desc.num_srcs == 2 {
+                    if ops.len() != 3 {
+                        return Err(format!("{} expects `vdst, vaddr, vdata`", desc.mnemonic));
+                    }
+                    let vdst = parse_vgpr(ops[0])?;
+                    let vaddr = parse_vgpr(ops[1])?;
+                    let vdata = parse_vgpr(ops[2])?;
+                    builder
+                        .emit_rdna4_vds(op, vdst, vaddr, vdata, offset)
+                        .map_err(|e| e.to_string())
                 } else {
+                    if ops.len() != 2 {
+                        return Err(format!("{} expects 2 operands", desc.mnemonic));
+                    }
                     let (vdst, cnt) = parse_vgpr_range(ops[0])?;
                     if cnt != desc.dst_regs {
                         return Err(format!(
@@ -819,6 +871,9 @@ fn vopc_from_u16(v: u16) -> Result<VopcOp, String> {
 }
 fn vop3_from_u16(v: u16) -> Result<Vop3Op, String> {
     crate::decode_vop3_op(v).map_err(|e| e.to_string())
+}
+fn vop3p_from_u16(v: u16) -> Result<Vop3pOp, String> {
+    crate::decode_vop3p_op(v).map_err(|e| e.to_string())
 }
 fn wmma_from_u16(v: u16) -> Result<WmmaOp, String> {
     crate::decode_wmma_op(v).map_err(|e| e.to_string())
@@ -936,5 +991,83 @@ mod tests {
         let err = assemble(src, None).unwrap_err();
         assert_eq!(err.line, 3);
         assert!(err.message.contains("VGPR"));
+    }
+
+    #[test]
+    fn assemble_inference_fp16_sub32_and_wave_ops_golden() {
+        let src = r#"
+            .arch gfx1201
+            .wg_dims 2
+            .tid_dims 2
+            global_load_u8 v1, v0, s[0:1] offset:-64
+            global_load_u16 v1, v0, s[0:1] offset:-64
+            global_store_b16 v0, v2, s[0:1] offset:-64
+            v_cvt_f32_f16 v5, v1
+            v_cvt_f16_f32 v5, v1
+            v_readfirstlane_b32 s5, v1
+            v_readlane_b32 s5, v1, s2
+            v_dot2_f32_f16 v5, v1, v2, s3
+            v_dot2_f32_bf16 v5, v1, v2, s3
+            ds_swizzle_b32 v8, v2 offset:0x401f
+            ds_bpermute_b32 v255, v255, v255 offset:4
+            s_add_co_i32 s0, s1, s2
+            s_sub_co_i32 s0, s1, s2
+            s_endpgm
+        "#;
+        let bc = assemble(src, None).unwrap();
+        let lowered = rdna4::lower_detailed(&bc).unwrap();
+        // Verify .wg_dims 2 (TGID_Y) and .tid_dims 2 (TIDIG=1) are recorded in flags.
+        assert_eq!(
+            lowered.kernel_flags,
+            rdna4::KERNEL_FLAG_TGID_Y | (1 << rdna4::KERNEL_FLAG_TIDIG_SHIFT)
+        );
+
+        let bytes: Vec<u8> = lowered
+            .words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let expected: Vec<u8> = vec![
+            // global_load_u8 v1, v0, s[0:1] offset:-64
+            0x00, 0x00, 0x04, 0xee, 0x01, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff,
+            // global_load_u16 v1, v0, s[0:1] offset:-64
+            0x00, 0x80, 0x04, 0xee, 0x01, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff,
+            // global_store_b16 v0, v2, s[0:1] offset:-64
+            0x00, 0x40, 0x06, 0xee, 0x00, 0x00, 0x00, 0x01, 0x00, 0xc0, 0xff, 0xff,
+            // v_cvt_f32_f16_e32 v5, v1
+            0x01, 0x17, 0x0a, 0x7e,
+            // v_cvt_f16_f32_e32 v5, v1
+            0x01, 0x15, 0x0a, 0x7e,
+            // v_readfirstlane_b32 s5, v1
+            0x01, 0x05, 0x0a, 0x7e,
+            // v_readlane_b32 s5, v1, s2
+            0x05, 0x00, 0x60, 0xd7, 0x01, 0x05, 0x00, 0x02,
+            // v_dot2_f32_f16 v5, v1, v2, s3
+            0x05, 0x40, 0x13, 0xcc, 0x01, 0x05, 0x0e, 0x18,
+            // v_dot2_f32_bf16 v5, v1, v2, s3
+            0x05, 0x40, 0x1a, 0xcc, 0x01, 0x05, 0x0e, 0x18,
+            // ds_swizzle_b32 v8, v2 offset:0x401f
+            0x1f, 0x40, 0xd4, 0xd8, 0x02, 0x00, 0x00, 0x08,
+            // ds_bpermute_b32 v255, v255, v255 offset:4
+            0x04, 0x00, 0xcc, 0xda, 0xff, 0xff, 0x00, 0xff,
+            // s_add_co_i32 s0, s1, s2
+            0x01, 0x02, 0x00, 0x81,
+            // s_sub_co_i32 s0, s1, s2
+            0x01, 0x02, 0x80, 0x81,
+            // s_endpgm
+            0x00, 0x00, 0xb0, 0xbf,
+        ];
+        assert_eq!(bytes, expected);
+
+        // Full disassemble -> re-assemble round-trip
+        let decoded = rdna4::disassemble(&lowered.words).unwrap();
+        let re_src: String = decoded
+            .iter()
+            .map(|d| d.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bc2 = assemble(&re_src, Some(Arch::Rdna4Gfx1201)).unwrap();
+        let l2 = rdna4::lower_detailed(&bc2).unwrap();
+        assert_eq!(lowered.words, l2.words, "round-trip mismatch:\n{re_src}");
     }
 }
