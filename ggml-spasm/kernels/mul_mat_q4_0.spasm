@@ -1,0 +1,87 @@
+; RDNA4 (gfx1201) MUL_MAT Q4_0 x F32 -> F32 (1 Wave32 per output row)
+; block_q4_0 = { ggml_half d (2B), uint8_t qs[16] (16B) } = 18 bytes per 32 elements.
+; Lanes 0..15 read low nibble of qs[lane], lanes 16..31 read high nibble of qs[lane-16].
+; Launch: grid = (M * 32, 1, 1), wg = (32, 1, 1)
+; Kernarg (s[0:1], 32 bytes):
+;   [0x00] ptr_a : u64 (src0 Q4_0 slice base)
+;   [0x08] ptr_b : u64 (src1 F32 vector base)
+;   [0x10] ptr_c : u64 (dst F32 vector base)
+;   [0x18] k     : u32 (multiple of 32)
+;   [0x1c] nb01  : u32 (byte stride between rows of src0)
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
+    s_wait_kmcnt       0
+
+    ; 64-bit row offset: ptr_a += (u64)row * nb01
+    v_mov_b32          v8, ttmp9
+    v_mul_lo_u32       v9, v8, s11
+    v_mul_hi_u32       v10, v8, s11
+    v_readfirstlane_b32 s12, v9
+    v_readfirstlane_b32 s13, v10
+    s_add_co_u32       s4, s4, s12
+    s_add_co_ci_u32    s5, s5, s13
+
+    s_lshr_b32         s10, s10, 5         ; n_blocks = K / 32
+    v_mov_b32          v1, 0               ; acc = 0.0f
+    s_mov_b32          s14, 0              ; blk_idx = 0
+    s_mov_b32          s15, 0              ; blk_byte_off = 0
+    s_mov_b32          s16, 0              ; x_blk_byte_off = 0
+
+    v_and_b32          v11, 15, v0         ; byte_idx = lane & 15
+    v_add_nc_u32       v11, 2, v11         ; qs_lane_off = 2 + (lane & 15)
+    v_lshrrev_b32      v13, 4, v0          ; hi_flag = lane >> 4 (0 or 1)
+    v_lshlrev_b32      v13, 2, v13         ; nibble_shift = 0 or 4
+    v_lshlrev_b32      v12, 2, v0          ; x_lane_byte_off = lane * 4
+
+blk_loop:
+    v_mov_b32          v2, s15             ; d_off = blk_byte_off
+    v_add_nc_u32       v3, s15, v11        ; q_off = blk_byte_off + 2 + (lane & 15)
+    v_add_nc_u32       v4, s16, v12        ; x_off = x_blk_byte_off + lane * 4
+    global_load_u16    v5, v2, s[4:5] scope:SCOPE_DEV
+    global_load_u8     v6, v3, s[4:5] scope:SCOPE_DEV
+    global_load_b32    v7, v4, s[6:7] scope:SCOPE_DEV
+    s_wait_loadcnt     0
+    v_cvt_f32_f16      v5, v5              ; d (f32)
+    v_bfe_u32          v6, v6, v13, 4      ; nibble in [0..15]
+    v_add_nc_u32       v6, -8, v6          ; signed q in [-8..+7]
+    v_cvt_f32_i32      v6, v6              ; q (f32)
+    v_mul_f32          v6, v6, v5          ; q * d
+    v_fma_f32          v1, v6, v7, v1      ; acc += (q * d) * x
+
+    s_add_co_u32       s15, s15, 18
+    s_add_co_u32       s16, s16, 128
+    s_add_co_u32       s14, s14, 1
+    s_cmp_lt_u32       s14, s10
+    s_cbranch_scc1     blk_loop
+
+    ; Wave32 butterfly sum reduction
+    ds_swizzle_b32     v6, v1 offset:0x401f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x201f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x101f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x081f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x041f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    v_cmp_eq_u32       vcc_lo, 0, v0
+    s_and_saveexec_b32 s17, vcc_lo
+    s_lshl_b32         s12, ttmp9, 2
+    v_mov_b32          v7, s12
+    global_store_b32   v7, v1, s[8:9] scope:SCOPE_DEV
+    s_wait_storecnt    0
+    s_endpgm

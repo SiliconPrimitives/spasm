@@ -1,0 +1,35 @@
+; RDNA4 (gfx1201) strided/broadcast F32 ADD: c[i] = a[i] + b[i]
+; Launch: grid = (align_up(n, 64), 1, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 48 bytes):
+;   [0x00] ptr_a : u64
+;   [0x08] ptr_b : u64
+;   [0x10] ptr_c : u64
+;   [0x18] n     : u32
+;   [0x1c] nb_a  : u32 (byte stride per element in a)
+;   [0x20] nb_b  : u32 (byte stride per element in b; 0 for broadcast)
+;   [0x24] nb_c  : u32 (byte stride per element in c)
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
+    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_SYS
+    s_wait_kmcnt       0
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s10, v1
+    s_and_saveexec_b32 s15, vcc_lo
+    s_cbranch_execz    done
+
+    v_mul_lo_u32       v2, v1, s11
+    v_mul_lo_u32       v3, v1, s12
+    v_mul_lo_u32       v4, v1, s13
+    global_load_b32    v5, v2, s[4:5] scope:SCOPE_DEV
+    global_load_b32    v6, v3, s[6:7] scope:SCOPE_DEV
+    s_wait_loadcnt     0
+    v_add_f32          v7, v5, v6
+    global_store_b32   v4, v7, s[8:9] scope:SCOPE_DEV
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

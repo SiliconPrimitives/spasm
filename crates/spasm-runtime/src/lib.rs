@@ -3,7 +3,8 @@ pub mod kfd;
 pub mod topology;
 
 use crate::aql::{
-    aql_header, AmdSignal, HsaBarrierAndPacket, HsaKernelDispatchPacket, AMD_SIGNAL_KIND_USER,
+    aql_header, aql_header_scopes, AmdSignal, HsaBarrierAndPacket, HsaKernelDispatchPacket,
+    AMD_SIGNAL_KIND_USER, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_SYSTEM,
     HSA_PACKET_TYPE_BARRIER_AND, HSA_PACKET_TYPE_INVALID, HSA_PACKET_TYPE_KERNEL_DISPATCH,
 };
 use crate::kfd::*;
@@ -322,7 +323,6 @@ impl Device {
                     | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
                     | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
                     | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
-                    | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
                     | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
                 true,
             ),
@@ -330,7 +330,6 @@ impl Device {
                 KFD_IOC_ALLOC_MEM_FLAGS_VRAM
                     | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
                     | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
-                    | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
                     | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
                 false,
             ),
@@ -942,9 +941,20 @@ impl Queue {
             pkt.kernarg_address = kernarg_va;
             pkt.reserved2 = 0;
             pkt.completion_signal = 0;
-            // Write header LAST with release ordering (barrier=true keeps queue ordered).
+            // First dispatch after sync acquires at SYSTEM scope (sees fresh host uploads);
+            // subsequent back-to-back dispatches stay hot in GPU L2/MALL at AGENT scope.
+            let acq_scope = if self.in_flight == 0 {
+                HSA_FENCE_SCOPE_SYSTEM
+            } else {
+                HSA_FENCE_SCOPE_AGENT
+            };
             pkt.header.store(
-                aql_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, true),
+                aql_header_scopes(
+                    HSA_PACKET_TYPE_KERNEL_DISPATCH,
+                    true,
+                    acq_scope,
+                    HSA_FENCE_SCOPE_AGENT,
+                ),
                 Ordering::Release,
             );
         }

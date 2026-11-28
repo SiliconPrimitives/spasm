@@ -1,0 +1,24 @@
+; RDNA4 (gfx1201) FILL F16: dst[i] = f16(val)
+; Launch: grid = (align_up(n, 64), 1, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 32 bytes):
+;   [0x00] ptr_dst : u64
+;   [0x08] n       : u32
+;   [0x0c] val     : f32
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
+    s_wait_kmcnt       0
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s6, v1
+    s_and_saveexec_b32 s15, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 1, v1
+    v_cvt_f16_f32      v3, s7
+    global_store_b16   v2, v3, s[4:5] scope:SCOPE_DEV
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

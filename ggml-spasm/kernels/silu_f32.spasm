@@ -1,0 +1,31 @@
+; RDNA4 (gfx1201) F32 SILU: dst[i] = x / (1 + exp(-x))
+; Launch: grid = (align_up(n, 64), 1, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 32 bytes):
+;   [0x00] ptr_src : u64
+;   [0x08] ptr_dst : u64
+;   [0x10] n       : u32
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
+    s_load_b32         s8, s[0:1], 0x10 scope:SCOPE_SYS
+    s_wait_kmcnt       0
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s8, v1
+    s_and_saveexec_b32 s15, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[4:5] scope:SCOPE_DEV
+    s_wait_loadcnt     0
+    v_mul_f32          v4, 0xbfb8aa3b, v3  ; -x * log2(e)
+    v_exp_f32          v4, v4              ; exp(-x)
+    v_add_f32          v4, 1.0, v4         ; 1 + exp(-x)
+    v_rcp_f32          v4, v4              ; sigmoid(x)
+    v_mul_f32          v3, v3, v4          ; x * sigmoid(x)
+    global_store_b32   v2, v3, s[6:7] scope:SCOPE_DEV
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

@@ -1,0 +1,72 @@
+; RDNA4 (gfx1201) MUL_MAT F32 x F32 -> F32 (1 Wave32 per output row)
+; Launch: grid = (M * 32, 1, 1), wg = (32, 1, 1)
+; Kernarg (s[0:1], 32 bytes):
+;   [0x00] ptr_a : u64 (src0 slice base)
+;   [0x08] ptr_b : u64 (src1 vector base, contiguous F32[K])
+;   [0x10] ptr_c : u64 (dst vector base, contiguous F32[M])
+;   [0x18] k     : u32 (inner dim K >= 1)
+;   [0x1c] nb01  : u32 (byte stride between rows of src0)
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
+    s_wait_kmcnt       0
+
+    ; 64-bit row offset: ptr_a += (u64)row * nb01
+    v_mov_b32          v8, ttmp9
+    v_mul_lo_u32       v9, v8, s11
+    v_mul_hi_u32       v10, v8, s11
+    v_readfirstlane_b32 s12, v9
+    v_readfirstlane_b32 s13, v10
+    s_add_co_u32       s4, s4, s12
+    s_add_co_ci_u32    s5, s5, s13
+
+    v_mov_b32          v1, 0               ; acc = 0.0f
+    s_mov_b32          s14, 0              ; k_base = 0
+
+k_loop:
+    v_add_nc_u32       v2, s14, v0         ; k_idx = k_base + lane_id
+    v_cmp_gt_u32       vcc_lo, s10, v2     ; k_idx < K
+    s_and_saveexec_b32 s15, vcc_lo
+    s_cbranch_execz    k_skip
+    v_lshlrev_b32      v3, 2, v2           ; byte_off = k_idx * 4
+    global_load_b32    v4, v3, s[4:5] scope:SCOPE_DEV
+    global_load_b32    v5, v3, s[6:7] scope:SCOPE_DEV
+    s_wait_loadcnt     0
+    v_fma_f32          v1, v4, v5, v1
+k_skip:
+    s_mov_b32          exec_lo, s15
+    s_add_co_u32       s14, s14, 32
+    s_cmp_lt_u32       s14, s10
+    s_cbranch_scc1     k_loop
+
+    ; Zero-LDS Wave32 butterfly sum reduction
+    ds_swizzle_b32     v6, v1 offset:0x401f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x201f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x101f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x081f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ds_swizzle_b32     v6, v1 offset:0x041f
+    s_wait_dscnt       0
+    v_add_f32          v1, v1, v6
+
+    ; Lane 0 stores ptr_c[row]
+    v_cmp_eq_u32       vcc_lo, 0, v0
+    s_and_saveexec_b32 s15, vcc_lo
+    s_lshl_b32         s12, ttmp9, 2
+    v_mov_b32          v7, s12
+    global_store_b32   v7, v1, s[8:9] scope:SCOPE_DEV
+    s_wait_storecnt    0
+    s_endpgm

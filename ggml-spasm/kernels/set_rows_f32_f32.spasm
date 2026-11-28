@@ -1,0 +1,49 @@
+; RDNA4 (gfx1201) SET_ROWS F32 -> F32 (I32 or I64 little-endian row indices)
+; 1 Wave32 per source row.
+; Launch: grid = (ne01 * 32, 1, 1), wg = (32, 1, 1)
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
+    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_SYS
+    s_wait_kmcnt       0
+
+    s_mul_i32          s14, ttmp9, s13
+    v_mov_b32          v1, s14
+    global_load_b32    v2, v1, s[6:7] scope:SCOPE_DEV
+    s_wait_loadcnt     0
+
+    v_mov_b32          v5, ttmp9
+    v_mul_lo_u32       v3, v5, s11
+    v_mul_hi_u32       v4, v5, s11
+    v_readfirstlane_b32 s15, v3
+    v_readfirstlane_b32 s16, v4
+    s_add_co_u32       s4, s4, s15
+    s_add_co_ci_u32    s5, s5, s16
+
+    v_mul_lo_u32       v3, v2, s12
+    v_mul_hi_u32       v4, v2, s12
+    v_readfirstlane_b32 s15, v3
+    v_readfirstlane_b32 s16, v4
+    s_add_co_u32       s8, s8, s15
+    s_add_co_ci_u32    s9, s9, s16
+
+    s_mov_b32          s17, 0
+copy_loop:
+    v_add_nc_u32       v6, s17, v0
+    v_cmp_gt_u32       vcc_lo, s10, v6
+    s_and_saveexec_b32 s18, vcc_lo
+    s_cbranch_execz    copy_skip
+    v_lshlrev_b32      v7, 2, v6
+    global_load_b32    v8, v7, s[4:5] scope:SCOPE_DEV
+    s_wait_loadcnt     0
+    global_store_b32   v7, v8, s[8:9] scope:SCOPE_DEV
+copy_skip:
+    s_mov_b32          exec_lo, s18
+    s_add_co_u32       s17, s17, 32
+    s_cmp_lt_u32       s17, s10
+    s_cbranch_scc1     copy_loop
+
+    s_wait_storecnt    0
+    s_endpgm

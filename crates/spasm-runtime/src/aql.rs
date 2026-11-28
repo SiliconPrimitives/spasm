@@ -7,17 +7,34 @@ pub const HSA_PACKET_TYPE_INVALID: u16 = 1;
 pub const HSA_PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
 pub const HSA_PACKET_TYPE_BARRIER_AND: u16 = 3;
 
+pub const HSA_FENCE_SCOPE_AGENT: u16 = 1;
 pub const HSA_FENCE_SCOPE_SYSTEM: u16 = 2;
 
 pub const AMD_SIGNAL_KIND_USER: i64 = 1;
 
-/// Build an AQL packet `header` word.
+/// Build an AQL packet `header` word with explicit acquire/release fence scopes.
 #[inline]
-pub const fn aql_header(packet_type: u16, barrier: bool) -> u16 {
+pub const fn aql_header_scopes(
+    packet_type: u16,
+    barrier: bool,
+    acquire_scope: u16,
+    release_scope: u16,
+) -> u16 {
     (packet_type & 0xFF)
         | ((barrier as u16) << 8)
-        | (HSA_FENCE_SCOPE_SYSTEM << 9)
-        | (HSA_FENCE_SCOPE_SYSTEM << 11)
+        | ((acquire_scope & 0x3) << 9)
+        | ((release_scope & 0x3) << 11)
+}
+
+/// Build an AQL packet `header` word with system-wide acquire/release fences.
+#[inline]
+pub const fn aql_header(packet_type: u16, barrier: bool) -> u16 {
+    aql_header_scopes(
+        packet_type,
+        barrier,
+        HSA_FENCE_SCOPE_SYSTEM,
+        HSA_FENCE_SCOPE_SYSTEM,
+    )
 }
 
 /// 64-byte AMD HSA user signal polled/decremented by the Command Processor.
