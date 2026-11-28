@@ -11,14 +11,14 @@
 
 .arch gfx1201
 
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
-    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_SYS
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_CU
     s_wait_kmcnt       0
 
     s_mul_i32          s14, ttmp9, s13
     v_mov_b32          v1, s14
-    global_load_b32    v2, v1, s[6:7] scope:SCOPE_DEV
+    global_load_b32    v2, v1, s[6:7] scope:SCOPE_CU
     s_wait_loadcnt     0
 
     v_mul_lo_u32       v3, v2, s11
@@ -44,10 +44,10 @@ copy_loop:
     s_cbranch_execz    copy_skip
     v_lshlrev_b32      v7, 1, v6
     v_lshlrev_b32      v9, 2, v6
-    global_load_u16    v8, v7, s[4:5] scope:SCOPE_DEV
+    global_load_u16    v8, v7, s[4:5] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_cvt_f32_f16      v8, v8
-    global_store_b32   v9, v8, s[8:9] scope:SCOPE_DEV
+    global_store_b32   v9, v8, s[8:9] scope:SCOPE_CU
 copy_skip:
     s_mov_b32          exec_lo, s18
     s_add_co_u32       s17, s17, 32

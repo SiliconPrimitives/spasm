@@ -10,8 +10,8 @@
 
 .arch gfx1201
 
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
     s_wait_kmcnt       0
 
     v_lshl_add_u32     v1, ttmp9, 6, v0
@@ -20,11 +20,11 @@
     s_cbranch_execz    done
 
     v_lshlrev_b32      v2, 2, v1
-    global_load_b32    v3, v2, s[4:5] scope:SCOPE_DEV
+    global_load_b32    v3, v2, s[4:5] scope:SCOPE_CU
     v_mov_b32          v4, s10
     s_wait_loadcnt     0
     v_fma_f32          v3, v3, s9, v4
-    global_store_b32   v2, v3, s[6:7] scope:SCOPE_DEV
+    global_store_b32   v2, v3, s[6:7] scope:SCOPE_CU
     s_wait_storecnt    0
 
 done:

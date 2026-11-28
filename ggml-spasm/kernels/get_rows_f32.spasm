@@ -11,15 +11,15 @@
 
 .arch gfx1201
 
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
-    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_SYS
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_CU
     s_wait_kmcnt       0
 
     ; Load row_src_idx = *(i32*)(ptr_idx + row_out * idx_nb0)
     s_mul_i32          s14, ttmp9, s13
     v_mov_b32          v1, s14
-    global_load_b32    v2, v1, s[6:7] scope:SCOPE_DEV
+    global_load_b32    v2, v1, s[6:7] scope:SCOPE_CU
     s_wait_loadcnt     0
 
     ; 64-bit src row offset: ptr_src += (u64)row_src_idx * src_nb1
@@ -46,9 +46,9 @@ copy_loop:
     s_and_saveexec_b32 s18, vcc_lo
     s_cbranch_execz    copy_skip
     v_lshlrev_b32      v7, 2, v6
-    global_load_b32    v8, v7, s[4:5] scope:SCOPE_DEV
+    global_load_b32    v8, v7, s[4:5] scope:SCOPE_CU
     s_wait_loadcnt     0
-    global_store_b32   v7, v8, s[8:9] scope:SCOPE_DEV
+    global_store_b32   v7, v8, s[8:9] scope:SCOPE_CU
 copy_skip:
     s_mov_b32          exec_lo, s18
     s_add_co_u32       s17, s17, 32

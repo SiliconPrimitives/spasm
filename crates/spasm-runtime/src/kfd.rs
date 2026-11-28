@@ -76,6 +76,7 @@ pub const KFD_MAX_QUEUE_PERCENTAGE: u32 = 100;
 
 // Memory policy
 pub const KFD_IOC_CACHE_POLICY_COHERENT: u32 = 0;
+pub const KFD_IOC_CACHE_POLICY_NONCOHERENT: u32 = 1;
 
 // Allocation flags
 pub const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32 = 1 << 0;

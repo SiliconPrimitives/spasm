@@ -7,6 +7,7 @@ pub const HSA_PACKET_TYPE_INVALID: u16 = 1;
 pub const HSA_PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
 pub const HSA_PACKET_TYPE_BARRIER_AND: u16 = 3;
 
+pub const HSA_FENCE_SCOPE_NONE: u16 = 0;
 pub const HSA_FENCE_SCOPE_AGENT: u16 = 1;
 pub const HSA_FENCE_SCOPE_SYSTEM: u16 = 2;
 

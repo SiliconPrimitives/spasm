@@ -1,35 +1,45 @@
-; RDNA4 (gfx1201) ROPE F32 (NORMAL mode=0 and NEOX mode=2, with optional freq_factors)
-; 1 Wave32 per attention head row (i1 in 0..ne1-1) for a fixed (i2, i3) token position.
-; Launch: grid = (ne1 * 32, 1, 1), wg = (32, 1, 1)
-; Kernarg (s[0:1], 64 bytes):
-;   [0x00] ptr_src        : u64 (base for fixed i2, i3)
-;   [0x08] ptr_dst        : u64 (base for fixed i2, i3)
-;   [0x10] ptr_pos        : u64 (points to i32 pos[i2])
-;   [0x18] ptr_ff         : u64 (optional f32 freq_factors[n_dims/2], 0 if none)
-;   [0x20] ne0            : u32 (head dim)
-;   [0x24] n_dims         : u32 (rotated dims, even)
-;   [0x28] n_offs         : u32 (start offset of rotated dims, even)
-;   [0x2c] flags          : u32 (bit 0 = is_neox, bit 1 = has_ff)
+; RDNA4 (gfx1201) 2D-Batched ROPE F32 (all heads x tokens in 1 dispatch)
+; Launch: grid = (ne1 * 32, ne2, 1), wg = (32, 1, 1)
+; Kernarg (s[0:1], 80 bytes):
+;   [0x00] ptr_src        : u64
+;   [0x08] ptr_dst        : u64
+;   [0x10] ptr_pos        : u64
+;   [0x18] ptr_ff         : u64
+;   [0x20] ne0            : u32
+;   [0x24] n_dims         : u32
+;   [0x28] n_offs         : u32
+;   [0x2c] flags          : u32 (bit 0=is_neox, bit 1=has_ff)
 ;   [0x30] src_nb1        : u32
 ;   [0x34] dst_nb1        : u32
 ;   [0x38] freq_scale     : f32
-;   [0x3c] log2_th_scale  : f32 (-2.0f / n_dims * log2(freq_base))
+;   [0x3c] log2_th_scale  : f32
+;   [0x40] src_nb2        : u32
+;   [0x44] dst_nb2        : u32
+;   [0x48] pos_nb0        : u32
+;   [0x4c] pad            : u32
 
 .arch gfx1201
+.wg_dims 2
 
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_SYS
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_SYS
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU
+    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU
+    s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU
     s_wait_kmcnt       0
 
-    ; Load scalar pos = *(i32*)ptr_pos -> convert to f32 in v15 = (float)pos * freq_scale
-    s_load_b32         s20, s[8:9], 0x0 scope:SCOPE_DEV
+    s_and_b32          s36, ttmp7, 0xffff  ; tok (i2)
+
+    ; pos_ptr += tok * pos_nb0 -> load pos[tok]
+    s_mul_i32          s21, s36, s34
+    s_add_co_u32       s8, s8, s21
+    s_add_co_ci_u32    s9, s9, 0
+    s_load_b32         s20, s[8:9], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
     v_cvt_f32_i32      v15, s20
-    v_mul_f32          v15, s18, v15       ; pos_scaled = (float)pos * freq_scale
+    v_mul_f32          v15, s18, v15
 
-    ; 64-bit head row offsets: ptr_src += head * src_nb1, ptr_dst += head * dst_nb1
+    ; ptr_src += head * src_nb1 + tok * src_nb2
     v_mov_b32          v10, ttmp9
     v_mul_lo_u32       v11, v10, s16
     v_mul_hi_u32       v12, v10, s16
@@ -38,6 +48,15 @@
     s_add_co_u32       s4, s4, s21
     s_add_co_ci_u32    s5, s5, s22
 
+    v_mov_b32          v9, s36
+    v_mul_lo_u32       v11, v9, s32
+    v_mul_hi_u32       v12, v9, s32
+    v_readfirstlane_b32 s21, v11
+    v_readfirstlane_b32 s22, v12
+    s_add_co_u32       s4, s4, s21
+    s_add_co_ci_u32    s5, s5, s22
+
+    ; ptr_dst += head * dst_nb1 + tok * dst_nb2
     v_mul_lo_u32       v11, v10, s17
     v_mul_hi_u32       v12, v10, s17
     v_readfirstlane_b32 s21, v11
@@ -45,67 +64,64 @@
     s_add_co_u32       s6, s6, s21
     s_add_co_ci_u32    s7, s7, s22
 
-    ; Copy all elements first (handles unrotated channels outside [n_offs, n_offs + n_dims) cleanly,
-    ; and also supports in-place src == dst because we only copy channels outside rotated range below).
-    ; Actually loop over pairs p = 0 .. n_dims/2 - 1 for rotation, then copy outside channels!
-    s_lshr_b32         s23, s13, 1         ; half_dims = n_dims / 2
-    s_mov_b32          s24, 0              ; p_base = 0
+    v_mul_lo_u32       v11, v9, s33
+    v_mul_hi_u32       v12, v9, s33
+    v_readfirstlane_b32 s21, v11
+    v_readfirstlane_b32 s22, v12
+    s_add_co_u32       s6, s6, s21
+    s_add_co_ci_u32    s7, s7, s22
+
+    s_lshr_b32         s23, s13, 1
+    s_mov_b32          s24, 0
 rot_loop:
-    v_add_nc_u32       v1, s24, v0         ; p = p_base + lane
-    v_cmp_gt_u32       vcc_lo, s23, v1     ; p < half_dims
+    v_add_nc_u32       v1, s24, v0
+    v_cmp_gt_u32       vcc_lo, s23, v1
     s_and_saveexec_b32 s25, vcc_lo
     s_cbranch_execz    rot_skip
 
-    ; theta = pos_scaled * 2^(p * log2_th_scale)
     v_cvt_f32_u32      v2, v1
-    v_mul_f32          v2, s19, v2         ; p * log2_theta_scale
-    v_exp_f32          v2, v2              ; freq_base^(-2p/n_dims)
-    v_mul_f32          v2, v15, v2         ; theta
+    v_mul_f32          v2, s19, v2
+    v_exp_f32          v2, v2
+    v_mul_f32          v2, v15, v2
 
-    ; Optional divide by freq_factors[p]
     s_and_b32          s26, s15, 2
     s_cmp_eq_u32       s26, 0
     s_cbranch_scc1     no_ff
     v_lshlrev_b32      v3, 2, v1
-    global_load_b32    v4, v3, s[10:11] scope:SCOPE_DEV
+    global_load_b32    v4, v3, s[10:11] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_rcp_f32          v4, v4
     v_mul_f32          v2, v2, v4
 no_ff:
 
-    ; turns = theta / (2*pi), reduced to [-1, 1] for full precision at large pos
     v_mul_f32          v2, 0x3e22f983, v2
     v_cvt_i32_f32      v3, v2
     v_cvt_f32_i32      v3, v3
     v_sub_f32          v2, v2, v3
 
-    v_cos_f32          v5, v2              ; cos_theta
-    v_sin_f32          v6, v2              ; sin_theta
+    v_cos_f32          v5, v2
+    v_sin_f32          v6, v2
 
-    ; Compute element indices (idx0, idx1) based on mode (NORMAL vs NEOX)
     s_and_b32          s26, s15, 1
     s_cmp_eq_u32       s26, 0
     s_cbranch_scc1     mode_normal
 
-    ; NEOX: idx0 = n_offs + p, idx1 = n_offs + p + half_dims
     v_add_nc_u32       v7, s14, v1
     v_add_nc_u32       v8, s23, v7
     s_branch           do_rot
 
 mode_normal:
-    ; NORMAL: idx0 = n_offs + 2*p, idx1 = n_offs + 2*p + 1
     v_lshlrev_b32      v7, 1, v1
     v_add_nc_u32       v7, s14, v7
     v_add_nc_u32       v8, 1, v7
 
 do_rot:
-    v_lshlrev_b32      v7, 2, v7           ; byte_off0
-    v_lshlrev_b32      v8, 2, v8           ; byte_off1
-    global_load_b32    v3, v7, s[4:5] scope:SCOPE_DEV
-    global_load_b32    v4, v8, s[4:5] scope:SCOPE_DEV
+    v_lshlrev_b32      v7, 2, v7
+    v_lshlrev_b32      v8, 2, v8
+    global_load_b32    v3, v7, s[4:5] scope:SCOPE_CU
+    global_load_b32    v4, v8, s[4:5] scope:SCOPE_CU
     s_wait_loadcnt     0
 
-    ; y0 = x0*cos - x1*sin, y1 = x0*sin + x1*cos
     v_mul_f32          v13, v3, v5
     v_mul_f32          v14, v4, v6
     v_sub_f32          v13, v13, v14
@@ -113,8 +129,8 @@ do_rot:
     v_mul_f32          v14, v3, v6
     v_fma_f32          v14, v4, v5, v14
 
-    global_store_b32   v7, v13, s[6:7] scope:SCOPE_DEV
-    global_store_b32   v8, v14, s[6:7] scope:SCOPE_DEV
+    global_store_b32   v7, v13, s[6:7] scope:SCOPE_CU
+    global_store_b32   v8, v14, s[6:7] scope:SCOPE_CU
 
 rot_skip:
     s_mov_b32          exec_lo, s25
@@ -122,27 +138,25 @@ rot_skip:
     s_cmp_lt_u32       s24, s23
     s_cbranch_scc1     rot_loop
 
-    ; Copy pass-through channels outside [n_offs, n_offs + n_dims)
-    s_add_co_u32       s27, s14, s13       ; rot_end = n_offs + n_dims
+    s_add_co_u32       s27, s14, s13
     s_mov_b32          s24, 0
 pass_loop:
     v_add_nc_u32       v1, s24, v0
-    v_cmp_gt_u32       vcc_lo, s12, v1     ; idx < ne0
+    v_cmp_gt_u32       vcc_lo, s12, v1
     s_and_saveexec_b32 s25, vcc_lo
     s_cbranch_execz    pass_skip
 
-    ; active if idx < n_offs OR idx >= rot_end
-    v_cmp_gt_u32       vcc_lo, s14, v1     ; idx < n_offs
+    v_cmp_gt_u32       vcc_lo, s14, v1
     s_mov_b32          s28, vcc_lo
-    v_cmp_le_u32       vcc_lo, s27, v1     ; rot_end <= idx (idx >= rot_end)
+    v_cmp_le_u32       vcc_lo, s27, v1
     s_or_b32           s28, s28, vcc_lo
     s_and_saveexec_b32 s29, s28
     s_cbranch_execz    pass_inner_skip
 
     v_lshlrev_b32      v7, 2, v1
-    global_load_b32    v3, v7, s[4:5] scope:SCOPE_DEV
+    global_load_b32    v3, v7, s[4:5] scope:SCOPE_CU
     s_wait_loadcnt     0
-    global_store_b32   v7, v3, s[6:7] scope:SCOPE_DEV
+    global_store_b32   v7, v3, s[6:7] scope:SCOPE_CU
 
 pass_inner_skip:
     s_mov_b32          exec_lo, s29

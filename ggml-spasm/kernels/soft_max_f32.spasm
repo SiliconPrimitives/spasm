@@ -1,29 +1,36 @@
-; RDNA4 (gfx1201) SOFT_MAX F32 with optional F32/F16 mask, ALiBi slope, and attention sinks
-; 1 Wave32 per row, zero LDS (ds_swizzle_b32 butterfly max + sum).
-; Launch: grid = (nrows * 32, 1, 1), wg = (32, 1, 1)
-; Kernarg (s[0:1], 64 bytes):
+; RDNA4 (gfx1201) 2D-Batched SOFT_MAX F32 (all rows x heads in 1 dispatch when max_bias==0)
+; Launch: grid = (ne01 * 32, ne02, 1), wg = (32, 1, 1)
+; Kernarg (s[0:1], 80 bytes):
 ;   [0x00] ptr_src  : u64
 ;   [0x08] ptr_mask : u64 (0 if none)
 ;   [0x10] ptr_dst  : u64
-;   [0x18] ptr_sink : u64 (0 if none; points to single f32 sink for this head)
+;   [0x18] ptr_sink : u64 (0 if none)
 ;   [0x20] ne00     : u32
 ;   [0x24] scale    : f32
 ;   [0x28] slope    : f32
-;   [0x2c] flags    : u32 (bit 0 = has_mask, bit 1 = mask_is_f16, bit 2 = has_sink)
+;   [0x2c] flags    : u32 (bit 0=has_mask, bit 1=mask_is_f16, bit 2=has_sink)
 ;   [0x30] src_nb1  : u32
 ;   [0x34] mask_nb1 : u32
 ;   [0x38] dst_nb1  : u32
-;   [0x3c] pad      : u32
+;   [0x3c] src_nb2  : u32
+;   [0x40] mask_nb2 : u32 (0 if mask broadcasts across heads)
+;   [0x44] dst_nb2  : u32
+;   [0x48] sink_nb0 : u32 (4 if has_sink, 0 otherwise)
+;   [0x4c] pad      : u32
 
 .arch gfx1201
+.wg_dims 2
 
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_SYS
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_SYS
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU
+    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU
+    s_load_b128        s[28:31], s[0:1], 0x40 scope:SCOPE_CU
     s_wait_kmcnt       0
 
-    ; 64-bit row offsets for src, mask, dst
+    s_and_b32          s26, ttmp7, 0xffff  ; head (i2)
+
+    ; ptr_src += row * src_nb1 + head * src_nb2
     v_mov_b32          v10, ttmp9
     v_mul_lo_u32       v11, v10, s16
     v_mul_hi_u32       v12, v10, s16
@@ -32,6 +39,15 @@
     s_add_co_u32       s4, s4, s20
     s_add_co_ci_u32    s5, s5, s21
 
+    v_mov_b32          v13, s26
+    v_mul_lo_u32       v11, v13, s19
+    v_mul_hi_u32       v12, v13, s19
+    v_readfirstlane_b32 s20, v11
+    v_readfirstlane_b32 s21, v12
+    s_add_co_u32       s4, s4, s20
+    s_add_co_ci_u32    s5, s5, s21
+
+    ; ptr_mask += row * mask_nb1 + head * mask_nb2
     v_mul_lo_u32       v11, v10, s17
     v_mul_hi_u32       v12, v10, s17
     v_readfirstlane_b32 s20, v11
@@ -39,6 +55,14 @@
     s_add_co_u32       s6, s6, s20
     s_add_co_ci_u32    s7, s7, s21
 
+    v_mul_lo_u32       v11, v13, s28
+    v_mul_hi_u32       v12, v13, s28
+    v_readfirstlane_b32 s20, v11
+    v_readfirstlane_b32 s21, v12
+    s_add_co_u32       s6, s6, s20
+    s_add_co_ci_u32    s7, s7, s21
+
+    ; ptr_dst += row * dst_nb1 + head * dst_nb2
     v_mul_lo_u32       v11, v10, s18
     v_mul_hi_u32       v12, v10, s18
     v_readfirstlane_b32 s20, v11
@@ -46,17 +70,26 @@
     s_add_co_u32       s8, s8, s20
     s_add_co_ci_u32    s9, s9, s21
 
-    ; Initialize v1 (max) = -INF (or sink value if has_sink)
+    v_mul_lo_u32       v11, v13, s29
+    v_mul_hi_u32       v12, v13, s29
+    v_readfirstlane_b32 s20, v11
+    v_readfirstlane_b32 s21, v12
+    s_add_co_u32       s8, s8, s20
+    s_add_co_ci_u32    s9, s9, s21
+
+    ; Initialize v1 (max) = -INF (or sink[head])
     v_mov_b32          v1, 0xff800000
     s_and_b32          s22, s15, 4
     s_cmp_eq_u32       s22, 0
     s_cbranch_scc1     no_sink_init
-    s_load_b32         s23, s[10:11], 0x0 scope:SCOPE_DEV
+    s_mul_i32          s20, s26, s30
+    s_add_co_u32       s10, s10, s20
+    s_add_co_ci_u32    s11, s11, 0
+    s_load_b32         s23, s[10:11], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
     v_mov_b32          v1, s23
 no_sink_init:
 
-    ; Pass 1: find row max
     s_mov_b32          s24, 0
 max_loop:
     v_add_nc_u32       v2, s24, v0
@@ -65,9 +98,9 @@ max_loop:
     s_cbranch_execz    max_skip
 
     v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[4:5] scope:SCOPE_DEV
+    global_load_b32    v4, v3, s[4:5] scope:SCOPE_CU
     s_wait_loadcnt     0
-    v_mul_f32          v4, s13, v4         ; x * scale
+    v_mul_f32          v4, s13, v4
 
     s_and_b32          s22, s15, 1
     s_cmp_eq_u32       s22, 0
@@ -78,17 +111,17 @@ max_loop:
     s_cbranch_scc1     max_mask_f32
 
     v_lshlrev_b32      v5, 1, v2
-    global_load_u16    v6, v5, s[6:7] scope:SCOPE_DEV
+    global_load_u16    v6, v5, s[6:7] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_cvt_f32_f16      v6, v6
     s_branch           max_mask_apply
 
 max_mask_f32:
-    global_load_b32    v6, v3, s[6:7] scope:SCOPE_DEV
+    global_load_b32    v6, v3, s[6:7] scope:SCOPE_CU
     s_wait_loadcnt     0
 
 max_mask_apply:
-    v_fma_f32          v4, v6, s14, v4     ; val += m * slope
+    v_fma_f32          v4, v6, s14, v4
 
 max_no_mask:
     v_max_num_f32      v1, v1, v4
@@ -99,7 +132,6 @@ max_skip:
     s_cmp_lt_u32       s24, s12
     s_cbranch_scc1     max_loop
 
-    ; Wave32 butterfly max reduction
     ds_swizzle_b32     v7, v1 offset:0x401f
     s_wait_dscnt       0
     v_max_num_f32      v1, v1, v7
@@ -120,7 +152,6 @@ max_skip:
     s_wait_dscnt       0
     v_max_num_f32      v1, v1, v7
 
-    ; Pass 2: compute exp(val - max), store to dst, accumulate sum in v8
     v_mov_b32          v8, 0
     s_mov_b32          s24, 0
 exp_loop:
@@ -130,7 +161,7 @@ exp_loop:
     s_cbranch_execz    exp_skip
 
     v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[4:5] scope:SCOPE_DEV
+    global_load_b32    v4, v3, s[4:5] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_mul_f32          v4, s13, v4
 
@@ -143,23 +174,23 @@ exp_loop:
     s_cbranch_scc1     exp_mask_f32
 
     v_lshlrev_b32      v5, 1, v2
-    global_load_u16    v6, v5, s[6:7] scope:SCOPE_DEV
+    global_load_u16    v6, v5, s[6:7] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_cvt_f32_f16      v6, v6
     s_branch           exp_mask_apply
 
 exp_mask_f32:
-    global_load_b32    v6, v3, s[6:7] scope:SCOPE_DEV
+    global_load_b32    v6, v3, s[6:7] scope:SCOPE_CU
     s_wait_loadcnt     0
 
 exp_mask_apply:
     v_fma_f32          v4, v6, s14, v4
 
 exp_no_mask:
-    v_sub_f32          v4, v4, v1          ; val - max
-    v_mul_f32          v4, 0x3fb8aa3b, v4  ; (val - max) * log2(e)
-    v_exp_f32          v4, v4              ; exp(val - max)
-    global_store_b32   v3, v4, s[8:9] scope:SCOPE_DEV
+    v_sub_f32          v4, v4, v1
+    v_mul_f32          v4, 0x3fb8aa3b, v4
+    v_exp_f32          v4, v4
+    global_store_b32   v3, v4, s[8:9] scope:SCOPE_CU
     v_add_f32          v8, v8, v4
 
 exp_skip:
@@ -170,7 +201,6 @@ exp_skip:
 
     s_wait_storecnt    0
 
-    ; Wave32 butterfly sum reduction
     ds_swizzle_b32     v7, v8 offset:0x401f
     s_wait_dscnt       0
     v_add_f32          v8, v8, v7
@@ -191,7 +221,6 @@ exp_skip:
     s_wait_dscnt       0
     v_add_f32          v8, v8, v7
 
-    ; Add sink contribution to sum if has_sink
     s_and_b32          s22, s15, 4
     s_cmp_eq_u32       s22, 0
     s_cbranch_scc1     no_sink_sum
@@ -201,9 +230,8 @@ exp_skip:
     v_add_f32          v8, v8, v9
 no_sink_sum:
 
-    v_rcp_f32          v8, v8              ; inv_sum = 1.0 / sum
+    v_rcp_f32          v8, v8
 
-    ; Pass 3: normalize dst[i] *= inv_sum
     s_mov_b32          s24, 0
 norm_loop:
     v_add_nc_u32       v2, s24, v0
@@ -211,10 +239,10 @@ norm_loop:
     s_and_saveexec_b32 s25, vcc_lo
     s_cbranch_execz    norm_skip
     v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[8:9] scope:SCOPE_DEV
+    global_load_b32    v4, v3, s[8:9] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_mul_f32          v4, v4, v8
-    global_store_b32   v3, v4, s[8:9] scope:SCOPE_DEV
+    global_store_b32   v3, v4, s[8:9] scope:SCOPE_CU
 norm_skip:
     s_mov_b32          exec_lo, s25
     s_add_co_u32       s24, s24, 32

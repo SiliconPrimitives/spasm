@@ -10,8 +10,8 @@
 
 .arch gfx1201
 
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
     s_wait_kmcnt       0
 
     ; row_ptr_w = ptr_w + workgroup_id_x * k_bytes (64-bit add with carry)

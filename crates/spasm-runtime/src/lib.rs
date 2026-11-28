@@ -273,7 +273,7 @@ impl Device {
             alternate_aperture_base: 0,
             alternate_aperture_size: 0,
             gpu_id: info.gpu_id,
-            default_policy: KFD_IOC_CACHE_POLICY_COHERENT,
+            default_policy: KFD_IOC_CACHE_POLICY_NONCOHERENT,
             alternate_policy: KFD_IOC_CACHE_POLICY_COHERENT,
             misc_process_flag: 0,
         };
@@ -503,7 +503,6 @@ impl Device {
             | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
             | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
-            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
             | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
         let buf = self.alloc_raw(code_obj.len(), flags, true, false)?;
         unsafe {
@@ -646,7 +645,7 @@ impl Kernel {
     }
 }
 
-const AQL_RING_SIZE: usize = 64 * 1024; // 1024 packets of 64 bytes
+const AQL_RING_SIZE: usize = 256 * 1024; // 4096 packets of 64 bytes
 const AQL_RING_PACKETS: u64 = (AQL_RING_SIZE / 64) as u64;
 const KERNARG_RING_SIZE: usize = 4 * 1024 * 1024; // 4 MiB zero-syscall kernarg arena
 const DOORBELL_MAP_SIZE: usize = 8192; // 2 pages on GFX10/11/12
@@ -701,8 +700,14 @@ impl Queue {
             ptr::write_bytes(ctrl_buf.host_ptr, 0, 4096);
         }
 
-        // 2b. Persistent 4 MiB coherent kernarg ring (zero syscalls per kernel dispatch).
-        let kernarg_buf = dev.alloc_raw(KERNARG_RING_SIZE, gtt_flags, true, false)?;
+        // 2b. Persistent 4 MiB GPU-cached kernarg ring (in public VRAM when available so K$/L2 cache it).
+        let kernarg_vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+            | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let kernarg_buf = dev
+            .alloc_raw(KERNARG_RING_SIZE, kernarg_vram_flags, true, false)
+            .or_else(|_| dev.alloc_raw(KERNARG_RING_SIZE, gtt_flags, true, false))?;
 
         // 3. EOP (End-of-Pipe) buffer in VRAM (4 KiB).
         let eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
@@ -861,7 +866,6 @@ impl Queue {
         self.ring_doorbell(idx);
         let rptr = self.wait_signal(timeout_ms)?;
         self.in_flight = 0;
-        self.kernarg_cursor = 0;
         Ok(rptr)
     }
 
@@ -885,15 +889,16 @@ impl Queue {
         kernarg: Option<&[u8]>,
     ) -> Result<(), RuntimeError> {
         let arg_bytes = kernarg.unwrap_or(&[]);
-        let arg_aligned = align_up(arg_bytes.len(), 64);
+        let arg_aligned = align_up(arg_bytes.len(), 128);
         if arg_aligned > KERNARG_RING_SIZE {
             return Err(RuntimeError::InvalidArg("kernarg exceeds kernarg ring size"));
         }
 
-        // Flush queue automatically before AQL ring or kernarg ring wraps around live entries.
-        if self.in_flight >= AQL_RING_PACKETS - 4
-            || (arg_aligned > 0 && self.kernarg_cursor + arg_aligned > KERNARG_RING_SIZE)
-        {
+        // Wrap kernarg ring only after full SYSTEM-scope barrier_sync so GPU L2 has no stale lines.
+        if arg_aligned > 0 && self.kernarg_cursor + arg_aligned > KERNARG_RING_SIZE {
+            self.barrier_sync(10_000)?;
+            self.kernarg_cursor = 0;
+        } else if self.in_flight >= AQL_RING_PACKETS - 4 {
             self.sync(10_000)?;
         }
 
