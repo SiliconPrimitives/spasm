@@ -791,6 +791,7 @@ pub(crate) fn decode_vop1_op(v: u16) -> Result<Vop1Op, IsaError> {
         0x08 => Ok(Vop1Op::VCvtI32F32),
         0x0A => Ok(Vop1Op::VCvtF16F32),
         0x0B => Ok(Vop1Op::VCvtF32F16),
+        0x23 => Ok(Vop1Op::VRndneF32),
         0x25 => Ok(Vop1Op::VExpF32),
         0x27 => Ok(Vop1Op::VLogF32),
         0x2A => Ok(Vop1Op::VRcpF32),
@@ -867,6 +868,7 @@ pub(crate) fn decode_vop3_op(v: u16) -> Result<Vop3Op, IsaError> {
 pub(crate) fn decode_vop3p_op(v: u16) -> Result<Vop3pOp, IsaError> {
     match v {
         0x013 => Ok(Vop3pOp::VDot2F32F16),
+        0x016 => Ok(Vop3pOp::VDot4I32I8),
         0x01A => Ok(Vop3pOp::VDot2F32Bf16),
         _ => Err(IsaError::InvalidBytecode("invalid VOP3P opcode")),
     }
@@ -876,6 +878,7 @@ pub(crate) fn decode_wmma_op(v: u16) -> Result<WmmaOp, IsaError> {
     match v {
         0x040 => Ok(WmmaOp::F32_16x16x16F16),
         0x041 => Ok(WmmaOp::F32_16x16x16Bf16),
+        0x044 => Ok(WmmaOp::I32_16x16x16I8),
         0x046 => Ok(WmmaOp::F32_16x16x16Fp8Fp8),
         0x049 => Ok(WmmaOp::F32_16x16x16Bf8Bf8),
         _ => Err(IsaError::InvalidBytecode("invalid WMMA opcode")),
@@ -1268,6 +1271,13 @@ mod tests {
             to_bytes(&encode::encode_wmma(WmmaOp::F32_16x16x16Bf8Bf8, 4, 0, 2, 4)),
             [0x04, 0x40, 0x49, 0xcc, 0x00, 0x05, 0x12, 0x1c]
         );
+        assert_eq!(
+            to_bytes(&encode::encode_wmma(WmmaOp::I32_16x16x16I8, 8, 0, 2, 8)),
+            [0x08, 0x40, 0x44, 0xcc, 0x00, 0x05, 0x22, 0x7c]
+        );
+        w.clear();
+        encode::encode_vop3p(Vop3pOp::VDot4I32I8, 6, Src::Vgpr(3), Src::Vgpr(4), Src::Vgpr(5), &mut w).unwrap();
+        assert_eq!(to_bytes(&w), [0x06, 0x40, 0x16, 0xcc, 0x03, 0x09, 0x16, 0x7c]);
 
         // 11. VDS (LDS)
         assert_eq!(

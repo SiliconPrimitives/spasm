@@ -171,7 +171,9 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredRdna4, IsaError> {
             } => {
                 let ab = match op {
                     WmmaOp::F32_16x16x16F16 | WmmaOp::F32_16x16x16Bf16 => 4u32,
-                    WmmaOp::F32_16x16x16Fp8Fp8 | WmmaOp::F32_16x16x16Bf8Bf8 => 2u32,
+                    WmmaOp::I32_16x16x16I8
+                    | WmmaOp::F32_16x16x16Fp8Fp8
+                    | WmmaOp::F32_16x16x16Bf8Bf8 => 2u32,
                 };
                 max_vgpr = max_vgpr
                     .max(vdst as u32 + 8)

@@ -219,8 +219,13 @@ pub fn encode_vop3p(
             lit = Some(l);
         }
     }
+    let neg_lo = if matches!(op, Vop3pOp::VDot4I32I8) {
+        3u32 << 29 // neg_lo:[1,1,0] -> signed i8 x signed i8
+    } else {
+        0u32
+    };
     let w0 = VOP3P_PREFIX | (((op as u32) & 0x3FF) << 16) | (1 << 14) | (vdst as u32);
-    let w1 = (3 << 27) | ((c2 as u32) << 18) | ((c1 as u32) << 9) | (c0 as u32);
+    let w1 = neg_lo | (3 << 27) | ((c2 as u32) << 18) | ((c1 as u32) << 9) | (c0 as u32);
     out.push(w0);
     out.push(w1);
     if let Some(v) = lit {
@@ -229,12 +234,18 @@ pub fn encode_vop3p(
     Ok(())
 }
 
-/// Encode GFX12 Wave32 VOP3P-WMMA instruction (`v_wmma_f32_16x16x16_*`).
+/// Encode GFX12 Wave32 VOP3P-WMMA instruction (`v_wmma_*`).
 #[inline]
 pub const fn encode_wmma(op: WmmaOp, vdst: u8, vsrc0: u8, vsrc1: u8, vsrc2: u8) -> [u32; 2] {
     // VOP3P sets op_sel_hi = 0b111 by default (bit 14 in word 0, bits 28:27 in word 1).
+    // Signed integer WMMA (iu8) uses neg_lo[1:0] = 0b11 (bits 30:29 in word 1) for signed A & B.
+    let neg_lo = match op {
+        WmmaOp::I32_16x16x16I8 => 3u32 << 29,
+        _ => 0u32,
+    };
     let w0 = VOP3P_PREFIX | (((op as u32) & 0x3FF) << 16) | (1 << 14) | (vdst as u32);
-    let w1 = (3 << 27)
+    let w1 = neg_lo
+        | (3 << 27)
         | ((256 + vsrc2 as u32) << 18)
         | ((256 + vsrc1 as u32) << 9)
         | (256 + vsrc0 as u32);

@@ -103,6 +103,8 @@ spasm_status spasm_queue_barrier_sync(spasm_queue *queue, uint32_t timeout_ms,
                                       uint64_t *out_rptr);
 /* Wait for all previously enqueued async dispatches on `queue` to finish. */
 spasm_status spasm_queue_sync(spasm_queue *queue, uint32_t timeout_ms);
+/* Ring the AQL hardware doorbell for any deferred batched packets on `queue`. */
+spasm_status spasm_queue_flush(spasm_queue *queue);
 
 /* GPU memory buffer (host-coherent GTT, public VRAM, or device-local VRAM). */
 spasm_status spasm_buffer_alloc(spasm_device *dev, size_t size,
@@ -162,6 +164,8 @@ typedef enum spasm_dispatch_flags {
     SPASM_DISPATCH_NONE = 0,
     /* Allow concurrent execution with prior in-flight dispatches (omits AQL barrier & fences). */
     SPASM_DISPATCH_NO_BARRIER = 1,
+    /* Defer MMIO doorbell ring until `spasm_queue_flush`, `spasm_queue_sync`, or batch limit. */
+    SPASM_DISPATCH_DEFER_DOORBELL = 2,
     SPASM_DISPATCH_FLAGS_FORCE_U32 = 0x7FFFFFFF
 } spasm_dispatch_flags;
 

@@ -658,6 +658,7 @@ pub struct Queue {
     doorbell_ptr: *const AtomicU64,
     next_packet_id: u64,
     in_flight: u64,
+    unflushed_packets: u64,
     kernarg_cursor: usize,
     // Backing buffers MUST live longer than `queue_id` (destroyed first in Drop).
     ring_buf: GpuBuffer,
@@ -786,6 +787,7 @@ impl Queue {
             doorbell_ptr,
             next_packet_id: 0,
             in_flight: 0,
+            unflushed_packets: 0,
             kernarg_cursor: 0,
             ring_buf,
             ctrl_buf,
@@ -809,14 +811,27 @@ impl Queue {
         (ptr, va)
     }
 
-    fn ring_doorbell(&mut self, packet_id: u64) {
-        self.wptr().store(packet_id + 1, Ordering::Release);
+    /// Flush any batched AQL packets to the GPU Command Processor with a single doorbell write.
+    pub fn flush(&mut self) {
+        if self.unflushed_packets == 0 {
+            return;
+        }
+        let last_pkt_id = self.next_packet_id - 1;
+        self.wptr().store(self.next_packet_id, Ordering::Release);
         fence(Ordering::SeqCst);
         unsafe {
-            (*self.doorbell_ptr).store(packet_id, Ordering::Release);
+            (*self.doorbell_ptr).store(last_pkt_id, Ordering::Release);
         }
+        self.unflushed_packets = 0;
+    }
+
+    fn finish_packet(&mut self, packet_id: u64, defer_doorbell: bool) {
         self.next_packet_id = packet_id + 1;
         self.in_flight += 1;
+        self.unflushed_packets += 1;
+        if !defer_doorbell || self.unflushed_packets >= 64 {
+            self.flush();
+        }
     }
 
     fn wait_signal(&self, timeout_ms: u32) -> Result<u64, RuntimeError> {
@@ -863,7 +878,7 @@ impl Queue {
             );
         }
 
-        self.ring_doorbell(idx);
+        self.finish_packet(idx, false);
         let rptr = self.wait_signal(timeout_ms)?;
         self.in_flight = 0;
         Ok(rptr)
@@ -888,15 +903,10 @@ impl Queue {
         dynamic_lds_bytes: u32,
         kernarg: Option<&[u8]>,
     ) -> Result<(), RuntimeError> {
-        self.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, true)
+        self.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, true, false)
     }
 
-    /// Enqueue a kernel dispatch asynchronously with explicit barrier control.
-    ///
-    /// When `barrier` is false and prior dispatches are already in flight, the packet
-    /// omits the AQL barrier bit and acquire/release fences so independent kernels can
-    /// overlap concurrently on the GPU. The first dispatch after a `sync()` always
-    /// forces a SYSTEM-scope acquire barrier to observe fresh host uploads.
+    /// Enqueue a kernel dispatch asynchronously with explicit barrier and doorbell batching control.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_async_ex(
         &mut self,
@@ -906,6 +916,7 @@ impl Queue {
         dynamic_lds_bytes: u32,
         kernarg: Option<&[u8]>,
         barrier: bool,
+        defer_doorbell: bool,
     ) -> Result<(), RuntimeError> {
         let arg_bytes = kernarg.unwrap_or(&[]);
         let arg_aligned = align_up(arg_bytes.len(), 128);
@@ -983,7 +994,7 @@ impl Queue {
             );
         }
 
-        self.ring_doorbell(idx);
+        self.finish_packet(idx, defer_doorbell);
         Ok(())
     }
 

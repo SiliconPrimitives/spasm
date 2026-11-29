@@ -551,6 +551,17 @@ pub unsafe extern "C" fn spasm_queue_sync(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn spasm_queue_flush(queue: *mut spasm_queue) -> spasm_status {
+    ffi_guard(|| {
+        if queue.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        (*queue).inner.flush();
+        SPASM_OK
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn spasm_buffer_alloc(
     dev: *mut spasm_device,
     size: usize,
@@ -1009,6 +1020,7 @@ pub unsafe extern "C" fn spasm_kernel_unload(kernel: *mut spasm_kernel) {
 }
 
 pub const SPASM_DISPATCH_NO_BARRIER: u32 = 1;
+pub const SPASM_DISPATCH_DEFER_DOORBELL: u32 = 2;
 
 #[no_mangle]
 pub unsafe extern "C" fn spasm_queue_dispatch(
@@ -1059,7 +1071,7 @@ pub unsafe extern "C" fn spasm_queue_dispatch_ex(
         if queue.is_null() || kernel.is_null() {
             return SPASM_ERR_INVALID_ARG;
         }
-        if (flags & !SPASM_DISPATCH_NO_BARRIER) != 0 {
+        if (flags & !(SPASM_DISPATCH_NO_BARRIER | SPASM_DISPATCH_DEFER_DOORBELL)) != 0 {
             set_last_error(format!("invalid dispatch flags 0x{flags:x}"));
             return SPASM_ERR_INVALID_ARG;
         }
@@ -1072,6 +1084,7 @@ pub unsafe extern "C" fn spasm_queue_dispatch_ex(
             None
         };
         let barrier = (flags & SPASM_DISPATCH_NO_BARRIER) == 0;
+        let defer_doorbell = (flags & SPASM_DISPATCH_DEFER_DOORBELL) != 0;
         match (*queue).inner.dispatch_async_ex(
             &(*kernel).inner,
             [grid_x, grid_y, grid_z],
@@ -1079,6 +1092,7 @@ pub unsafe extern "C" fn spasm_queue_dispatch_ex(
             dynamic_lds_bytes,
             args_slice,
             barrier,
+            defer_doorbell,
         ) {
             Ok(()) => SPASM_OK,
             Err(e) => map_runtime_err(e),

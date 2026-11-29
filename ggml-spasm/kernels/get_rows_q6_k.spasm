@@ -1,0 +1,167 @@
+; RDNA4 (gfx1201) GET_ROWS Q6_K -> F32 (1 Wave32 per output row, K multiple of 256)
+; Launch: grid = (n_rows_out * 32, 1, 1), wg = (32, 1, 1)
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_mul_i32          s14, ttmp9, s13
+    v_mov_b32          v1, s14
+    global_load_b32    v2, v1, s[6:7] scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+    v_mul_lo_u32       v3, v2, s11
+    v_mul_hi_u32       v4, v2, s11
+    v_readfirstlane_b32 s15, v3
+    v_readfirstlane_b32 s16, v4
+    s_add_co_u32       s4, s4, s15
+    s_add_co_ci_u32    s5, s5, s16
+
+    v_mov_b32          v5, ttmp9
+    v_mul_lo_u32       v3, v5, s12
+    v_mul_hi_u32       v4, v5, s12
+    v_readfirstlane_b32 s15, v3
+    v_readfirstlane_b32 s16, v4
+    s_add_co_u32       s8, s8, s15
+    s_add_co_ci_u32    s9, s9, s16
+
+    s_lshr_b32         s10, s10, 8         ; n_blocks = ne00 / 256
+    s_mov_b32          s17, 0              ; blk_idx
+    v_lshrrev_b32      v11, 4, v0          ; is = lane >> 4 (0 or 1)
+    v_lshlrev_b32      v12, 2, v0          ; lane * 4
+    v_mov_b32          v13, 0              ; zero offset for d
+    v_mov_b32          v14, 0xc2000000     ; -32.0f
+
+blk_loop:
+    global_load_u16    v15, v13, s[4:5] offset:208 scope:SCOPE_CU
+
+    ; --- Half 0 (n=0, elements 0..127) ---
+    global_load_u8     v6,  v0,  s[4:5] offset:0   scope:SCOPE_CU
+    global_load_u8     v7,  v0,  s[4:5] offset:32  scope:SCOPE_CU
+    global_load_u8     v8,  v0,  s[4:5] offset:128 scope:SCOPE_CU
+    global_load_i8     v16, v11, s[4:5] offset:192 scope:SCOPE_CU
+    global_load_i8     v17, v11, s[4:5] offset:194 scope:SCOPE_CU
+    global_load_i8     v18, v11, s[4:5] offset:196 scope:SCOPE_CU
+    global_load_i8     v19, v11, s[4:5] offset:198 scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_cvt_f32_f16      v15, v15            ; d
+
+    ; q1 = (ql0 & 0xF) | ((qh0 & 3) << 4) - 32
+    v_and_b32          v20, 15, v6
+    v_and_b32          v21, 3, v8
+    v_lshlrev_b32      v21, 4, v21
+    v_or_b32           v20, v20, v21
+    v_cvt_f32_u32      v20, v20
+    v_add_f32          v20, v20, v14
+    v_cvt_f32_i32      v16, v16
+    v_mul_f32          v16, v16, v15
+    v_mul_f32          v20, v20, v16
+    global_store_b32   v12, v20, s[8:9] offset:0 scope:SCOPE_CU
+
+    ; q2 = (ql1 & 0xF) | (((qh0 >> 2) & 3) << 4) - 32
+    v_and_b32          v20, 15, v7
+    v_lshrrev_b32      v21, 2, v8
+    v_and_b32          v21, 3, v21
+    v_lshlrev_b32      v21, 4, v21
+    v_or_b32           v20, v20, v21
+    v_cvt_f32_u32      v20, v20
+    v_add_f32          v20, v20, v14
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v17, v17, v15
+    v_mul_f32          v20, v20, v17
+    global_store_b32   v12, v20, s[8:9] offset:128 scope:SCOPE_CU
+
+    ; q3 = (ql0 >> 4) | (((qh0 >> 4) & 3) << 4) - 32
+    v_lshrrev_b32      v20, 4, v6
+    v_lshrrev_b32      v21, 4, v8
+    v_and_b32          v21, 3, v21
+    v_lshlrev_b32      v21, 4, v21
+    v_or_b32           v20, v20, v21
+    v_cvt_f32_u32      v20, v20
+    v_add_f32          v20, v20, v14
+    v_cvt_f32_i32      v18, v18
+    v_mul_f32          v18, v18, v15
+    v_mul_f32          v20, v20, v18
+    global_store_b32   v12, v20, s[8:9] offset:256 scope:SCOPE_CU
+
+    ; q4 = (ql1 >> 4) | (((qh0 >> 6) & 3) << 4) - 32
+    v_lshrrev_b32      v20, 4, v7
+    v_lshrrev_b32      v21, 6, v8
+    v_lshlrev_b32      v21, 4, v21
+    v_or_b32           v20, v20, v21
+    v_cvt_f32_u32      v20, v20
+    v_add_f32          v20, v20, v14
+    v_cvt_f32_i32      v19, v19
+    v_mul_f32          v19, v19, v15
+    v_mul_f32          v20, v20, v19
+    global_store_b32   v12, v20, s[8:9] offset:384 scope:SCOPE_CU
+
+    ; --- Half 1 (n=1, elements 128..255) ---
+    global_load_u8     v6,  v0,  s[4:5] offset:64  scope:SCOPE_CU
+    global_load_u8     v7,  v0,  s[4:5] offset:96  scope:SCOPE_CU
+    global_load_u8     v8,  v0,  s[4:5] offset:160 scope:SCOPE_CU
+    global_load_i8     v16, v11, s[4:5] offset:200 scope:SCOPE_CU
+    global_load_i8     v17, v11, s[4:5] offset:202 scope:SCOPE_CU
+    global_load_i8     v18, v11, s[4:5] offset:204 scope:SCOPE_CU
+    global_load_i8     v19, v11, s[4:5] offset:206 scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+    v_and_b32          v20, 15, v6
+    v_and_b32          v21, 3, v8
+    v_lshlrev_b32      v21, 4, v21
+    v_or_b32           v20, v20, v21
+    v_cvt_f32_u32      v20, v20
+    v_add_f32          v20, v20, v14
+    v_cvt_f32_i32      v16, v16
+    v_mul_f32          v16, v16, v15
+    v_mul_f32          v20, v20, v16
+    global_store_b32   v12, v20, s[8:9] offset:512 scope:SCOPE_CU
+
+    v_and_b32          v20, 15, v7
+    v_lshrrev_b32      v21, 2, v8
+    v_and_b32          v21, 3, v21
+    v_lshlrev_b32      v21, 4, v21
+    v_or_b32           v20, v20, v21
+    v_cvt_f32_u32      v20, v20
+    v_add_f32          v20, v20, v14
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v17, v17, v15
+    v_mul_f32          v20, v20, v17
+    global_store_b32   v12, v20, s[8:9] offset:640 scope:SCOPE_CU
+
+    v_lshrrev_b32      v20, 4, v6
+    v_lshrrev_b32      v21, 4, v8
+    v_and_b32          v21, 3, v21
+    v_lshlrev_b32      v21, 4, v21
+    v_or_b32           v20, v20, v21
+    v_cvt_f32_u32      v20, v20
+    v_add_f32          v20, v20, v14
+    v_cvt_f32_i32      v18, v18
+    v_mul_f32          v18, v18, v15
+    v_mul_f32          v20, v20, v18
+    global_store_b32   v12, v20, s[8:9] offset:768 scope:SCOPE_CU
+
+    v_lshrrev_b32      v20, 4, v7
+    v_lshrrev_b32      v21, 6, v8
+    v_lshlrev_b32      v21, 4, v21
+    v_or_b32           v20, v20, v21
+    v_cvt_f32_u32      v20, v20
+    v_add_f32          v20, v20, v14
+    v_cvt_f32_i32      v19, v19
+    v_mul_f32          v19, v19, v15
+    v_mul_f32          v20, v20, v19
+    global_store_b32   v12, v20, s[8:9] offset:896 scope:SCOPE_CU
+
+    s_add_co_u32       s4, s4, 210
+    s_add_co_ci_u32    s5, s5, 0
+    s_add_co_u32       s8, s8, 1024
+    s_add_co_ci_u32    s9, s9, 0
+    s_add_co_u32       s17, s17, 1
+    s_cmp_lt_u32       s17, s10
+    s_cbranch_scc1     blk_loop
+
+    s_wait_storecnt    0
+    s_endpgm

@@ -313,6 +313,7 @@ pub enum Vop1Op {
     VCvtI32F32 = 0x08,
     VCvtF16F32 = 0x0A,
     VCvtF32F16 = 0x0B,
+    VRndneF32 = 0x23,
     VExpF32 = 0x25,
     VLogF32 = 0x27,
     VRcpF32 = 0x2A,
@@ -389,6 +390,7 @@ pub enum Vop3Op {
 #[repr(u16)]
 pub enum Vop3pOp {
     VDot2F32F16 = 0x013,
+    VDot4I32I8 = 0x016,
     VDot2F32Bf16 = 0x01A,
 }
 
@@ -398,6 +400,7 @@ pub enum Vop3pOp {
 pub enum WmmaOp {
     F32_16x16x16F16 = 0x040,
     F32_16x16x16Bf16 = 0x041,
+    I32_16x16x16I8 = 0x044,
     F32_16x16x16Fp8Fp8 = 0x046,
     F32_16x16x16Bf8Bf8 = 0x049,
 }
@@ -510,6 +513,7 @@ pub const ISA_TABLE: &[InstDesc] = &[
     vop1!("v_cvt_i32_f32_e32", Vop1Op::VCvtI32F32 as u16, srcs: 1),
     vop1!("v_cvt_f16_f32_e32", Vop1Op::VCvtF16F32 as u16, srcs: 1),
     vop1!("v_cvt_f32_f16_e32", Vop1Op::VCvtF32F16 as u16, srcs: 1),
+    vop1!("v_rndne_f32_e32", Vop1Op::VRndneF32 as u16, srcs: 1),
     vop1!("v_exp_f32_e32", Vop1Op::VExpF32 as u16, srcs: 1),
     vop1!("v_log_f32_e32", Vop1Op::VLogF32 as u16, srcs: 1),
     vop1!("v_rcp_f32_e32", Vop1Op::VRcpF32 as u16, srcs: 1),
@@ -594,6 +598,16 @@ pub const ISA_TABLE: &[InstDesc] = &[
         is_branch: false,
     },
     InstDesc {
+        mnemonic: "v_dot4_i32_i8",
+        format: Format::Vop3p,
+        opcode: Vop3pOp::VDot4I32I8 as u16,
+        dst_regs: 1,
+        src_regs: 1,
+        num_srcs: 3,
+        is_store: false,
+        is_branch: false,
+    },
+    InstDesc {
         mnemonic: "v_dot2_f32_bf16",
         format: Format::Vop3p,
         opcode: Vop3pOp::VDot2F32Bf16 as u16,
@@ -606,6 +620,7 @@ pub const ISA_TABLE: &[InstDesc] = &[
     // VOP3P-WMMA (Wave32)
     wmma!("v_wmma_f32_16x16x16_f16", WmmaOp::F32_16x16x16F16 as u16, ab_regs: 4),
     wmma!("v_wmma_f32_16x16x16_bf16", WmmaOp::F32_16x16x16Bf16 as u16, ab_regs: 4),
+    wmma!("v_wmma_i32_16x16x16_i8", WmmaOp::I32_16x16x16I8 as u16, ab_regs: 2),
     wmma!("v_wmma_f32_16x16x16_fp8_fp8", WmmaOp::F32_16x16x16Fp8Fp8 as u16, ab_regs: 2),
     wmma!("v_wmma_f32_16x16x16_bf8_bf8", WmmaOp::F32_16x16x16Bf8Bf8 as u16, ab_regs: 2),
     // VDS (LDS & wave shuffles)
