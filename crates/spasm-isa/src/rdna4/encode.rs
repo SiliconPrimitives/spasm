@@ -327,9 +327,13 @@ pub fn build_code_object(
 /// - bit 0: enable `TGID_Y_EN` (2D/3D workgroup IDs)
 /// - bit 1: enable `TGID_Z_EN` (3D workgroup IDs)
 /// - bits 3..2: `TIDIG_COMP_CNT` (0 = X only, 1 = X+Y, 2 = X+Y+Z packed in `v0`)
+/// - bit 4: `WAVE64` (0 = Wave32 default, 1 = Wave64)
+/// - bit 5: `WGP_MODE` (0 = CU mode default, 1 = WGP mode)
 pub const KERNEL_FLAG_TGID_Y: u16 = 1 << 0;
 pub const KERNEL_FLAG_TGID_Z: u16 = 1 << 1;
 pub const KERNEL_FLAG_TIDIG_SHIFT: u16 = 2;
+pub const KERNEL_FLAG_WAVE64: u16 = 1 << 4;
+pub const KERNEL_FLAG_WGP_MODE: u16 = 1 << 5;
 
 pub fn build_code_object_with_flags(
     words: &[u32],
@@ -340,14 +344,18 @@ pub fn build_code_object_with_flags(
 ) -> Vec<u8> {
     // Pad with 64 DWORDs (256 bytes) of `s_code_end` for SQ prefetch safety.
     let total_words = words.len() + 64;
-    let gran_vgprs = (vgpr_count.max(1) - 1) / 8;
+    let wave64 = (kernel_flags & KERNEL_FLAG_WAVE64) != 0;
+    let wgp_mode = u32::from((kernel_flags & KERNEL_FLAG_WGP_MODE) != 0);
+    let gran_step = if wave64 { 4 } else { 8 };
+    let gran_vgprs = ((vgpr_count.max(1) - 1) / gran_step).min(0x3F);
 
-    // COMPUTE_PGM_RSRC1 (GFX12 Wave32):
+    // COMPUTE_PGM_RSRC1 (GFX12):
     // - GRANULATED_WORKITEM_VGPR_COUNT [5:0]
     // - FLOAT_DENORM_MODE_16_64 [19:18] = 3 (preserve denorms)
+    // - WGP_MODE [29]
     // - MEM_ORDERED [30] = 1
     // - FWD_PROGRESS [31] = 1
-    let rsrc1: u32 = (gran_vgprs & 0x3F) | (3 << 18) | (1 << 30) | (1 << 31);
+    let rsrc1: u32 = (gran_vgprs & 0x3F) | (3 << 18) | (wgp_mode << 29) | (1 << 30) | (1 << 31);
 
     // COMPUTE_PGM_RSRC2:
     // - USER_SGPR_COUNT [5:1] = 2 (kernarg_segment_ptr in s[0:1])
@@ -362,8 +370,9 @@ pub fn build_code_object_with_flags(
 
     // kernel_code_properties:
     // - ENABLE_SGPR_KERNARG_SEGMENT_PTR [3] = 1
-    // - ENABLE_WAVEFRONT_SIZE32 [10] = 1
-    let props: u16 = (1 << 3) | (1 << 10);
+    // - ENABLE_WAVEFRONT_SIZE32 [10] = 1 unless wave64 is requested
+    let wave32_bit: u16 = if wave64 { 0 } else { 1 << 10 };
+    let props: u16 = (1 << 3) | wave32_bit;
 
     let desc = AmdhsaKernelDescriptor {
         group_segment_fixed_size: lds_bytes,

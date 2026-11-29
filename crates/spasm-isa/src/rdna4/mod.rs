@@ -1,12 +1,15 @@
 pub mod decode;
 pub mod encode;
+pub mod encode_full;
+pub mod isa_gen;
 pub mod operand;
 pub mod table;
 
 pub use decode::{disassemble, disassemble_to_string, DecodedInst};
 pub use encode::{
     build_code_object, build_code_object_with_flags, AmdhsaKernelDescriptor, CODE_ENTRY_OFFSET,
-    KERNEL_FLAG_TGID_Y, KERNEL_FLAG_TGID_Z, KERNEL_FLAG_TIDIG_SHIFT,
+    KERNEL_FLAG_TGID_Y, KERNEL_FLAG_TGID_Z, KERNEL_FLAG_TIDIG_SHIFT, KERNEL_FLAG_WAVE64,
+    KERNEL_FLAG_WGP_MODE,
 };
 pub use operand::{
     Scope, Src, SGPR_EXEC_HI, SGPR_EXEC_LO, SGPR_M0, SGPR_NULL, SGPR_TTMP0, SGPR_TTMP7, SGPR_TTMP9,
@@ -56,7 +59,7 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredRdna4, IsaError> {
     let mut words: Vec<u32> = Vec::with_capacity(decoded.ops.len() * 2);
     let mut max_vgpr: u32 = 1; // v0 is always allocated for workitem_id_x
     let mut labels: Vec<Option<usize>> = Vec::new();
-    let mut fixups: Vec<(usize, SoppOp, u32)> = Vec::new();
+    let mut fixups: Vec<(usize, bool, u8, u8, u32)> = Vec::new();
 
     for op in decoded.ops {
         match op {
@@ -75,7 +78,7 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredRdna4, IsaError> {
             }
             Op::Rdna4Branch { op, label } => {
                 let pos = words.len();
-                fixups.push((pos, op, label));
+                fixups.push((pos, false, op as u8, 0, label));
                 words.push(encode::encode_sopp(op, 0));
             }
             Op::Rdna4Sop1 { op, sdst, ssrc0 } => {
@@ -223,11 +226,34 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredRdna4, IsaError> {
                     op, vdst, vaddr, vsrc, saddr, offset, scope, 0,
                 )?);
             }
+            Op::Rdna4Raw {
+                words: raw_words,
+                len,
+                vgpr_count,
+            } => {
+                max_vgpr = max_vgpr.max(vgpr_count as u32);
+                words.extend_from_slice(&raw_words[..(len as usize).min(4)]);
+            }
+            Op::Rdna4BranchRaw {
+                is_sopk,
+                opcode,
+                sdst,
+                label,
+            } => {
+                let pos = words.len();
+                fixups.push((pos, is_sopk, opcode, sdst, label));
+                let placeholder = if is_sopk {
+                    encode_full::enc_sopk(opcode as u16, sdst, 0, None).words[0]
+                } else {
+                    encode_full::enc_sopp(opcode as u16, 0).words[0]
+                };
+                words.push(placeholder);
+            }
         }
     }
 
-    // Patch symbolic SOPP branch offsets (`target_dword - (branch_dword + 1)`).
-    for (pos, op, label_id) in fixups {
+    // Patch symbolic SOPP / SOPK branch offsets (`target_dword - (branch_dword + 1)`).
+    for (pos, is_sopk, opcode, sdst, label_id) in fixups {
         let target = labels
             .get(label_id as usize)
             .and_then(|o| *o)
@@ -235,7 +261,11 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredRdna4, IsaError> {
         let rel = (target as isize) - ((pos as isize) + 1);
         let rel_i16 = i16::try_from(rel)
             .map_err(|_| IsaError::InvalidInstruction("branch offset out of i16 range"))?;
-        words[pos] = encode::encode_sopp(op, rel_i16 as u16);
+        words[pos] = if is_sopk {
+            encode_full::enc_sopk(opcode as u16, sdst, rel_i16 as u16, None).words[0]
+        } else {
+            encode_full::enc_sopp(opcode as u16, rel_i16 as u16).words[0]
+        };
     }
 
     Ok(LoweredRdna4 {

@@ -138,6 +138,19 @@ pub enum Op {
         offset: i32,
         scope: Scope,
     },
+    /// Pre-encoded RDNA4 (GFX12) instruction words (1..=4 DWORDs) + highest VGPR count touched (`0..=256`).
+    Rdna4Raw {
+        words: [u32; 4],
+        len: u8,
+        vgpr_count: u16,
+    },
+    /// Generic RDNA4 (GFX12) symbolic label branch (`SOPP` or `SOPK` `s_call_b64`).
+    Rdna4BranchRaw {
+        is_sopk: bool,
+        opcode: u8,
+        sdst: u8,
+        label: u32,
+    },
 }
 
 const BYTECODE_MAGIC: [u8; 4] = *b"SPMB";
@@ -158,6 +171,8 @@ const TAG_RDNA4_WMMA: u8 = 0x1A;
 const TAG_RDNA4_VDS: u8 = 0x1B;
 const TAG_RDNA4_VGLOBAL: u8 = 0x1C;
 const TAG_RDNA4_VOP3P: u8 = 0x1D;
+const TAG_RDNA4_RAW: u8 = 0x20;
+const TAG_RDNA4_BRANCH_RAW: u8 = 0x21;
 
 /// Programmatic kernel builder emitting a flat instruction stream into bytecode.
 #[derive(Debug, Clone)]
@@ -204,6 +219,22 @@ impl Builder {
         let cnt = dims.saturating_sub(1).min(2) as u16;
         self.flags &= !(0x3 << rdna4::KERNEL_FLAG_TIDIG_SHIFT);
         self.flags |= cnt << rdna4::KERNEL_FLAG_TIDIG_SHIFT;
+    }
+
+    pub fn set_wave64(&mut self, enable: bool) {
+        if enable {
+            self.flags |= rdna4::KERNEL_FLAG_WAVE64;
+        } else {
+            self.flags &= !rdna4::KERNEL_FLAG_WAVE64;
+        }
+    }
+
+    pub fn set_wgp_mode(&mut self, enable: bool) {
+        if enable {
+            self.flags |= rdna4::KERNEL_FLAG_WGP_MODE;
+        } else {
+            self.flags &= !rdna4::KERNEL_FLAG_WGP_MODE;
+        }
     }
 
     pub fn set_lds_bytes(&mut self, bytes: u32) {
@@ -460,6 +491,43 @@ impl Builder {
         Ok(())
     }
 
+    pub fn emit_rdna4_raw(&mut self, words: &[u32], vgpr_count: u16) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        if words.is_empty() || words.len() > 4 {
+            return Err(IsaError::InvalidInstruction(
+                "raw RDNA4 instruction must be 1..=4 DWORDs",
+            ));
+        }
+        let mut buf = [0u32; 4];
+        buf[..words.len()].copy_from_slice(words);
+        self.ops.push(Op::Rdna4Raw {
+            words: buf,
+            len: words.len() as u8,
+            vgpr_count,
+        });
+        Ok(())
+    }
+
+    pub fn emit_rdna4_branch_raw(
+        &mut self,
+        is_sopk: bool,
+        opcode: u8,
+        sdst: u8,
+        label: u32,
+    ) -> Result<(), IsaError> {
+        self.require_rdna4()?;
+        if label >= self.next_label {
+            return Err(IsaError::InvalidInstruction("unknown branch target label"));
+        }
+        self.ops.push(Op::Rdna4BranchRaw {
+            is_sopk,
+            opcode,
+            sdst,
+            label,
+        });
+        Ok(())
+    }
+
     /// Serialize the instruction stream into flat `spasm` bytecode.
     pub fn finalize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(24 + self.ops.len() * 10);
@@ -630,6 +698,30 @@ impl Builder {
                     out.push(saddr);
                     out.push(scope as u8);
                     out.extend_from_slice(&offset.to_le_bytes());
+                }
+                Op::Rdna4Raw {
+                    words,
+                    len,
+                    vgpr_count,
+                } => {
+                    out.push(TAG_RDNA4_RAW);
+                    out.push(len);
+                    out.extend_from_slice(&vgpr_count.to_le_bytes());
+                    for &w in &words[..(len as usize).min(4)] {
+                        out.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+                Op::Rdna4BranchRaw {
+                    is_sopk,
+                    opcode,
+                    sdst,
+                    label,
+                } => {
+                    out.push(TAG_RDNA4_BRANCH_RAW);
+                    out.push(u8::from(is_sopk));
+                    out.push(opcode);
+                    out.push(sdst);
+                    out.extend_from_slice(&label.to_le_bytes());
                 }
             }
         }
@@ -1105,6 +1197,34 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
                     saddr,
                     offset,
                     scope,
+                });
+            }
+            TAG_RDNA4_RAW => {
+                let len = read_u8(bytes, &mut pos)?;
+                if len == 0 || len > 4 {
+                    return Err(IsaError::InvalidBytecode("invalid raw RDNA4 instruction length"));
+                }
+                let vgpr_count = read_u16(bytes, &mut pos)?;
+                let mut words = [0u32; 4];
+                for w in words.iter_mut().take(len as usize) {
+                    *w = read_u32(bytes, &mut pos)?;
+                }
+                ops.push(Op::Rdna4Raw {
+                    words,
+                    len,
+                    vgpr_count,
+                });
+            }
+            TAG_RDNA4_BRANCH_RAW => {
+                let is_sopk = read_u8(bytes, &mut pos)? != 0;
+                let opcode = read_u8(bytes, &mut pos)?;
+                let sdst = read_u8(bytes, &mut pos)?;
+                let label = read_u32(bytes, &mut pos)?;
+                ops.push(Op::Rdna4BranchRaw {
+                    is_sopk,
+                    opcode,
+                    sdst,
+                    label,
                 });
             }
             _ => return Err(IsaError::InvalidBytecode("unknown instruction tag")),
