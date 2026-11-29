@@ -128,6 +128,7 @@ head_a_done:
 
     ; s22 already holds n_kblks = K / 32 (passed by op_mul_mat)
     s_mov_b32          s13, 0
+    s_mov_b32          s41, 0x0f0f0f0f
     v_lshlrev_b32      v77, 2, v12         ; nib_sh = h * 4 (0 or 4)
     v_mov_b32          v75, 0xc1000000     ; -8.0f
 
@@ -155,94 +156,55 @@ k_loop:
 
     ; --- Unpack Q4_0 A tile (4 dwords v[68:71] -> 8 f16x2 -> A_lds) ---
     v_cvt_f32_f16      v1, v1              ; d
+    v_mul_f32          v76, v75, v1        ; -8.0f * d
     v_lshrrev_b32      v5, v77, v68
-    v_and_b32          v2, 15, v5
-    v_lshrrev_b32      v3, 8, v5
-    v_and_b32          v3, 15, v3
-    v_cvt_f32_u32      v2, v2
-    v_cvt_f32_u32      v3, v3
-    v_add_f32          v2, v2, v75
-    v_add_f32          v3, v3, v75
-    v_mul_f32          v2, v2, v1
-    v_mul_f32          v3, v3, v1
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v2, v5
+    v_cvt_f32_ubyte1   v3, v5
+    v_fma_f32          v2, v2, v1, v76
+    v_fma_f32          v3, v3, v1, v76
     v_cvt_pk_rtz_f16_f32 v6, v2, v3
-    v_lshrrev_b32      v2, 16, v5
-    v_and_b32          v2, 15, v2
-    v_lshrrev_b32      v3, 24, v5
-    v_and_b32          v3, 15, v3
-    v_cvt_f32_u32      v2, v2
-    v_cvt_f32_u32      v3, v3
-    v_add_f32          v2, v2, v75
-    v_add_f32          v3, v3, v75
-    v_mul_f32          v2, v2, v1
-    v_mul_f32          v3, v3, v1
+    v_cvt_f32_ubyte2   v2, v5
+    v_cvt_f32_ubyte3   v3, v5
+    v_fma_f32          v2, v2, v1, v76
+    v_fma_f32          v3, v3, v1, v76
     v_cvt_pk_rtz_f16_f32 v7, v2, v3
     v_lshrrev_b32      v5, v77, v69
-    v_and_b32          v2, 15, v5
-    v_lshrrev_b32      v3, 8, v5
-    v_and_b32          v3, 15, v3
-    v_cvt_f32_u32      v2, v2
-    v_cvt_f32_u32      v3, v3
-    v_add_f32          v2, v2, v75
-    v_add_f32          v3, v3, v75
-    v_mul_f32          v2, v2, v1
-    v_mul_f32          v3, v3, v1
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v2, v5
+    v_cvt_f32_ubyte1   v3, v5
+    v_fma_f32          v2, v2, v1, v76
+    v_fma_f32          v3, v3, v1, v76
     v_cvt_pk_rtz_f16_f32 v8, v2, v3
-    v_lshrrev_b32      v2, 16, v5
-    v_and_b32          v2, 15, v2
-    v_lshrrev_b32      v3, 24, v5
-    v_and_b32          v3, 15, v3
-    v_cvt_f32_u32      v2, v2
-    v_cvt_f32_u32      v3, v3
-    v_add_f32          v2, v2, v75
-    v_add_f32          v3, v3, v75
-    v_mul_f32          v2, v2, v1
-    v_mul_f32          v3, v3, v1
+    v_cvt_f32_ubyte2   v2, v5
+    v_cvt_f32_ubyte3   v3, v5
+    v_fma_f32          v2, v2, v1, v76
+    v_fma_f32          v3, v3, v1, v76
     v_cvt_pk_rtz_f16_f32 v9, v2, v3
     ds_store_b128      v13, v[6:9] offset:0
     v_lshrrev_b32      v5, v77, v70
-    v_and_b32          v2, 15, v5
-    v_lshrrev_b32      v3, 8, v5
-    v_and_b32          v3, 15, v3
-    v_cvt_f32_u32      v2, v2
-    v_cvt_f32_u32      v3, v3
-    v_add_f32          v2, v2, v75
-    v_add_f32          v3, v3, v75
-    v_mul_f32          v2, v2, v1
-    v_mul_f32          v3, v3, v1
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v2, v5
+    v_cvt_f32_ubyte1   v3, v5
+    v_fma_f32          v2, v2, v1, v76
+    v_fma_f32          v3, v3, v1, v76
     v_cvt_pk_rtz_f16_f32 v6, v2, v3
-    v_lshrrev_b32      v2, 16, v5
-    v_and_b32          v2, 15, v2
-    v_lshrrev_b32      v3, 24, v5
-    v_and_b32          v3, 15, v3
-    v_cvt_f32_u32      v2, v2
-    v_cvt_f32_u32      v3, v3
-    v_add_f32          v2, v2, v75
-    v_add_f32          v3, v3, v75
-    v_mul_f32          v2, v2, v1
-    v_mul_f32          v3, v3, v1
+    v_cvt_f32_ubyte2   v2, v5
+    v_cvt_f32_ubyte3   v3, v5
+    v_fma_f32          v2, v2, v1, v76
+    v_fma_f32          v3, v3, v1, v76
     v_cvt_pk_rtz_f16_f32 v7, v2, v3
     v_lshrrev_b32      v5, v77, v71
-    v_and_b32          v2, 15, v5
-    v_lshrrev_b32      v3, 8, v5
-    v_and_b32          v3, 15, v3
-    v_cvt_f32_u32      v2, v2
-    v_cvt_f32_u32      v3, v3
-    v_add_f32          v2, v2, v75
-    v_add_f32          v3, v3, v75
-    v_mul_f32          v2, v2, v1
-    v_mul_f32          v3, v3, v1
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v2, v5
+    v_cvt_f32_ubyte1   v3, v5
+    v_fma_f32          v2, v2, v1, v76
+    v_fma_f32          v3, v3, v1, v76
     v_cvt_pk_rtz_f16_f32 v8, v2, v3
-    v_lshrrev_b32      v2, 16, v5
-    v_and_b32          v2, 15, v2
-    v_lshrrev_b32      v3, 24, v5
-    v_and_b32          v3, 15, v3
-    v_cvt_f32_u32      v2, v2
-    v_cvt_f32_u32      v3, v3
-    v_add_f32          v2, v2, v75
-    v_add_f32          v3, v3, v75
-    v_mul_f32          v2, v2, v1
-    v_mul_f32          v3, v3, v1
+    v_cvt_f32_ubyte2   v2, v5
+    v_cvt_f32_ubyte3   v3, v5
+    v_fma_f32          v2, v2, v1, v76
+    v_fma_f32          v3, v3, v1, v76
     v_cvt_pk_rtz_f16_f32 v9, v2, v3
     ds_store_b128      v13, v[6:9] offset:16
     s_add_co_u32       s16, s16, 18
