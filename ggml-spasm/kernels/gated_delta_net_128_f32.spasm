@@ -114,6 +114,8 @@ mod_k_done:
 
     s_mov_b32          s6, s32             ; t_rem = n_tokens
     s_and_b32          s15, s46, 1         ; is_kda
+    s_mov_b32          s48, 0x76543210     ; permlanex16 identity lo (lanes 0..7)
+    s_mov_b32          s49, 0xfedcba98     ; permlanex16 identity hi (lanes 8..15)
     v_mov_b32          v15, 0              ; zero byte offset for lane 0 store
 
 tok_loop:
@@ -126,28 +128,21 @@ tok_loop:
     s_cmp_eq_u32       s15, 0
     s_cbranch_scc0     decay_kda
 
-    ; Standard GDN scalar decay: all 4 rows *= exp(g[0])
+    ; Standard GDN scalar decay: all 4 rows *= exp(g[0]) via VOPD dual-issue
     s_load_b32         s13, s[22:23], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
     v_mov_b32          v2, s13
     v_mul_f32          v2, 0x3fb8aa3b, v2
     v_exp_f32          v2, v2
-    v_mul_f32          v16, v16, v2
-    v_mul_f32          v17, v17, v2
-    v_mul_f32          v18, v18, v2
-    v_mul_f32          v19, v19, v2
-    v_mul_f32          v20, v20, v2
-    v_mul_f32          v21, v21, v2
-    v_mul_f32          v22, v22, v2
-    v_mul_f32          v23, v23, v2
-    v_mul_f32          v24, v24, v2
-    v_mul_f32          v25, v25, v2
-    v_mul_f32          v26, v26, v2
-    v_mul_f32          v27, v27, v2
-    v_mul_f32          v28, v28, v2
-    v_mul_f32          v29, v29, v2
-    v_mul_f32          v30, v30, v2
-    v_mul_f32          v31, v31, v2
+    v_mov_b32          v3, v2
+    v_dual_mul_f32     v16, v2, v16 :: v_dual_mul_f32 v17, v3, v17
+    v_dual_mul_f32     v18, v2, v18 :: v_dual_mul_f32 v19, v3, v19
+    v_dual_mul_f32     v20, v2, v20 :: v_dual_mul_f32 v21, v3, v21
+    v_dual_mul_f32     v22, v2, v22 :: v_dual_mul_f32 v23, v3, v23
+    v_dual_mul_f32     v24, v2, v24 :: v_dual_mul_f32 v25, v3, v25
+    v_dual_mul_f32     v26, v2, v26 :: v_dual_mul_f32 v27, v3, v27
+    v_dual_mul_f32     v28, v2, v28 :: v_dual_mul_f32 v29, v3, v29
+    v_dual_mul_f32     v30, v2, v30 :: v_dual_mul_f32 v31, v3, v31
     s_branch           after_decay
 
 decay_kda:
@@ -162,202 +157,110 @@ decay_kda:
     v_exp_f32          v41, v41
     v_exp_f32          v42, v42
     v_exp_f32          v43, v43
-    v_mul_f32          v16, v16, v40
-    v_mul_f32          v17, v17, v41
-    v_mul_f32          v18, v18, v42
-    v_mul_f32          v19, v19, v43
-    v_mul_f32          v20, v20, v40
-    v_mul_f32          v21, v21, v41
-    v_mul_f32          v22, v22, v42
-    v_mul_f32          v23, v23, v43
-    v_mul_f32          v24, v24, v40
-    v_mul_f32          v25, v25, v41
-    v_mul_f32          v26, v26, v42
-    v_mul_f32          v27, v27, v43
-    v_mul_f32          v28, v28, v40
-    v_mul_f32          v29, v29, v41
-    v_mul_f32          v30, v30, v42
-    v_mul_f32          v31, v31, v43
+    v_dual_mul_f32     v16, v40, v16 :: v_dual_mul_f32 v17, v41, v17
+    v_dual_mul_f32     v18, v42, v18 :: v_dual_mul_f32 v19, v43, v19
+    v_dual_mul_f32     v20, v40, v20 :: v_dual_mul_f32 v21, v41, v21
+    v_dual_mul_f32     v22, v42, v22 :: v_dual_mul_f32 v23, v43, v23
+    v_dual_mul_f32     v24, v40, v24 :: v_dual_mul_f32 v25, v41, v25
+    v_dual_mul_f32     v26, v42, v26 :: v_dual_mul_f32 v27, v43, v27
+    v_dual_mul_f32     v28, v40, v28 :: v_dual_mul_f32 v29, v41, v29
+    v_dual_mul_f32     v30, v42, v30 :: v_dual_mul_f32 v31, v43, v31
 
 after_decay:
     ; Wait for k_vec (v[32:35]); q_vec (v[36:39]) continues fetching in background
     s_wait_loadcnt     1
-    v_mul_f32          v4, v16, v32
-    v_fma_f32          v4, v17, v33, v4
-    v_fma_f32          v4, v18, v34, v4
-    v_fma_f32          v4, v19, v35, v4
+    v_dual_mul_f32     v4, v16, v32 :: v_dual_mul_f32  v5, v21, v33
+    v_dual_mul_f32     v6, v26, v34 :: v_dual_mul_f32  v7, v31, v35
+    v_dual_fmac_f32    v4, v17, v33 :: v_dual_fmac_f32 v5, v22, v34
+    v_dual_fmac_f32    v6, v27, v35 :: v_dual_fmac_f32 v7, v28, v32
+    v_dual_fmac_f32    v4, v18, v34 :: v_dual_fmac_f32 v5, v23, v35
+    v_dual_fmac_f32    v6, v24, v32 :: v_dual_fmac_f32 v7, v29, v33
+    v_dual_fmac_f32    v4, v19, v35 :: v_dual_fmac_f32 v5, v20, v32
+    v_dual_fmac_f32    v6, v25, v33 :: v_dual_fmac_f32 v7, v30, v34
 
-    v_mul_f32          v5, v20, v32
-    v_fma_f32          v5, v21, v33, v5
-    v_fma_f32          v5, v22, v34, v5
-    v_fma_f32          v5, v23, v35, v5
-
-    v_mul_f32          v6, v24, v32
-    v_fma_f32          v6, v25, v33, v6
-    v_fma_f32          v6, v26, v34, v6
-    v_fma_f32          v6, v27, v35, v6
-
-    v_mul_f32          v7, v28, v32
-    v_fma_f32          v7, v29, v33, v7
-    v_fma_f32          v7, v30, v34, v7
-    v_fma_f32          v7, v31, v35, v7
-
-    ; Interleaved Wave32 butterfly sum_k for all 4 rows
-    ds_swizzle_b32     v8,  v4 offset:0x401f
-    ds_swizzle_b32     v9,  v5 offset:0x401f
-    ds_swizzle_b32     v10, v6 offset:0x401f
-    ds_swizzle_b32     v11, v7 offset:0x401f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
-
-    ds_swizzle_b32     v8,  v4 offset:0x201f
-    ds_swizzle_b32     v9,  v5 offset:0x201f
-    ds_swizzle_b32     v10, v6 offset:0x201f
-    ds_swizzle_b32     v11, v7 offset:0x201f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
-
-    ds_swizzle_b32     v8,  v4 offset:0x101f
-    ds_swizzle_b32     v9,  v5 offset:0x101f
-    ds_swizzle_b32     v10, v6 offset:0x101f
-    ds_swizzle_b32     v11, v7 offset:0x101f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
-
-    ds_swizzle_b32     v8,  v4 offset:0x081f
-    ds_swizzle_b32     v9,  v5 offset:0x081f
-    ds_swizzle_b32     v10, v6 offset:0x081f
-    ds_swizzle_b32     v11, v7 offset:0x081f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
-
-    ds_swizzle_b32     v8,  v4 offset:0x041f
-    ds_swizzle_b32     v9,  v5 offset:0x041f
-    ds_swizzle_b32     v10, v6 offset:0x041f
-    ds_swizzle_b32     v11, v7 offset:0x041f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
+    ; Pure-VALU Wave32 butterfly sum_k for all 4 rows (DPP16 + permlanex16, 0 DS stalls)
+    v_add_f32_dpp      v4, v4, v4 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v5, v5, v5 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v6, v6, v6 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v7, v7, v7 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v4, v4, v4 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v5, v5, v5 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v6, v6, v6 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v7, v7, v7 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v4, v4, v4 row_xmask:4
+    v_add_f32_dpp      v5, v5, v5 row_xmask:4
+    v_add_f32_dpp      v6, v6, v6 row_xmask:4
+    v_add_f32_dpp      v7, v7, v7 row_xmask:4
+    v_add_f32_dpp      v4, v4, v4 row_xmask:8
+    v_add_f32_dpp      v5, v5, v5 row_xmask:8
+    v_add_f32_dpp      v6, v6, v6 row_xmask:8
+    v_add_f32_dpp      v7, v7, v7 row_xmask:8
+    v_permlanex16_b32  v8,  v4, s48, s49
+    v_permlanex16_b32  v9,  v5, s48, s49
+    v_permlanex16_b32  v10, v6, s48, s49
+    v_permlanex16_b32  v11, v7, s48, s49
+    v_dual_add_f32     v4, v4, v8  :: v_dual_add_f32 v5, v5, v9
+    v_dual_add_f32     v6, v6, v10 :: v_dual_add_f32 v7, v7, v11
 
     ; delta_r = (v_r - sum_k_r) * beta (s12); s_row_r += k_vec * delta_r
     v_sub_f32          v4, s8,  v4
     v_sub_f32          v5, s9,  v5
     v_sub_f32          v6, s10, v6
     v_sub_f32          v7, s11, v7
-    v_mul_f32          v4, s12, v4
-    v_mul_f32          v5, s12, v5
-    v_mul_f32          v6, s12, v6
-    v_mul_f32          v7, s12, v7
+    v_mov_b32          v2, s12
+    v_mov_b32          v3, s12
+    v_dual_mul_f32     v4, v2, v4 :: v_dual_mul_f32 v5, v3, v5
+    v_dual_mul_f32     v6, v2, v6 :: v_dual_mul_f32 v7, v3, v7
 
-    v_fma_f32          v16, v32, v4, v16
-    v_fma_f32          v17, v33, v4, v17
-    v_fma_f32          v18, v34, v4, v18
-    v_fma_f32          v19, v35, v4, v19
-    v_fma_f32          v20, v32, v5, v20
-    v_fma_f32          v21, v33, v5, v21
-    v_fma_f32          v22, v34, v5, v22
-    v_fma_f32          v23, v35, v5, v23
-    v_fma_f32          v24, v32, v6, v24
-    v_fma_f32          v25, v33, v6, v25
-    v_fma_f32          v26, v34, v6, v26
-    v_fma_f32          v27, v35, v6, v27
-    v_fma_f32          v28, v32, v7, v28
-    v_fma_f32          v29, v33, v7, v29
-    v_fma_f32          v30, v34, v7, v30
-    v_fma_f32          v31, v35, v7, v31
+    v_dual_fmac_f32    v16, v32, v4 :: v_dual_fmac_f32 v21, v33, v5
+    v_dual_fmac_f32    v17, v33, v4 :: v_dual_fmac_f32 v20, v32, v5
+    v_dual_fmac_f32    v18, v34, v4 :: v_dual_fmac_f32 v23, v35, v5
+    v_dual_fmac_f32    v19, v35, v4 :: v_dual_fmac_f32 v22, v34, v5
+    v_dual_fmac_f32    v24, v32, v6 :: v_dual_fmac_f32 v29, v33, v7
+    v_dual_fmac_f32    v25, v33, v6 :: v_dual_fmac_f32 v28, v32, v7
+    v_dual_fmac_f32    v26, v34, v6 :: v_dual_fmac_f32 v31, v35, v7
+    v_dual_fmac_f32    v27, v35, v6 :: v_dual_fmac_f32 v30, v34, v7
 
     ; Wait for q_vec (v[36:39]) and dot all 4 updated state rows with q_vec
     s_wait_loadcnt     0
-    v_mul_f32          v4, v16, v36
-    v_fma_f32          v4, v17, v37, v4
-    v_fma_f32          v4, v18, v38, v4
-    v_fma_f32          v4, v19, v39, v4
+    v_dual_mul_f32     v4, v16, v36 :: v_dual_mul_f32  v5, v21, v37
+    v_dual_mul_f32     v6, v26, v38 :: v_dual_mul_f32  v7, v31, v39
+    v_dual_fmac_f32    v4, v17, v37 :: v_dual_fmac_f32 v5, v22, v38
+    v_dual_fmac_f32    v6, v27, v39 :: v_dual_fmac_f32 v7, v28, v36
+    v_dual_fmac_f32    v4, v18, v38 :: v_dual_fmac_f32 v5, v23, v39
+    v_dual_fmac_f32    v6, v24, v36 :: v_dual_fmac_f32 v7, v29, v37
+    v_dual_fmac_f32    v4, v19, v39 :: v_dual_fmac_f32 v5, v20, v36
+    v_dual_fmac_f32    v6, v25, v37 :: v_dual_fmac_f32 v7, v30, v38
 
-    v_mul_f32          v5, v20, v36
-    v_fma_f32          v5, v21, v37, v5
-    v_fma_f32          v5, v22, v38, v5
-    v_fma_f32          v5, v23, v39, v5
-
-    v_mul_f32          v6, v24, v36
-    v_fma_f32          v6, v25, v37, v6
-    v_fma_f32          v6, v26, v38, v6
-    v_fma_f32          v6, v27, v39, v6
-
-    v_mul_f32          v7, v28, v36
-    v_fma_f32          v7, v29, v37, v7
-    v_fma_f32          v7, v30, v38, v7
-    v_fma_f32          v7, v31, v39, v7
-
-    ; Interleaved Wave32 butterfly sum_q for all 4 rows
-    ds_swizzle_b32     v8,  v4 offset:0x401f
-    ds_swizzle_b32     v9,  v5 offset:0x401f
-    ds_swizzle_b32     v10, v6 offset:0x401f
-    ds_swizzle_b32     v11, v7 offset:0x401f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
-
-    ds_swizzle_b32     v8,  v4 offset:0x201f
-    ds_swizzle_b32     v9,  v5 offset:0x201f
-    ds_swizzle_b32     v10, v6 offset:0x201f
-    ds_swizzle_b32     v11, v7 offset:0x201f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
-
-    ds_swizzle_b32     v8,  v4 offset:0x101f
-    ds_swizzle_b32     v9,  v5 offset:0x101f
-    ds_swizzle_b32     v10, v6 offset:0x101f
-    ds_swizzle_b32     v11, v7 offset:0x101f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
-
-    ds_swizzle_b32     v8,  v4 offset:0x081f
-    ds_swizzle_b32     v9,  v5 offset:0x081f
-    ds_swizzle_b32     v10, v6 offset:0x081f
-    ds_swizzle_b32     v11, v7 offset:0x081f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
-
-    ds_swizzle_b32     v8,  v4 offset:0x041f
-    ds_swizzle_b32     v9,  v5 offset:0x041f
-    ds_swizzle_b32     v10, v6 offset:0x041f
-    ds_swizzle_b32     v11, v7 offset:0x041f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v8
-    v_add_f32          v5, v5, v9
-    v_add_f32          v6, v6, v10
-    v_add_f32          v7, v7, v11
+    ; Pure-VALU Wave32 butterfly sum_q for all 4 rows (DPP16 + permlanex16, 0 DS stalls)
+    v_add_f32_dpp      v4, v4, v4 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v5, v5, v5 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v6, v6, v6 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v7, v7, v7 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v4, v4, v4 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v5, v5, v5 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v6, v6, v6 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v7, v7, v7 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v4, v4, v4 row_xmask:4
+    v_add_f32_dpp      v5, v5, v5 row_xmask:4
+    v_add_f32_dpp      v6, v6, v6 row_xmask:4
+    v_add_f32_dpp      v7, v7, v7 row_xmask:4
+    v_add_f32_dpp      v4, v4, v4 row_xmask:8
+    v_add_f32_dpp      v5, v5, v5 row_xmask:8
+    v_add_f32_dpp      v6, v6, v6 row_xmask:8
+    v_add_f32_dpp      v7, v7, v7 row_xmask:8
+    v_permlanex16_b32  v8,  v4, s48, s49
+    v_permlanex16_b32  v9,  v5, s48, s49
+    v_permlanex16_b32  v10, v6, s48, s49
+    v_permlanex16_b32  v11, v7, s48, s49
+    v_dual_add_f32     v4, v4, v8  :: v_dual_add_f32 v5, v5, v9
+    v_dual_add_f32     v6, v6, v10 :: v_dual_add_f32 v7, v7, v11
 
     ; Lane 0 stores 4 consecutive output floats via one global_store_b128!
-    v_mul_f32          v4, s47, v4
-    v_mul_f32          v5, s47, v5
-    v_mul_f32          v6, s47, v6
-    v_mul_f32          v7, s47, v7
+    v_mov_b32          v2, s47
+    v_mov_b32          v3, s47
+    v_dual_mul_f32     v4, v2, v4 :: v_dual_mul_f32 v5, v3, v5
+    v_dual_mul_f32     v6, v2, v6 :: v_dual_mul_f32 v7, v3, v7
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s14, vcc_lo
     global_store_b128  v15, v[4:7], s[28:29] scope:SCOPE_CU

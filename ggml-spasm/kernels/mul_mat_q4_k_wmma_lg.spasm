@@ -228,72 +228,48 @@ head_a_done:
     v_cvt_f32_u32      v4, v4
     v_mul_f32          v1, v128, v3        ; d_eff = d * sc
     v_mul_f32          v2, v129, v4        ; -m_eff = -dmin * m
-    v_and_b32          v3, 15, v134
-    v_lshrrev_b32      v4, 8, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v134
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v134
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v135
-    v_lshrrev_b32      v4, 8, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v135
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v135
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
     ds_store_b128      v13, v[6:9] offset:0
-    v_and_b32          v3, 15, v136
-    v_lshrrev_b32      v4, 8, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v136
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v136
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v137
-    v_lshrrev_b32      v4, 8, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v137
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v137
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
@@ -360,75 +336,51 @@ sb_loop:
     v_mul_f32          v1, v128, v3        ; d_eff = d * sc
     v_mul_f32          v2, v129, v4        ; -m_eff = -dmin * m
     v_lshrrev_b32      v5, 4, v134
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
     v_lshrrev_b32      v5, 4, v135
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
     ds_store_b128      v13, v[6:9] offset:16384
     v_lshrrev_b32      v5, 4, v136
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
     v_lshrrev_b32      v5, 4, v137
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
@@ -495,72 +447,48 @@ sb_loop:
     v_cvt_f32_u32      v4, v4
     v_mul_f32          v1, v128, v3        ; d_eff = d * sc
     v_mul_f32          v2, v129, v4        ; -m_eff = -dmin * m
-    v_and_b32          v3, 15, v134
-    v_lshrrev_b32      v4, 8, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v134
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v134
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v135
-    v_lshrrev_b32      v4, 8, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v135
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v135
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
     ds_store_b128      v13, v[6:9] offset:0
-    v_and_b32          v3, 15, v136
-    v_lshrrev_b32      v4, 8, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v136
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v136
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v137
-    v_lshrrev_b32      v4, 8, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v137
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v137
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
@@ -624,75 +552,51 @@ sb_loop:
     v_mul_f32          v1, v128, v3        ; d_eff = d * sc
     v_mul_f32          v2, v129, v4        ; -m_eff = -dmin * m
     v_lshrrev_b32      v5, 4, v134
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
     v_lshrrev_b32      v5, 4, v135
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
     ds_store_b128      v13, v[6:9] offset:16384
     v_lshrrev_b32      v5, 4, v136
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
     v_lshrrev_b32      v5, 4, v137
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
@@ -757,72 +661,48 @@ sb_loop:
     v_cvt_f32_u32      v4, v4
     v_mul_f32          v1, v128, v3        ; d_eff = d * sc
     v_mul_f32          v2, v129, v4        ; -m_eff = -dmin * m
-    v_and_b32          v3, 15, v134
-    v_lshrrev_b32      v4, 8, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v134
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v134
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v135
-    v_lshrrev_b32      v4, 8, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v135
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v135
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
     ds_store_b128      v13, v[6:9] offset:0
-    v_and_b32          v3, 15, v136
-    v_lshrrev_b32      v4, 8, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v136
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v136
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v137
-    v_lshrrev_b32      v4, 8, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v137
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v137
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
@@ -888,75 +768,51 @@ sb_loop:
     v_mul_f32          v1, v128, v3        ; d_eff = d * sc
     v_mul_f32          v2, v129, v4        ; -m_eff = -dmin * m
     v_lshrrev_b32      v5, 4, v134
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
     v_lshrrev_b32      v5, 4, v135
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
     ds_store_b128      v13, v[6:9] offset:16384
     v_lshrrev_b32      v5, 4, v136
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
     v_lshrrev_b32      v5, 4, v137
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
@@ -1023,72 +879,48 @@ sb_loop:
     v_cvt_f32_u32      v4, v4
     v_mul_f32          v1, v128, v3        ; d_eff = d * sc
     v_mul_f32          v2, v129, v4        ; -m_eff = -dmin * m
-    v_and_b32          v3, 15, v134
-    v_lshrrev_b32      v4, 8, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v134
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v134
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v135
-    v_lshrrev_b32      v4, 8, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v135
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v135
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
     ds_store_b128      v13, v[6:9] offset:0
-    v_and_b32          v3, 15, v136
-    v_lshrrev_b32      v4, 8, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v136
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v136
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v137
-    v_lshrrev_b32      v4, 8, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v137
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v137
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
@@ -1152,75 +984,51 @@ sb_loop:
     v_mul_f32          v1, v128, v3        ; d_eff = d * sc
     v_mul_f32          v2, v129, v4        ; -m_eff = -dmin * m
     v_lshrrev_b32      v5, 4, v134
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
     v_lshrrev_b32      v5, 4, v135
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
     ds_store_b128      v13, v[6:9] offset:16384
     v_lshrrev_b32      v5, 4, v136
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
     v_lshrrev_b32      v5, 4, v137
-    v_and_b32          v3, 15, v5
-    v_lshrrev_b32      v4, 8, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v5
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v5
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v5
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
@@ -1306,72 +1114,48 @@ sb_loop:
     v_cvt_f32_u32      v4, v4
     v_mul_f32          v1, v128, v3        ; d_eff = d * sc
     v_mul_f32          v2, v129, v4        ; -m_eff = -dmin * m
-    v_and_b32          v3, 15, v134
-    v_lshrrev_b32      v4, 8, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v134
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v134
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v134
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v135
-    v_lshrrev_b32      v4, 8, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v135
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v135
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v135
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
     ds_store_b128      v13, v[6:9] offset:0
-    v_and_b32          v3, 15, v136
-    v_lshrrev_b32      v4, 8, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v136
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v6, v3, v4
-    v_lshrrev_b32      v3, 16, v136
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v136
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v7, v3, v4
-    v_and_b32          v3, 15, v137
-    v_lshrrev_b32      v4, 8, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_and_b32          v5, s41, v137
+    v_cvt_f32_ubyte0   v3, v5
+    v_cvt_f32_ubyte1   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v8, v3, v4
-    v_lshrrev_b32      v3, 16, v137
-    v_and_b32          v3, 15, v3
-    v_lshrrev_b32      v4, 24, v137
-    v_and_b32          v4, 15, v4
-    v_cvt_f32_u32      v3, v3
-    v_cvt_f32_u32      v4, v4
+    v_cvt_f32_ubyte2   v3, v5
+    v_cvt_f32_ubyte3   v4, v5
     v_fma_f32          v3, v3, v1, v2
     v_fma_f32          v4, v4, v1, v2
     v_cvt_pk_rtz_f16_f32 v9, v3, v4
