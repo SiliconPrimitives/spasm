@@ -821,6 +821,7 @@ pub(crate) fn decode_vop2_op(v: u16) -> Result<Vop2Op, IsaError> {
         0x25 => Ok(Vop2Op::VAddNcU32),
         0x26 => Ok(Vop2Op::VSubNcU32),
         0x2B => Ok(Vop2Op::VFmacF32),
+        0x2F => Ok(Vop2Op::VCvtPkRtzF16F32),
         _ => Err(IsaError::InvalidBytecode("invalid VOP2 opcode")),
     }
 }
@@ -1203,6 +1204,9 @@ mod tests {
         w.clear();
         encode::encode_vop2(Vop2Op::VFmacF32, 5, Src::Vgpr(1), 2, &mut w);
         assert_eq!(to_bytes(&w), [0x01, 0x05, 0x0a, 0x56]);
+        w.clear();
+        encode::encode_vop2(Vop2Op::VCvtPkRtzF16F32, 5, Src::Vgpr(1), 2, &mut w);
+        assert_eq!(to_bytes(&w), [0x01, 0x05, 0x0a, 0x5e]);
 
         // 8. VOPC
         w.clear();

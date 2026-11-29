@@ -4,7 +4,7 @@ pub mod topology;
 
 use crate::aql::{
     aql_header, aql_header_scopes, AmdSignal, HsaBarrierAndPacket, HsaKernelDispatchPacket,
-    AMD_SIGNAL_KIND_USER, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_SYSTEM,
+    AMD_SIGNAL_KIND_USER, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_SYSTEM,
     HSA_PACKET_TYPE_BARRIER_AND, HSA_PACKET_TYPE_INVALID, HSA_PACKET_TYPE_KERNEL_DISPATCH,
 };
 use crate::kfd::*;
@@ -888,6 +888,25 @@ impl Queue {
         dynamic_lds_bytes: u32,
         kernarg: Option<&[u8]>,
     ) -> Result<(), RuntimeError> {
+        self.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, true)
+    }
+
+    /// Enqueue a kernel dispatch asynchronously with explicit barrier control.
+    ///
+    /// When `barrier` is false and prior dispatches are already in flight, the packet
+    /// omits the AQL barrier bit and acquire/release fences so independent kernels can
+    /// overlap concurrently on the GPU. The first dispatch after a `sync()` always
+    /// forces a SYSTEM-scope acquire barrier to observe fresh host uploads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_async_ex(
+        &mut self,
+        kernel: &Kernel,
+        grid: [u32; 3],
+        workgroup: [u16; 3],
+        dynamic_lds_bytes: u32,
+        kernarg: Option<&[u8]>,
+        barrier: bool,
+    ) -> Result<(), RuntimeError> {
         let arg_bytes = kernarg.unwrap_or(&[]);
         let arg_aligned = align_up(arg_bytes.len(), 128);
         if arg_aligned > KERNARG_RING_SIZE {
@@ -946,19 +965,19 @@ impl Queue {
             pkt.kernarg_address = kernarg_va;
             pkt.reserved2 = 0;
             pkt.completion_signal = 0;
-            // First dispatch after sync acquires at SYSTEM scope (sees fresh host uploads);
-            // subsequent back-to-back dispatches stay hot in GPU L2/MALL at AGENT scope.
-            let acq_scope = if self.in_flight == 0 {
-                HSA_FENCE_SCOPE_SYSTEM
+            let (pkt_barrier, acq_scope, rel_scope) = if self.in_flight == 0 {
+                (true, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_AGENT)
+            } else if barrier {
+                (true, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_AGENT)
             } else {
-                HSA_FENCE_SCOPE_AGENT
+                (false, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE)
             };
             pkt.header.store(
                 aql_header_scopes(
                     HSA_PACKET_TYPE_KERNEL_DISPATCH,
-                    true,
+                    pkt_barrier,
                     acq_scope,
-                    HSA_FENCE_SCOPE_AGENT,
+                    rel_scope,
                 ),
                 Ordering::Release,
             );

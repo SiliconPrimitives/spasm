@@ -12,7 +12,13 @@
 
     s_and_b32          s18, ttmp7, 0xffff
     s_lshr_b32         s19, ttmp7, 16
-    s_lshr_b32         s20, s19, s17
+    s_mov_b32          s20, s19
+    s_cmp_eq_u32       s17, 0
+    s_cbranch_scc1     head_a_done
+    v_mov_b32          v2, s19
+    v_mul_hi_u32       v3, v2, s17
+    v_readfirstlane_b32 s20, v3
+head_a_done:
 
     v_mov_b32          v8, ttmp9
     v_mul_lo_u32       v9, v8, s11

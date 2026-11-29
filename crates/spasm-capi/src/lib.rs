@@ -1008,6 +1008,8 @@ pub unsafe extern "C" fn spasm_kernel_unload(kernel: *mut spasm_kernel) {
     }));
 }
 
+pub const SPASM_DISPATCH_NO_BARRIER: u32 = 1;
+
 #[no_mangle]
 pub unsafe extern "C" fn spasm_queue_dispatch(
     queue: *mut spasm_queue,
@@ -1022,8 +1024,43 @@ pub unsafe extern "C" fn spasm_queue_dispatch(
     kernarg: *const c_void,
     kernarg_size: usize,
 ) -> spasm_status {
+    spasm_queue_dispatch_ex(
+        queue,
+        kernel,
+        grid_x,
+        grid_y,
+        grid_z,
+        workgroup_x,
+        workgroup_y,
+        workgroup_z,
+        dynamic_lds_bytes,
+        kernarg,
+        kernarg_size,
+        0,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_queue_dispatch_ex(
+    queue: *mut spasm_queue,
+    kernel: *mut spasm_kernel,
+    grid_x: u32,
+    grid_y: u32,
+    grid_z: u32,
+    workgroup_x: u16,
+    workgroup_y: u16,
+    workgroup_z: u16,
+    dynamic_lds_bytes: u32,
+    kernarg: *const c_void,
+    kernarg_size: usize,
+    flags: u32,
+) -> spasm_status {
     ffi_guard(|| {
         if queue.is_null() || kernel.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        if (flags & !SPASM_DISPATCH_NO_BARRIER) != 0 {
+            set_last_error(format!("invalid dispatch flags 0x{flags:x}"));
             return SPASM_ERR_INVALID_ARG;
         }
         let args_slice = if !kernarg.is_null() && kernarg_size > 0 {
@@ -1034,12 +1071,14 @@ pub unsafe extern "C" fn spasm_queue_dispatch(
         } else {
             None
         };
-        match (*queue).inner.dispatch_async(
+        let barrier = (flags & SPASM_DISPATCH_NO_BARRIER) == 0;
+        match (*queue).inner.dispatch_async_ex(
             &(*kernel).inner,
             [grid_x, grid_y, grid_z],
             [workgroup_x, workgroup_y, workgroup_z],
             dynamic_lds_bytes,
             args_slice,
+            barrier,
         ) {
             Ok(()) => SPASM_OK,
             Err(e) => map_runtime_err(e),

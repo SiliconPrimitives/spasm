@@ -1,51 +1,39 @@
-; RDNA4 (gfx1201) LDS-Tiled WMMA 16x16x16 MUL_MAT Q8_0 x F32 -> F32
+; RDNA4 (gfx1201) Double-Buffered Software-Pipelined WMMA 16x16x16 MUL_MAT Q8_0 x F32 -> F32
 ; Tile: BM=64, BN=64, BK=32 (exact Q8_0 block size). 4 Wave32s (wg_x=128), 2x2 waves.
-; Each wave computes a 32x32 output tile via 2x2 WMMA accumulators (v[32:63]).
-; LDS layout (10,240 bytes, 80-byte padded stride = zero bank conflicts):
-;   A_lds [0..5119]     : 64 rows x 40 f16 (32 data + 8 pad)
-;   B_lds [5120..10239] : 64 cols x 40 f16 (32 data + 8 pad)
-; Requires K >= 32 and K % 32 == 0. Supports arbitrary M >= 1, N >= 1, ne12 >= 1.
+; Uses v_cvt_pk_rtz_f16_f32 (4x fewer pack ops) + 20 KiB double-buffered LDS (1 barrier/iter,
+; overlapping global loads of block k+1 with 8 WMMA ops of block k!).
+; LDS layout (20,480 bytes, 80-byte padded stride = zero bank conflicts):
+;   buf0: A0 [0..5119],      B0 [5120..10239]
+;   buf1: A1 [10240..15359], B1 [15360..20479]
 ; Launch: grid = (((M + 63) / 64) * 128, (N + 63) / 64, ne12), wg = (128, 1, 1)
-; Kernarg (s[0:1], 64 bytes, fetched in one s_load_b512):
-;   [0x00] ptr_a    : u64 (src0 Q8_0 slice base for fixed i3)
-;   [0x08] ptr_b    : u64 (src1 F32 slice base for fixed i3)
-;   [0x10] ptr_c    : u64 (dst F32 slice base for fixed i3)
-;   [0x18] n_blocks : u32 (K / 32, >= 1)
-;   [0x1c] nb01     : u32
-;   [0x20] nb02     : u32
-;   [0x24] nb11     : u32
-;   [0x28] nb12     : u32
-;   [0x2c] nb1      : u32
-;   [0x30] nb2      : u32
-;   [0x34] r2_shift : u32 (log2(ne12 / ne02))
-;   [0x38] m        : u32 (M)
-;   [0x3c] n        : u32 (N)
 
 .arch gfx1201
 .wg_dims 3
-.lds 10240
+.lds 20480
 
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
 
-    ; Decode 3D workgroup IDs:
-    ;   tile_m = ttmp9 * 64
-    ;   tile_n = (ttmp7 & 0xffff) * 64
-    ;   head   = ttmp7 >> 16
-    ;   head_a = head >> r2_shift
     s_lshl_b32         s4, ttmp9, 6        ; tile_m
     s_and_b32          s5, ttmp7, 0xffff
     s_lshl_b32         s5, s5, 6           ; tile_n
     s_lshr_b32         s13, ttmp7, 16      ; head
-    s_lshr_b32         s14, s13, s29       ; head_a
 
-    ; Decode wave_id (0..3) -> wave_m (0 or 32), wave_n (0 or 32)
+    ; head_a = (r2_recip == 0) ? head : ((u64)head * r2_recip) >> 32
+    s_mov_b32          s14, s13
+    s_cmp_eq_u32       s29, 0
+    s_cbranch_scc1     head_a_done
+    v_mov_b32          v1, s13
+    v_mul_hi_u32       v2, v1, s29
+    v_readfirstlane_b32 s14, v2
+head_a_done:
+
     v_lshrrev_b32      v1, 5, v0
     v_readfirstlane_b32 s8, v1             ; wave_id (0..3)
     s_and_b32          s6, s8, 1
-    s_lshl_b32         s6, s6, 5           ; wave_m = (wave_id & 1) * 32
+    s_lshl_b32         s6, s6, 5           ; wave_m (0 or 32)
     s_lshr_b32         s7, s8, 1
-    s_lshl_b32         s7, s7, 5           ; wave_n = (wave_id >> 1) * 32
+    s_lshl_b32         s7, s7, 5           ; wave_n (0 or 32)
 
     ; 64-bit ptr_a (s[16:17]) += tile_m * nb01 + head_a * nb02
     v_mov_b32          v1, s4
@@ -103,50 +91,43 @@
     s_add_co_u32       s20, s20, s8
     s_add_co_ci_u32    s21, s21, s9
 
-    ; Cooperative load offsets (128 threads -> 64 rows x 2 halves of 16 elems):
-    ;   row_ld  = tid >> 1 (0..63)
-    ;   half_ld = tid & 1  (0 or 1)
-    v_lshrrev_b32      v1, 1, v0           ; row_ld
-    v_and_b32          v2, 1, v0           ; half_ld
+    ; Cooperative load offsets (128 threads -> 64 rows x 2 halves of 16 elems)
+    v_lshrrev_b32      v1, 1, v0
+    v_and_b32          v2, 1, v0
 
-    ; Clamp a_rel_row = min(row_ld, (M - 1) - tile_m)
     s_sub_co_u32       s8, s30, 1
-    s_sub_co_u32       s8, s8, s4          ; max_a_rel
+    s_sub_co_u32       s8, s8, s4
     v_cmp_gt_u32       vcc_lo, s8, v1
-    v_cndmask_b32      v3, s8, v1          ; a_rel_row
-    v_mul_lo_u32       v10, v3, s23        ; a_d_off = a_rel_row * nb01
-    v_lshlrev_b32      v4, 4, v2           ; half_ld * 16
-    v_add_nc_u32       v4, 2, v4           ; 2 + half_ld * 16
-    v_add_nc_u32       v11, v10, v4        ; a_qs_off = a_d_off + 2 + half_ld * 16
+    v_cndmask_b32      v3, s8, v1
+    v_mul_lo_u32       v10, v3, s23        ; a_d_off
+    v_lshlrev_b32      v4, 4, v2
+    v_add_nc_u32       v4, 2, v4
+    v_add_nc_u32       v11, v10, v4        ; a_qs_off
 
-    ; Clamp b_rel_col = min(row_ld, (N - 1) - tile_n)
     s_sub_co_u32       s8, s31, 1
-    s_sub_co_u32       s8, s8, s5          ; max_b_rel
+    s_sub_co_u32       s8, s8, s5
     v_cmp_gt_u32       vcc_lo, s8, v1
-    v_cndmask_b32      v3, s8, v1          ; b_rel_col
-    v_mul_lo_u32       v12, v3, s25        ; b_rel_col * nb11
-    v_lshlrev_b32      v4, 6, v2           ; half_ld * 64 (16 f32s)
+    v_cndmask_b32      v3, s8, v1
+    v_mul_lo_u32       v12, v3, s25
+    v_lshlrev_b32      v4, 6, v2
     v_add_nc_u32       v12, v12, v4        ; b_off
 
-    ; LDS store offset: v13 = row_ld * 80 + half_ld * 32
     v_mul_lo_u32       v13, v1, 80
     v_lshlrev_b32      v4, 5, v2
-    v_add_nc_u32       v13, v13, v4
+    v_add_nc_u32       v13, v13, v4        ; lds_st_off
 
-    ; LDS WMMA read offsets (per lane inside wave):
-    ;   lane = v0 & 31, lane_rc = lane & 15, lane_k8 = ((lane >> 4) & 1) * 16
-    v_and_b32          v1, 15, v0          ; lane_rc (0..15)
-    v_and_b32          v2, 16, v0          ; lane_k8 (0 or 16 bytes!)
-    v_add_nc_u32       v3, s6, v1          ; wave_m + lane_rc
+    v_and_b32          v1, 15, v0
+    v_and_b32          v2, 16, v0
+    v_add_nc_u32       v3, s6, v1
     v_mul_lo_u32       v14, v3, 80
     v_add_nc_u32       v14, v14, v2        ; lds_a_rd_off
 
-    v_add_nc_u32       v3, s7, v1          ; wave_n + lane_rc
+    v_add_nc_u32       v3, s7, v1
     v_mul_lo_u32       v15, v3, 80
     v_add_nc_u32       v15, v15, v2
     v_add_nc_u32       v15, 5120, v15      ; lds_b_rd_off
 
-    ; Zero all 32 accumulator VGPRs (C00=v[32:39], C01=v[40:47], C10=v[48:55], C11=v[56:63])
+    ; Zero all 32 accumulators (v[32:63])
     v_mov_b32          v32, 0
     v_mov_b32          v33, 0
     v_mov_b32          v34, 0
@@ -180,33 +161,26 @@
     v_mov_b32          v62, 0
     v_mov_b32          v63, 0
 
-    s_mov_b32          s15, 0xffff
-    s_mov_b32          s12, s22            ; k_blk_rem = n_blocks
-
-k_loop:
-    ; Issue global loads for A (1 Q8_0 block half = d + 16 int8s) and B (16 f32s)
+    ; =========================================================================
+    ; Prologue: load & unpack block 0 into buf0
+    ; =========================================================================
     global_load_u16    v1, v10, s[16:17] scope:SCOPE_CU
     global_load_b128   v[2:5], v11, s[16:17] scope:SCOPE_CU
-    global_load_b128   v[16:19], v12, s[18:19] offset:0  scope:SCOPE_CU
-    global_load_b128   v[20:23], v12, s[18:19] offset:16 scope:SCOPE_CU
-    global_load_b128   v[24:27], v12, s[18:19] offset:32 scope:SCOPE_CU
-    global_load_b128   v[28:31], v12, s[18:19] offset:48 scope:SCOPE_CU
+    global_load_b128   v[64:67], v12, s[18:19] offset:0  scope:SCOPE_CU
+    global_load_b128   v[68:71], v12, s[18:19] offset:16 scope:SCOPE_CU
+    global_load_b128   v[72:75], v12, s[18:19] offset:32 scope:SCOPE_CU
+    global_load_b128   v[76:79], v12, s[18:19] offset:48 scope:SCOPE_CU
 
-    ; Wait for A loads first (4 B loads remain in flight!)
     s_wait_loadcnt     4
     v_cvt_f32_f16      v1, v1
 
-    ; Dequant v2 (q0..q3) -> v6, v7
     v_bfe_i32          v6, v2, 0, 8
     v_bfe_i32          v7, v2, 8, 8
     v_cvt_f32_i32      v6, v6
     v_cvt_f32_i32      v7, v7
     v_mul_f32          v6, v6, v1
     v_mul_f32          v7, v7, v1
-    v_cvt_f16_f32      v6, v6
-    v_cvt_f16_f32      v7, v7
-    v_lshlrev_b32      v7, 16, v7
-    v_and_or_b32       v6, v6, s15, v7
+    v_cvt_pk_rtz_f16_f32 v6, v6, v7
 
     v_bfe_i32          v7, v2, 16, 8
     v_ashrrev_i32      v8, 24, v2
@@ -214,22 +188,15 @@ k_loop:
     v_cvt_f32_i32      v8, v8
     v_mul_f32          v7, v7, v1
     v_mul_f32          v8, v8, v1
-    v_cvt_f16_f32      v7, v7
-    v_cvt_f16_f32      v8, v8
-    v_lshlrev_b32      v8, 16, v8
-    v_and_or_b32       v7, v7, s15, v8
+    v_cvt_pk_rtz_f16_f32 v7, v7, v8
 
-    ; Dequant v3 (q4..q7) -> v8, v9
     v_bfe_i32          v8, v3, 0, 8
     v_bfe_i32          v9, v3, 8, 8
     v_cvt_f32_i32      v8, v8
     v_cvt_f32_i32      v9, v9
     v_mul_f32          v8, v8, v1
     v_mul_f32          v9, v9, v1
-    v_cvt_f16_f32      v8, v8
-    v_cvt_f16_f32      v9, v9
-    v_lshlrev_b32      v9, 16, v9
-    v_and_or_b32       v8, v8, s15, v9
+    v_cvt_pk_rtz_f16_f32 v8, v8, v9
 
     v_bfe_i32          v9, v3, 16, 8
     v_ashrrev_i32      v2, 24, v3
@@ -237,24 +204,16 @@ k_loop:
     v_cvt_f32_i32      v2, v2
     v_mul_f32          v9, v9, v1
     v_mul_f32          v2, v2, v1
-    v_cvt_f16_f32      v9, v9
-    v_cvt_f16_f32      v2, v2
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v9, v9, s15, v2
-
+    v_cvt_pk_rtz_f16_f32 v9, v9, v2
     ds_store_b128      v13, v[6:9] offset:0
 
-    ; Dequant v4 (q8..q11) -> v6, v7
     v_bfe_i32          v6, v4, 0, 8
     v_bfe_i32          v7, v4, 8, 8
     v_cvt_f32_i32      v6, v6
     v_cvt_f32_i32      v7, v7
     v_mul_f32          v6, v6, v1
     v_mul_f32          v7, v7, v1
-    v_cvt_f16_f32      v6, v6
-    v_cvt_f16_f32      v7, v7
-    v_lshlrev_b32      v7, 16, v7
-    v_and_or_b32       v6, v6, s15, v7
+    v_cvt_pk_rtz_f16_f32 v6, v6, v7
 
     v_bfe_i32          v7, v4, 16, 8
     v_ashrrev_i32      v8, 24, v4
@@ -262,22 +221,15 @@ k_loop:
     v_cvt_f32_i32      v8, v8
     v_mul_f32          v7, v7, v1
     v_mul_f32          v8, v8, v1
-    v_cvt_f16_f32      v7, v7
-    v_cvt_f16_f32      v8, v8
-    v_lshlrev_b32      v8, 16, v8
-    v_and_or_b32       v7, v7, s15, v8
+    v_cvt_pk_rtz_f16_f32 v7, v7, v8
 
-    ; Dequant v5 (q12..q15) -> v8, v9
     v_bfe_i32          v8, v5, 0, 8
     v_bfe_i32          v9, v5, 8, 8
     v_cvt_f32_i32      v8, v8
     v_cvt_f32_i32      v9, v9
     v_mul_f32          v8, v8, v1
     v_mul_f32          v9, v9, v1
-    v_cvt_f16_f32      v8, v8
-    v_cvt_f16_f32      v9, v9
-    v_lshlrev_b32      v9, 16, v9
-    v_and_or_b32       v8, v8, s15, v9
+    v_cvt_pk_rtz_f16_f32 v8, v8, v9
 
     v_bfe_i32          v9, v5, 16, 8
     v_ashrrev_i32      v2, 24, v5
@@ -285,65 +237,47 @@ k_loop:
     v_cvt_f32_i32      v2, v2
     v_mul_f32          v9, v9, v1
     v_mul_f32          v2, v2, v1
-    v_cvt_f16_f32      v9, v9
-    v_cvt_f16_f32      v2, v2
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v9, v9, s15, v2
-
+    v_cvt_pk_rtz_f16_f32 v9, v9, v2
     ds_store_b128      v13, v[6:9] offset:16
 
-    ; Wait for B loads and pack 16 f32 -> 8 f16x2 -> B_lds
     s_wait_loadcnt     0
-    v_cvt_f16_f32      v6, v16
-    v_cvt_f16_f32      v2, v17
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v6, v6, s15, v2
-
-    v_cvt_f16_f32      v7, v18
-    v_cvt_f16_f32      v2, v19
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v7, v7, s15, v2
-
-    v_cvt_f16_f32      v8, v20
-    v_cvt_f16_f32      v2, v21
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v8, v8, s15, v2
-
-    v_cvt_f16_f32      v9, v22
-    v_cvt_f16_f32      v2, v23
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v9, v9, s15, v2
-
+    v_cvt_pk_rtz_f16_f32 v6, v64, v65
+    v_cvt_pk_rtz_f16_f32 v7, v66, v67
+    v_cvt_pk_rtz_f16_f32 v8, v68, v69
+    v_cvt_pk_rtz_f16_f32 v9, v70, v71
     ds_store_b128      v13, v[6:9] offset:5120
 
-    v_cvt_f16_f32      v6, v24
-    v_cvt_f16_f32      v2, v25
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v6, v6, s15, v2
-
-    v_cvt_f16_f32      v7, v26
-    v_cvt_f16_f32      v2, v27
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v7, v7, s15, v2
-
-    v_cvt_f16_f32      v8, v28
-    v_cvt_f16_f32      v2, v29
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v8, v8, s15, v2
-
-    v_cvt_f16_f32      v9, v30
-    v_cvt_f16_f32      v2, v31
-    v_lshlrev_b32      v2, 16, v2
-    v_and_or_b32       v9, v9, s15, v2
-
+    v_cvt_pk_rtz_f16_f32 v6, v72, v73
+    v_cvt_pk_rtz_f16_f32 v7, v74, v75
+    v_cvt_pk_rtz_f16_f32 v8, v76, v77
+    v_cvt_pk_rtz_f16_f32 v9, v78, v79
     ds_store_b128      v13, v[6:9] offset:5136
 
-    ; Sync workgroup before WMMA reads from LDS
     s_wait_dscnt       0
     s_barrier_signal   -1
     s_barrier_wait     -1
 
-    ; WMMA k_sub = 0 (k = 0..15)
+    s_mov_b32          s12, 1              ; k_next = 1
+    s_cmp_lt_u32       s12, s22
+    s_cbranch_scc0     tail_buf0
+
+    s_add_co_u32       s16, s16, 34
+    s_add_co_ci_u32    s17, s17, 0
+    s_add_co_u32       s18, s18, 128
+    s_add_co_ci_u32    s19, s19, 0
+
+    ; =========================================================================
+    ; Main 2-stage double-buffered software pipeline (1 barrier per K-block!)
+    ; =========================================================================
+pipe_loop:
+    ; --- Stage 0: prefetch next block into VGPRs while computing WMMA from buf0 ---
+    global_load_u16    v1, v10, s[16:17] scope:SCOPE_CU
+    global_load_b128   v[2:5], v11, s[16:17] scope:SCOPE_CU
+    global_load_b128   v[64:67], v12, s[18:19] offset:0  scope:SCOPE_CU
+    global_load_b128   v[68:71], v12, s[18:19] offset:16 scope:SCOPE_CU
+    global_load_b128   v[72:75], v12, s[18:19] offset:32 scope:SCOPE_CU
+    global_load_b128   v[76:79], v12, s[18:19] offset:48 scope:SCOPE_CU
+
     ds_load_b128       v[16:19], v14 offset:0
     ds_load_b128       v[20:23], v14 offset:1280
     ds_load_b128       v[24:27], v15 offset:0
@@ -354,7 +288,6 @@ k_loop:
     v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27], v[48:55]
     v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31], v[56:63]
 
-    ; WMMA k_sub = 1 (k = 16..31)
     ds_load_b128       v[16:19], v14 offset:32
     ds_load_b128       v[20:23], v14 offset:1312
     ds_load_b128       v[24:27], v15 offset:32
@@ -365,36 +298,281 @@ k_loop:
     v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27], v[48:55]
     v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31], v[56:63]
 
-    ; Advance pointers for next K block (A += 34B, B += 128B)
+    ; Unpack prefetched block into buf1 (+10240)
+    s_wait_loadcnt     4
+    v_cvt_f32_f16      v1, v1
+
+    v_bfe_i32          v6, v2, 0, 8
+    v_bfe_i32          v7, v2, 8, 8
+    v_cvt_f32_i32      v6, v6
+    v_cvt_f32_i32      v7, v7
+    v_mul_f32          v6, v6, v1
+    v_mul_f32          v7, v7, v1
+    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+
+    v_bfe_i32          v7, v2, 16, 8
+    v_ashrrev_i32      v8, 24, v2
+    v_cvt_f32_i32      v7, v7
+    v_cvt_f32_i32      v8, v8
+    v_mul_f32          v7, v7, v1
+    v_mul_f32          v8, v8, v1
+    v_cvt_pk_rtz_f16_f32 v7, v7, v8
+
+    v_bfe_i32          v8, v3, 0, 8
+    v_bfe_i32          v9, v3, 8, 8
+    v_cvt_f32_i32      v8, v8
+    v_cvt_f32_i32      v9, v9
+    v_mul_f32          v8, v8, v1
+    v_mul_f32          v9, v9, v1
+    v_cvt_pk_rtz_f16_f32 v8, v8, v9
+
+    v_bfe_i32          v9, v3, 16, 8
+    v_ashrrev_i32      v2, 24, v3
+    v_cvt_f32_i32      v9, v9
+    v_cvt_f32_i32      v2, v2
+    v_mul_f32          v9, v9, v1
+    v_mul_f32          v2, v2, v1
+    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    ds_store_b128      v13, v[6:9] offset:10240
+
+    v_bfe_i32          v6, v4, 0, 8
+    v_bfe_i32          v7, v4, 8, 8
+    v_cvt_f32_i32      v6, v6
+    v_cvt_f32_i32      v7, v7
+    v_mul_f32          v6, v6, v1
+    v_mul_f32          v7, v7, v1
+    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+
+    v_bfe_i32          v7, v4, 16, 8
+    v_ashrrev_i32      v8, 24, v4
+    v_cvt_f32_i32      v7, v7
+    v_cvt_f32_i32      v8, v8
+    v_mul_f32          v7, v7, v1
+    v_mul_f32          v8, v8, v1
+    v_cvt_pk_rtz_f16_f32 v7, v7, v8
+
+    v_bfe_i32          v8, v5, 0, 8
+    v_bfe_i32          v9, v5, 8, 8
+    v_cvt_f32_i32      v8, v8
+    v_cvt_f32_i32      v9, v9
+    v_mul_f32          v8, v8, v1
+    v_mul_f32          v9, v9, v1
+    v_cvt_pk_rtz_f16_f32 v8, v8, v9
+
+    v_bfe_i32          v9, v5, 16, 8
+    v_ashrrev_i32      v2, 24, v5
+    v_cvt_f32_i32      v9, v9
+    v_cvt_f32_i32      v2, v2
+    v_mul_f32          v9, v9, v1
+    v_mul_f32          v2, v2, v1
+    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    ds_store_b128      v13, v[6:9] offset:10256
+
+    s_wait_loadcnt     0
+    v_cvt_pk_rtz_f16_f32 v6, v64, v65
+    v_cvt_pk_rtz_f16_f32 v7, v66, v67
+    v_cvt_pk_rtz_f16_f32 v8, v68, v69
+    v_cvt_pk_rtz_f16_f32 v9, v70, v71
+    ds_store_b128      v13, v[6:9] offset:15360
+
+    v_cvt_pk_rtz_f16_f32 v6, v72, v73
+    v_cvt_pk_rtz_f16_f32 v7, v74, v75
+    v_cvt_pk_rtz_f16_f32 v8, v76, v77
+    v_cvt_pk_rtz_f16_f32 v9, v78, v79
+    ds_store_b128      v13, v[6:9] offset:15376
+
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    s_add_co_u32       s12, s12, 1
+    s_cmp_lt_u32       s12, s22
+    s_cbranch_scc0     tail_buf1
+
     s_add_co_u32       s16, s16, 34
     s_add_co_ci_u32    s17, s17, 0
     s_add_co_u32       s18, s18, 128
     s_add_co_ci_u32    s19, s19, 0
 
-    s_sub_co_u32       s12, s12, 1
-    s_cmp_eq_u32       s12, 0
-    s_cbranch_scc1     epilogue
+    ; --- Stage 1: prefetch next block into VGPRs while computing WMMA from buf1 ---
+    global_load_u16    v1, v10, s[16:17] scope:SCOPE_CU
+    global_load_b128   v[2:5], v11, s[16:17] scope:SCOPE_CU
+    global_load_b128   v[64:67], v12, s[18:19] offset:0  scope:SCOPE_CU
+    global_load_b128   v[68:71], v12, s[18:19] offset:16 scope:SCOPE_CU
+    global_load_b128   v[72:75], v12, s[18:19] offset:32 scope:SCOPE_CU
+    global_load_b128   v[76:79], v12, s[18:19] offset:48 scope:SCOPE_CU
 
-    ; Barrier before next iteration overwrites LDS
+    ds_load_b128       v[16:19], v14 offset:10240
+    ds_load_b128       v[20:23], v14 offset:11520
+    ds_load_b128       v[24:27], v15 offset:10240
+    ds_load_b128       v[28:31], v15 offset:11520
+    s_wait_dscnt       0
+    v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27], v[32:39]
+    v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31], v[40:47]
+    v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27], v[48:55]
+    v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31], v[56:63]
+
+    ds_load_b128       v[16:19], v14 offset:10272
+    ds_load_b128       v[20:23], v14 offset:11552
+    ds_load_b128       v[24:27], v15 offset:10272
+    ds_load_b128       v[28:31], v15 offset:11552
+    s_wait_dscnt       0
+    v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27], v[32:39]
+    v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31], v[40:47]
+    v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27], v[48:55]
+    v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31], v[56:63]
+
+    ; Unpack prefetched block into buf0 (+0)
+    s_wait_loadcnt     4
+    v_cvt_f32_f16      v1, v1
+
+    v_bfe_i32          v6, v2, 0, 8
+    v_bfe_i32          v7, v2, 8, 8
+    v_cvt_f32_i32      v6, v6
+    v_cvt_f32_i32      v7, v7
+    v_mul_f32          v6, v6, v1
+    v_mul_f32          v7, v7, v1
+    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+
+    v_bfe_i32          v7, v2, 16, 8
+    v_ashrrev_i32      v8, 24, v2
+    v_cvt_f32_i32      v7, v7
+    v_cvt_f32_i32      v8, v8
+    v_mul_f32          v7, v7, v1
+    v_mul_f32          v8, v8, v1
+    v_cvt_pk_rtz_f16_f32 v7, v7, v8
+
+    v_bfe_i32          v8, v3, 0, 8
+    v_bfe_i32          v9, v3, 8, 8
+    v_cvt_f32_i32      v8, v8
+    v_cvt_f32_i32      v9, v9
+    v_mul_f32          v8, v8, v1
+    v_mul_f32          v9, v9, v1
+    v_cvt_pk_rtz_f16_f32 v8, v8, v9
+
+    v_bfe_i32          v9, v3, 16, 8
+    v_ashrrev_i32      v2, 24, v3
+    v_cvt_f32_i32      v9, v9
+    v_cvt_f32_i32      v2, v2
+    v_mul_f32          v9, v9, v1
+    v_mul_f32          v2, v2, v1
+    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    ds_store_b128      v13, v[6:9] offset:0
+
+    v_bfe_i32          v6, v4, 0, 8
+    v_bfe_i32          v7, v4, 8, 8
+    v_cvt_f32_i32      v6, v6
+    v_cvt_f32_i32      v7, v7
+    v_mul_f32          v6, v6, v1
+    v_mul_f32          v7, v7, v1
+    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+
+    v_bfe_i32          v7, v4, 16, 8
+    v_ashrrev_i32      v8, 24, v4
+    v_cvt_f32_i32      v7, v7
+    v_cvt_f32_i32      v8, v8
+    v_mul_f32          v7, v7, v1
+    v_mul_f32          v8, v8, v1
+    v_cvt_pk_rtz_f16_f32 v7, v7, v8
+
+    v_bfe_i32          v8, v5, 0, 8
+    v_bfe_i32          v9, v5, 8, 8
+    v_cvt_f32_i32      v8, v8
+    v_cvt_f32_i32      v9, v9
+    v_mul_f32          v8, v8, v1
+    v_mul_f32          v9, v9, v1
+    v_cvt_pk_rtz_f16_f32 v8, v8, v9
+
+    v_bfe_i32          v9, v5, 16, 8
+    v_ashrrev_i32      v2, 24, v5
+    v_cvt_f32_i32      v9, v9
+    v_cvt_f32_i32      v2, v2
+    v_mul_f32          v9, v9, v1
+    v_mul_f32          v2, v2, v1
+    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    ds_store_b128      v13, v[6:9] offset:16
+
+    s_wait_loadcnt     0
+    v_cvt_pk_rtz_f16_f32 v6, v64, v65
+    v_cvt_pk_rtz_f16_f32 v7, v66, v67
+    v_cvt_pk_rtz_f16_f32 v8, v68, v69
+    v_cvt_pk_rtz_f16_f32 v9, v70, v71
+    ds_store_b128      v13, v[6:9] offset:5120
+
+    v_cvt_pk_rtz_f16_f32 v6, v72, v73
+    v_cvt_pk_rtz_f16_f32 v7, v74, v75
+    v_cvt_pk_rtz_f16_f32 v8, v76, v77
+    v_cvt_pk_rtz_f16_f32 v9, v78, v79
+    ds_store_b128      v13, v[6:9] offset:5136
+
+    s_wait_dscnt       0
     s_barrier_signal   -1
     s_barrier_wait     -1
-    s_branch           k_loop
+
+    s_add_co_u32       s12, s12, 1
+    s_cmp_lt_u32       s12, s22
+    s_cbranch_scc0     tail_buf0
+
+    s_add_co_u32       s16, s16, 34
+    s_add_co_ci_u32    s17, s17, 0
+    s_add_co_u32       s18, s18, 128
+    s_add_co_ci_u32    s19, s19, 0
+    s_branch           pipe_loop
+
+tail_buf0:
+    ds_load_b128       v[16:19], v14 offset:0
+    ds_load_b128       v[20:23], v14 offset:1280
+    ds_load_b128       v[24:27], v15 offset:0
+    ds_load_b128       v[28:31], v15 offset:1280
+    s_wait_dscnt       0
+    v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27], v[32:39]
+    v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31], v[40:47]
+    v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27], v[48:55]
+    v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31], v[56:63]
+
+    ds_load_b128       v[16:19], v14 offset:32
+    ds_load_b128       v[20:23], v14 offset:1312
+    ds_load_b128       v[24:27], v15 offset:32
+    ds_load_b128       v[28:31], v15 offset:1312
+    s_wait_dscnt       0
+    v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27], v[32:39]
+    v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31], v[40:47]
+    v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27], v[48:55]
+    v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31], v[56:63]
+    s_branch           epilogue
+
+tail_buf1:
+    ds_load_b128       v[16:19], v14 offset:10240
+    ds_load_b128       v[20:23], v14 offset:11520
+    ds_load_b128       v[24:27], v15 offset:10240
+    ds_load_b128       v[28:31], v15 offset:11520
+    s_wait_dscnt       0
+    v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27], v[32:39]
+    v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31], v[40:47]
+    v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27], v[48:55]
+    v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31], v[56:63]
+
+    ds_load_b128       v[16:19], v14 offset:10272
+    ds_load_b128       v[20:23], v14 offset:11552
+    ds_load_b128       v[24:27], v15 offset:10272
+    ds_load_b128       v[28:31], v15 offset:11552
+    s_wait_dscnt       0
+    v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27], v[32:39]
+    v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31], v[40:47]
+    v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27], v[48:55]
+    v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31], v[56:63]
 
 epilogue:
-    ; Compute base store offset for quadrant (0, 0):
-    ;   lane_rc = v0 & 15 (0..15)
-    ;   lane_m8 = ((v0 >> 4) & 1) * 8 (0 or 8)
-    v_and_b32          v2, 15, v0          ; lane_rc
+    v_and_b32          v2, 15, v0
     v_and_b32          v3, 16, v0
-    v_lshrrev_b32      v3, 1, v3           ; lane_m8 (0 or 8)
+    v_lshrrev_b32      v3, 1, v3
 
-    v_add_nc_u32       v4, s7, v2          ; wave_n + lane_rc
-    v_mul_lo_u32       v1, v4, s27         ; (wave_n + lane_rc) * nb1
-    v_add_nc_u32       v5, s6, v3          ; wave_m + lane_m8
-    v_lshlrev_b32      v6, 2, v5           ; (wave_m + lane_m8) * 4
-    v_add_nc_u32       v1, v1, v6          ; byte offset from ptr_c_tile
+    v_add_nc_u32       v4, s7, v2
+    v_mul_lo_u32       v1, v4, s27
+    v_add_nc_u32       v5, s6, v3
+    v_lshlrev_b32      v6, 2, v5
+    v_add_nc_u32       v1, v1, v6
 
-    ; Fast path if tile_m + 64 <= M AND tile_n + 64 <= N
     s_add_co_u32       s8, s4, 64
     s_cmp_lt_u32       s30, s8
     s_cbranch_scc1     epilogue_tail
@@ -402,13 +580,12 @@ epilogue:
     s_cmp_lt_u32       s31, s9
     s_cbranch_scc1     epilogue_tail
 
-    ; Fast vectorized store (8 x global_store_b128 for 32x32 wave output)
     global_store_b128  v1, v[32:35], s[20:21] offset:0  scope:SCOPE_CU
     global_store_b128  v1, v[36:39], s[20:21] offset:16 scope:SCOPE_CU
     global_store_b128  v1, v[48:51], s[20:21] offset:64 scope:SCOPE_CU
     global_store_b128  v1, v[52:55], s[20:21] offset:80 scope:SCOPE_CU
 
-    s_lshl_b32         s8, s27, 4          ; 16 * nb1
+    s_lshl_b32         s8, s27, 4
     v_add_nc_u32       v1, s8, v1
 
     global_store_b128  v1, v[40:43], s[20:21] offset:0  scope:SCOPE_CU
@@ -420,14 +597,10 @@ epilogue:
     s_endpgm
 
 epilogue_tail:
-    ; Boundary-safe scalar store for edge tiles:
-    ;   v2 = global_n = tile_n + wave_n + lane_rc
-    ;   v3 = global_m = tile_m + wave_m + lane_m8
-    v_add_nc_u32       v2, s5, v4          ; global_n (qn=0)
-    v_add_nc_u32       v3, s4, v5          ; global_m (qm=0)
+    v_add_nc_u32       v2, s5, v4
+    v_add_nc_u32       v3, s4, v5
 
-    ; --- Column group qn = 0 (C00, C10) ---
-    v_cmp_gt_u32       vcc_lo, s31, v2     ; global_n < N
+    v_cmp_gt_u32       vcc_lo, s31, v2
     s_and_saveexec_b32 s10, vcc_lo
 
     v_mov_b32          v6, v3
@@ -478,7 +651,6 @@ epilogue_tail:
     global_store_b32   v1, v39, s[20:21] offset:28 scope:SCOPE_CU
     s_mov_b32          exec_lo, s11
 
-    ; C10 (m + 16..23)
     v_add_nc_u32       v6, 16, v3
     v_cmp_gt_u32       vcc_lo, s30, v6
     s_and_saveexec_b32 s11, vcc_lo
@@ -529,12 +701,11 @@ epilogue_tail:
 
     s_mov_b32          exec_lo, s10
 
-    ; --- Column group qn = 16 (C01, C11) ---
-    v_add_nc_u32       v2, 16, v2          ; global_n + 16
-    s_lshl_b32         s8, s27, 4          ; 16 * nb1
+    v_add_nc_u32       v2, 16, v2
+    s_lshl_b32         s8, s27, 4
     v_add_nc_u32       v1, s8, v1
 
-    v_cmp_gt_u32       vcc_lo, s31, v2     ; global_n + 16 < N
+    v_cmp_gt_u32       vcc_lo, s31, v2
     s_and_saveexec_b32 s10, vcc_lo
 
     v_mov_b32          v6, v3
@@ -585,7 +756,6 @@ epilogue_tail:
     global_store_b32   v1, v47, s[20:21] offset:28 scope:SCOPE_CU
     s_mov_b32          exec_lo, s11
 
-    ; C11 (m + 16..23)
     v_add_nc_u32       v6, 16, v3
     v_cmp_gt_u32       vcc_lo, s30, v6
     s_and_saveexec_b32 s11, vcc_lo

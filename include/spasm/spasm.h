@@ -157,6 +157,14 @@ spasm_status spasm_kernel_load(spasm_device *dev, const uint8_t *bytecode,
                                size_t bytecode_size, spasm_kernel **out);
 void spasm_kernel_unload(spasm_kernel *kernel);
 
+/* Dispatch behavior flags for `spasm_queue_dispatch_ex`. */
+typedef enum spasm_dispatch_flags {
+    SPASM_DISPATCH_NONE = 0,
+    /* Allow concurrent execution with prior in-flight dispatches (omits AQL barrier & fences). */
+    SPASM_DISPATCH_NO_BARRIER = 1,
+    SPASM_DISPATCH_FLAGS_FORCE_U32 = 0x7FFFFFFF
+} spasm_dispatch_flags;
+
 /* Enqueue a kernel dispatch asynchronously on an AQL queue (zero syscalls).
  * Call `spasm_queue_sync` when host visibility is required.
  */
@@ -166,6 +174,16 @@ spasm_status spasm_queue_dispatch(spasm_queue *queue, spasm_kernel *kernel,
                                   uint16_t workgroup_y, uint16_t workgroup_z,
                                   uint32_t dynamic_lds_bytes,
                                   const void *kernarg, size_t kernarg_size);
+
+/* Extended async dispatch accepting `spasm_dispatch_flags` bitmask. */
+spasm_status spasm_queue_dispatch_ex(spasm_queue *queue, spasm_kernel *kernel,
+                                     uint32_t grid_x, uint32_t grid_y,
+                                     uint32_t grid_z, uint16_t workgroup_x,
+                                     uint16_t workgroup_y,
+                                     uint16_t workgroup_z,
+                                     uint32_t dynamic_lds_bytes,
+                                     const void *kernarg, size_t kernarg_size,
+                                     uint32_t flags);
 
 /* Dispatch kernel synchronously on an AQL queue. */
 spasm_status spasm_queue_dispatch_sync(spasm_queue *queue,

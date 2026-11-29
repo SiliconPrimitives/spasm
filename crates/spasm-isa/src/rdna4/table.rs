@@ -343,6 +343,7 @@ pub enum Vop2Op {
     VAddNcU32 = 0x25,
     VSubNcU32 = 0x26,
     VFmacF32 = 0x2B,
+    VCvtPkRtzF16F32 = 0x2F,
 }
 
 /// VOPC opcodes (8-bit `Inst[24:17]`, writes `vcc_lo` in Wave32).
@@ -534,6 +535,7 @@ pub const ISA_TABLE: &[InstDesc] = &[
     vop2!("v_add_nc_u32_e32", Vop2Op::VAddNcU32 as u16),
     vop2!("v_sub_nc_u32_e32", Vop2Op::VSubNcU32 as u16),
     vop2!("v_fmac_f32_e32", Vop2Op::VFmacF32 as u16),
+    vop2!("v_cvt_pk_rtz_f16_f32_e32", Vop2Op::VCvtPkRtzF16F32 as u16),
     // VOPC
     vopc!("v_cmp_lt_f32_e32", VopcOp::VCmpLtF32 as u16),
     vopc!("v_cmp_eq_f32_e32", VopcOp::VCmpEqF32 as u16),

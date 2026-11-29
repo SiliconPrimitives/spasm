@@ -15,7 +15,13 @@
 
     s_and_b32          s18, ttmp7, 0xffff  ; col (i1)
     s_lshr_b32         s19, ttmp7, 16      ; head (i2)
-    s_lshr_b32         s20, s19, s17       ; head_a
+    s_mov_b32          s20, s19
+    s_cmp_eq_u32       s17, 0
+    s_cbranch_scc1     head_a_done
+    v_mov_b32          v2, s19
+    v_mul_hi_u32       v3, v2, s17
+    v_readfirstlane_b32 s20, v3
+head_a_done:
 
     ; ptr_a += row * nb01 + head_a * nb02
     v_mov_b32          v2, ttmp9
