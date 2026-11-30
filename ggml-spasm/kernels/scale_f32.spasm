@@ -1,30 +1,64 @@
-; RDNA4 (gfx1201) F32 SCALE: dst[i] = src[i] * scale + bias
-; Launch: grid = (align_up(n, 64), 1, 1), wg = (64, 1, 1)
-; Kernarg (s[0:1], 32 bytes):
-;   [0x00] ptr_src : u64
-;   [0x08] ptr_dst : u64
-;   [0x10] n       : u32
-;   [0x14] scale   : f32
-;   [0x18] bias    : f32
-;   [0x1c] pad     : u32
+; RDNA4 (gfx1201) 3D-Batched strided F32 SCALE: dst = src * scale + bias
+; Launch: grid = (align_up(n, 64), ne1, ne2), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes, ka_clamp layout):
+;   [0x00] ptr_src : u64, [0x08] ptr_dst : u64
+;   [0x10] n, [0x14] src_nb0, [0x18] dst_nb0
+;   [0x1c] src_nb1, [0x20] dst_nb1, [0x24] src_nb2, [0x28] dst_nb2
+;   [0x2c] scale : f32, [0x30] bias : f32
 
 .arch gfx1201
+.wg_dims 3
 
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
 
+    s_and_b32          s4, ttmp7, 0xffff
+    s_lshr_b32         s5, ttmp7, 16
+
+    v_mov_b32          v8, s4
+    v_mul_lo_u32       v9, v8, s23
+    v_mul_hi_u32       v10, v8, s23
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    v_mov_b32          v8, s5
+    v_mul_lo_u32       v9, v8, s25
+    v_mul_hi_u32       v10, v8, s25
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    v_mov_b32          v8, s4
+    v_mul_lo_u32       v9, v8, s24
+    v_mul_hi_u32       v10, v8, s24
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    v_mov_b32          v8, s5
+    v_mul_lo_u32       v9, v8, s26
+    v_mul_hi_u32       v10, v8, s26
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
     v_lshl_add_u32     v1, ttmp9, 6, v0
-    v_cmp_gt_u32       vcc_lo, s8, v1
-    s_and_saveexec_b32 s15, vcc_lo
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s8, vcc_lo
     s_cbranch_execz    done
 
-    v_lshlrev_b32      v2, 2, v1
-    global_load_b32    v3, v2, s[4:5] scope:SCOPE_CU
-    v_mov_b32          v4, s10
+    v_mul_lo_u32       v2, v1, s21
+    v_mul_lo_u32       v3, v1, s22
+    global_load_b32    v4, v2, s[16:17] scope:SCOPE_CU
+    v_mov_b32          v5, s28
     s_wait_loadcnt     0
-    v_fma_f32          v3, v3, s9, v4
-    global_store_b32   v2, v3, s[6:7] scope:SCOPE_CU
+    v_fma_f32          v4, v4, s27, v5
+    global_store_b32   v3, v4, s[18:19] scope:SCOPE_CU
     s_wait_storecnt    0
 
 done:
