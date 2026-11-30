@@ -1,0 +1,91 @@
+; RDNA4 (gfx1201) 2D-Batched strided F32 SUM_ROWS:
+; dst[0, i1, i2] = sum_{i0=0..ne0-1} src[i0, i1, i2]
+; 1 Wave32 per row, zero LDS, handles arbitrary src_nb0/nb1/nb2 and large ne1 via 32-bit ttmp9.
+; Launch: grid = (ne1 * 32, ne2, 1), wg = (32, 1, 1)
+; Kernarg (s[0:1], 48 bytes):
+;   [0x00] ptr_src : u64  (s[4:5])
+;   [0x08] ptr_dst : u64  (s[6:7])
+;   [0x10] ne0     : u32  (s8)
+;   [0x14] src_nb0 : u32  (s9)
+;   [0x18] src_nb1 : u32  (s10)
+;   [0x1c] dst_nb1 : u32  (s11)
+;   [0x20] src_nb2 : u32  (s12)
+;   [0x24] dst_nb2 : u32  (s13)
+
+.arch gfx1201
+.wg_dims 2
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s18, ttmp7, 0xffff  ; i2
+
+    ; ptr_src += ttmp9 * src_nb1 + i2 * src_nb2
+    v_mov_b32          v8, ttmp9
+    v_mul_lo_u32       v9, v8, s10
+    v_mul_hi_u32       v10, v8, s10
+    v_readfirstlane_b32 s16, v9
+    v_readfirstlane_b32 s17, v10
+    s_add_co_u32       s4, s4, s16
+    s_add_co_ci_u32    s5, s5, s17
+
+    v_mov_b32          v11, s18
+    v_mul_lo_u32       v9, v11, s12
+    v_mul_hi_u32       v10, v11, s12
+    v_readfirstlane_b32 s16, v9
+    v_readfirstlane_b32 s17, v10
+    s_add_co_u32       s4, s4, s16
+    s_add_co_ci_u32    s5, s5, s17
+
+    ; ptr_dst += ttmp9 * dst_nb1 + i2 * dst_nb2
+    v_mul_lo_u32       v9, v8, s11
+    v_mul_hi_u32       v10, v8, s11
+    v_readfirstlane_b32 s16, v9
+    v_readfirstlane_b32 s17, v10
+    s_add_co_u32       s6, s6, s16
+    s_add_co_ci_u32    s7, s7, s17
+
+    v_mul_lo_u32       v9, v11, s13
+    v_mul_hi_u32       v10, v11, s13
+    v_readfirstlane_b32 s16, v9
+    v_readfirstlane_b32 s17, v10
+    s_add_co_u32       s6, s6, s16
+    s_add_co_ci_u32    s7, s7, s17
+
+    v_mov_b32          v1, 0               ; acc = 0.0f
+    s_mov_b32          s19, 0              ; base = 0
+
+loop:
+    v_add_nc_u32       v2, s19, v0
+    v_cmp_gt_u32       vcc_lo, s8, v2
+    s_and_saveexec_b32 s20, vcc_lo
+    s_cbranch_execz    loop_tail
+    v_mul_lo_u32       v3, v2, s9
+    global_load_b32    v4, v3, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v1, v1, v4
+loop_tail:
+    s_mov_b32          exec_lo, s20
+    s_add_co_u32       s19, s19, 32
+    s_cmp_lt_u32       s19, s8
+    s_cbranch_scc1     loop
+
+    ; Wave32 butterfly sum reduction
+    v_add_f32_dpp      v1, v1, v1 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v1, v1, v1 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v1, v1, v1 row_xmask:4
+    v_add_f32_dpp      v1, v1, v1 row_xmask:8
+    s_mov_b32          s30, 0x76543210
+    s_mov_b32          s31, 0xfedcba98
+    v_permlanex16_b32  v2, v1, s30, s31
+    v_add_f32          v1, v1, v2
+
+    v_cmp_eq_u32       vcc_lo, 0, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_mov_b32          v3, 0
+    global_store_b32   v3, v1, s[6:7] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+    s_endpgm

@@ -1,0 +1,197 @@
+; RDNA4 (gfx1201) 2D-Batched LDS Bitonic ARGSORT F32 -> I32 (ne0 <= 4096)
+; Supports ASC (order_xor = 0) and DESC (order_xor = 0xffffffff), handles non-pow2 ne0,
+; +/-INF, -0.0, and deterministic tie-breaking by original index.
+; Launch: grid = (ne1 * 256, ne2, 1), wg = (256, 1, 1), lds_bytes = n_pad * 8
+; Kernarg (s[0:1], 64 bytes):
+;   [0x00] ptr_src   : u64  (s[16:17])
+;   [0x08] ptr_dst   : u64  (s[18:19])
+;   [0x10] ne0       : u32  (s20)
+;   [0x14] n_pad     : u32  (s21, power of 2 in [2, 4096], >= ne0)
+;   [0x18] order_xor : u32  (s22, 0 for ASC, 0xffffffff for DESC)
+;   [0x1c] src_nb1   : u32  (s23)
+;   [0x20] dst_nb1   : u32  (s24)
+;   [0x24] src_nb2   : u32  (s25)
+;   [0x28] dst_nb2   : u32  (s26)
+
+.arch gfx1201
+.wg_dims 2
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s4, ttmp7, 0xffff   ; i2
+
+    ; ptr_src += ttmp9 * src_nb1 + i2 * src_nb2
+    v_mov_b32          v8, ttmp9
+    v_mul_lo_u32       v9, v8, s23
+    v_mul_hi_u32       v10, v8, s23
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    v_mov_b32          v11, s4
+    v_mul_lo_u32       v9, v11, s25
+    v_mul_hi_u32       v10, v11, s25
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    ; ptr_dst += ttmp9 * dst_nb1 + i2 * dst_nb2
+    v_mul_lo_u32       v9, v8, s24
+    v_mul_hi_u32       v10, v8, s24
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    v_mul_lo_u32       v9, v11, s26
+    v_mul_hi_u32       v10, v11, s26
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    s_lshl_b32         s27, s21, 2         ; idx_base = n_pad * 4
+
+    ; Phase 1: load ne0 floats -> sortable u32 keys, pad [ne0..n_pad-1] with 0xffffffff
+    s_mov_b32          s28, 0              ; base = 0
+load_loop:
+    v_add_nc_u32       v1, s28, v0         ; i
+    v_cmp_gt_u32       vcc_lo, s21, v1     ; i < n_pad
+    s_and_saveexec_b32 s8, vcc_lo
+    s_cbranch_execz    load_tail
+
+    v_mov_b32          v2, 0xffffffff      ; padding sentinel (> +INF and < -INF)
+    v_cmp_gt_u32       vcc_lo, s20, v1     ; i < ne0
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    load_pad_only
+
+    v_lshlrev_b32      v3, 2, v1
+    global_load_b32    v2, v3, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v2, 0, v2           ; canonicalize -0.0 -> +0.0
+    v_ashrrev_i32      v4, 31, v2          ; 0 if >=0, 0xffffffff if <0
+    v_or_b32           v4, 0x80000000, v4  ; 0x80000000 if >=0, 0xffffffff if <0
+    v_xor_b32          v2, v2, v4          ; order-preserving u32 (ASC)
+    v_xor_b32          v2, s22, v2         ; flip bits if DESC
+
+load_pad_only:
+    s_mov_b32          exec_lo, s9
+    v_lshlrev_b32      v3, 2, v1           ; key_addr = i * 4
+    v_add_nc_u32       v5, s27, v3         ; idx_addr = idx_base + i * 4
+    ds_store_b32       v3, v2
+    ds_store_b32       v5, v1
+
+load_tail:
+    s_mov_b32          exec_lo, s8
+    s_add_co_u32       s28, s28, 256
+    s_cmp_lt_u32       s28, s21
+    s_cbranch_scc1     load_loop
+
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; Phase 2: Bitonic sort in LDS
+    s_lshr_b32         s12, s21, 1         ; half_n = n_pad / 2
+    s_mov_b32          s28, 2              ; k = 2
+
+k_loop:
+    s_lshr_b32         s29, s28, 1         ; j = k / 2
+
+j_loop:
+    s_sub_co_u32       s30, s29, 1         ; j_mask = j - 1
+    s_not_b32          s31, s30            ; ~j_mask
+    s_mov_b32          s13, 0              ; p_base = 0
+
+p_loop:
+    v_add_nc_u32       v1, s13, v0         ; p
+    v_cmp_gt_u32       vcc_lo, s12, v1     ; p < half_n
+    s_and_saveexec_b32 s14, vcc_lo
+    s_cbranch_execz    p_tail
+
+    v_and_b32          v2, s31, v1
+    v_lshlrev_b32      v2, 1, v2
+    v_and_b32          v3, s30, v1
+    v_or_b32           v2, v2, v3          ; lo = ((p & ~j_mask) << 1) | (p & j_mask)
+    v_or_b32           v3, s29, v2         ; hi = lo | j
+
+    v_lshlrev_b32      v4, 2, v2
+    v_lshlrev_b32      v5, 2, v3
+    v_add_nc_u32       v6, s27, v4
+    v_add_nc_u32       v7, s27, v5
+
+    ds_load_b32        v8,  v4             ; k_lo
+    ds_load_b32        v9,  v5             ; k_hi
+    ds_load_b32        v10, v6             ; idx_lo
+    ds_load_b32        v11, v7             ; idx_hi
+    s_wait_dscnt       0
+
+    ; gt = (k_lo > k_hi) || (k_lo == k_hi && idx_lo > idx_hi)
+    v_cmp_gt_u32       vcc_lo, v8, v9
+    s_mov_b32          s15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v8, v9
+    s_mov_b32          s10, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v10, v11
+    s_and_b32          s10, s10, vcc_lo
+    s_or_b32           s15, s15, s10       ; gt
+
+    ; dir_desc = ((lo & k) != 0)
+    v_and_b32          v12, s28, v2
+    v_cmp_ne_u32       vcc_lo, 0, v12      ; dir_desc
+
+    ; swap = gt ^ dir_desc (exact because idx_lo != idx_hi guarantees strict total order)
+    s_xor_b32          s15, s15, vcc_lo
+    s_and_saveexec_b32 s10, s15
+    s_cbranch_execz    no_swap
+
+    ds_store_b32       v4, v9
+    ds_store_b32       v5, v8
+    ds_store_b32       v6, v11
+    ds_store_b32       v7, v10
+
+no_swap:
+    s_mov_b32          exec_lo, s10
+
+p_tail:
+    s_mov_b32          exec_lo, s14
+    s_add_co_u32       s13, s13, 256
+    s_cmp_lt_u32       s13, s12
+    s_cbranch_scc1     p_loop
+
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    s_lshr_b32         s29, s29, 1
+    s_cmp_gt_u32       s29, 0
+    s_cbranch_scc1     j_loop
+
+    s_lshl_b32         s28, s28, 1
+    s_cmp_le_u32       s28, s21
+    s_cbranch_scc1     k_loop
+
+    ; Phase 3: write sorted indices [0..ne0-1] to ptr_dst
+    s_mov_b32          s13, 0
+store_loop:
+    v_add_nc_u32       v1, s13, v0
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s14, vcc_lo
+    s_cbranch_execz    store_tail
+
+    v_lshlrev_b32      v2, 2, v1
+    v_add_nc_u32       v3, s27, v2
+    ds_load_b32        v4, v3
+    s_wait_dscnt       0
+    global_store_b32   v2, v4, s[18:19] scope:SCOPE_CU
+
+store_tail:
+    s_mov_b32          exec_lo, s14
+    s_add_co_u32       s13, s13, 256
+    s_cmp_lt_u32       s13, s20
+    s_cbranch_scc1     store_loop
+
+    s_wait_storecnt    0
+    s_endpgm
