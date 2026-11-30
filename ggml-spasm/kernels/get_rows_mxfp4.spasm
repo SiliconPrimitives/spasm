@@ -1,0 +1,86 @@
+; RDNA4 (gfx1201) GET_ROWS MXFP4 -> F32 (1 Wave32 per output row, K multiple of 32)
+; Launch: grid = (n_rows_out * 32, 1, 1), wg = (32, 1, 1)
+
+.arch gfx1201
+.lds 16
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    ; Initialize 16-byte kvalues_mxfp4 LUT in LDS (lane 0)
+    v_cmp_eq_u32       vcc_lo, 0, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_mov_b32          v16, 0
+    v_mov_b32          v20, 0x03020100     ; 0, 1, 2, 3
+    v_mov_b32          v21, 0x0c080604     ; 4, 6, 8, 12
+    v_mov_b32          v22, 0xfdfeff00     ; 0, -1, -2, -3
+    v_mov_b32          v23, 0xf4f8fafc     ; -4, -6, -8, -12
+    ds_store_b128      v16, v[20:23]
+    s_mov_b32          exec_lo, s20
+    s_wait_dscnt       0
+
+    s_mul_i32          s14, ttmp9, s13
+    v_mov_b32          v1, s14
+    global_load_b32    v2, v1, s[6:7] scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+    v_mul_lo_u32       v3, v2, s11
+    v_mul_hi_u32       v4, v2, s11
+    v_readfirstlane_b32 s15, v3
+    v_readfirstlane_b32 s16, v4
+    s_add_co_u32       s4, s4, s15
+    s_add_co_ci_u32    s5, s5, s16
+
+    v_mov_b32          v5, ttmp9
+    v_mul_lo_u32       v3, v5, s12
+    v_mul_hi_u32       v4, v5, s12
+    v_readfirstlane_b32 s15, v3
+    v_readfirstlane_b32 s16, v4
+    s_add_co_u32       s8, s8, s15
+    s_add_co_ci_u32    s9, s9, s16
+
+    s_lshr_b32         s10, s10, 5         ; n_blocks = ne00 / 32
+    s_mov_b32          s17, 0              ; blk_idx
+    s_mov_b32          s18, 0              ; src_blk_off
+    s_mov_b32          s19, 0              ; dst_blk_off
+
+    v_and_b32          v11, 15, v0
+    v_add_nc_u32       v11, 1, v11         ; 1 + (lane & 15)
+    v_lshrrev_b32      v13, 4, v0          ; lane >> 4 (0 or 1)
+    v_lshlrev_b32      v13, 2, v13         ; nibble shift (0 or 4)
+    v_lshlrev_b32      v12, 2, v0          ; lane * 4
+    v_mov_b32          v14, 0x00200000     ; e8m0 denorm base
+
+blk_loop:
+    v_mov_b32          v6, s18
+    v_add_nc_u32       v7, s18, v11
+    v_add_nc_u32       v8, s19, v12
+    global_load_u8     v9,  v6, s[4:5] scope:SCOPE_CU
+    global_load_u8     v10, v7, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+    ; E8M0 -> fp32 half: (e < 2) ? (0x00200000 << e) : ((e - 1) << 23)
+    v_cmp_gt_u32       vcc_lo, 2, v9
+    v_lshlrev_b32      v15, v9, v14
+    v_add_nc_u32       v16, -1, v9
+    v_lshlrev_b32      v16, 23, v16
+    v_cndmask_b32      v9, v16, v15, vcc_lo
+
+    v_lshrrev_b32      v10, v13, v10
+    v_and_b32          v10, 15, v10
+    ds_load_i8         v10, v10
+    s_wait_dscnt       0
+    v_cvt_f32_i32      v10, v10
+    v_mul_f32          v10, v10, v9
+    global_store_b32   v8, v10, s[8:9] scope:SCOPE_CU
+
+    s_add_co_u32       s18, s18, 17
+    s_add_co_u32       s19, s19, 128
+    s_add_co_u32       s17, s17, 1
+    s_cmp_lt_u32       s17, s10
+    s_cbranch_scc1     blk_loop
+
+    s_wait_storecnt    0
+    s_endpgm
