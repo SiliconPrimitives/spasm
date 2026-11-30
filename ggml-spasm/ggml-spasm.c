@@ -786,6 +786,8 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_mul_mat_id_q6_k_q8_1_grp8;
     spasm_kernel * k_mul_mat_id_q5_k_q8_1_grp8;
     spasm_kernel * k_mul_mat_id_nvfp4_q8_1_grp8;
+    spasm_kernel * k_mul_mat_id_q8_0_q8_1_grp8;
+    spasm_kernel * k_mul_mat_id_q5_0_q8_1_grp8;
 
     struct spasm_ref_slot * ref_table;
     uint32_t ref_cap;
@@ -4105,10 +4107,14 @@ static enum ggml_status op_mul_mat_id(
             q8_1_kern = bctx->k_mul_mat_id_q4_0_q8_1;
         }
     }
-    if (q8_1_kern != NULL) {
-        spasm_kernel * grp8_kern = NULL;
-        const int64_t n_mats = as->ne[2];
-        const int64_t total_pairs = n_tok * n_used;
+    spasm_kernel * grp8_kern = NULL;
+    const int64_t n_mats = as->ne[2];
+    const int64_t total_pairs = n_tok * n_used;
+    int64_t max_tiles = (n_mats + 1) + (total_pairs / 8);
+    if (max_tiles > total_pairs) {
+        max_tiles = total_pairs;
+    }
+    if (n_tok <= 65535 && max_tiles <= 65535) {
         const uint64_t ids_span = (uint64_t)(n_tok - 1) * (uint64_t)ids->nb[1] +
                                   (uint64_t)(n_used - 1) * (uint64_t)ids->nb[0] + 4u;
         if ((n_tok >= 8 || (n_tok >= 4 && total_pairs * 2 >= n_mats)) &&
@@ -4128,15 +4134,14 @@ static enum ggml_status op_mul_mat_id(
                 grp8_kern = bctx->k_mul_mat_id_q5_k_q8_1_grp8;
             } else if (as->type == GGML_TYPE_NVFP4 && K >= 64 && (K % 64) == 0) {
                 grp8_kern = bctx->k_mul_mat_id_nvfp4_q8_1_grp8;
+            } else if (as->type == GGML_TYPE_Q8_0 && K >= 32 && (K % 32) == 0) {
+                grp8_kern = bctx->k_mul_mat_id_q8_0_q8_1_grp8;
+            } else if (as->type == GGML_TYPE_Q5_0 && K >= 32 && (K % 32) == 0) {
+                grp8_kern = bctx->k_mul_mat_id_q5_0_q8_1_grp8;
             }
         }
-        int64_t max_tiles = (n_mats + 1) + (total_pairs / 8);
-        if (max_tiles > total_pairs) {
-            max_tiles = total_pairs;
-        }
-        if (max_tiles > 65535) {
-            grp8_kern = NULL;
-        }
+    }
+    if (q8_1_kern != NULL || grp8_kern != NULL) {
 
         const size_t total_cols  = (size_t)n_tok * (size_t)b->ne[1];
         const size_t qs_bytes    = total_cols * (size_t)K;
@@ -4521,6 +4526,8 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_mul_mat_id_q6_k_q8_1_grp8);
         spasm_kernel_unload(bctx->k_mul_mat_id_q5_k_q8_1_grp8);
         spasm_kernel_unload(bctx->k_mul_mat_id_nvfp4_q8_1_grp8);
+        spasm_kernel_unload(bctx->k_mul_mat_id_q8_0_q8_1_grp8);
+        spasm_kernel_unload(bctx->k_mul_mat_id_q5_0_q8_1_grp8);
         if (bctx->q8_1_scratch) {
             spasm_buffer_free(bctx->q8_1_scratch);
         }
@@ -5570,6 +5577,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_id_q6_k_q8_1_grp8   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q6_K_Q8_1_GRP8,   SPASM_KLEN_MUL_MAT_ID_Q6_K_Q8_1_GRP8,   "mul_mat_id_q6_k_q8_1_grp8");
     bctx->k_mul_mat_id_q5_k_q8_1_grp8   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_K_Q8_1_GRP8,   SPASM_KLEN_MUL_MAT_ID_Q5_K_Q8_1_GRP8,   "mul_mat_id_q5_k_q8_1_grp8");
     bctx->k_mul_mat_id_nvfp4_q8_1_grp8  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_NVFP4_Q8_1_GRP8,  SPASM_KLEN_MUL_MAT_ID_NVFP4_Q8_1_GRP8,  "mul_mat_id_nvfp4_q8_1_grp8");
+    bctx->k_mul_mat_id_q8_0_q8_1_grp8   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q8_0_Q8_1_GRP8,   SPASM_KLEN_MUL_MAT_ID_Q8_0_Q8_1_GRP8,   "mul_mat_id_q8_0_q8_1_grp8");
+    bctx->k_mul_mat_id_q5_0_q8_1_grp8   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_0_Q8_1_GRP8,   SPASM_KLEN_MUL_MAT_ID_Q5_0_Q8_1_GRP8,   "mul_mat_id_q5_0_q8_1_grp8");
 
     if (!bctx->k_quantize_q8_1 || !bctx->k_mul_mat_f32 || !bctx->k_mul_mat_f32_vec4 || !bctx->k_mul_mat_f16 || !bctx->k_mul_mat_f16_vec || !bctx->k_mul_mat_f16_vec4 || !bctx->k_mul_mat_f16_wmma ||
         !bctx->k_mul_mat_q8_0 || !bctx->k_mul_mat_q8_0_vec || !bctx->k_mul_mat_q8_0_vec4 || !bctx->k_mul_mat_q8_0_q8_1 || !bctx->k_mul_mat_q8_0_wmma || !bctx->k_mul_mat_q8_0_wmma_lg ||
@@ -5608,7 +5617,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_id_q5_0_q8_1 || !bctx->k_mul_mat_id_iq4_nl_q8_1 || !bctx->k_mul_mat_id_nvfp4_q8_1 ||
         !bctx->k_moe_group_ids || !bctx->k_mul_mat_id_mxfp4_q8_1_grp8 || !bctx->k_mul_mat_id_iq4_xs_q8_1_grp8 ||
         !bctx->k_mul_mat_id_q4_k_q8_1_grp8 || !bctx->k_mul_mat_id_q6_k_q8_1_grp8 || !bctx->k_mul_mat_id_q5_k_q8_1_grp8 ||
-        !bctx->k_mul_mat_id_nvfp4_q8_1_grp8) {
+        !bctx->k_mul_mat_id_nvfp4_q8_1_grp8 || !bctx->k_mul_mat_id_q8_0_q8_1_grp8 || !bctx->k_mul_mat_id_q5_0_q8_1_grp8) {
         ggml_backend_t tmp = (ggml_backend_t)calloc(1, sizeof(*tmp));
         if (tmp) {
             tmp->context = bctx;
