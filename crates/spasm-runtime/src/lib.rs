@@ -645,7 +645,7 @@ impl Kernel {
     }
 }
 
-const AQL_RING_SIZE: usize = 256 * 1024; // 4096 packets of 64 bytes
+const AQL_RING_SIZE: usize = 1024 * 1024; // 16384 packets of 64 bytes
 const AQL_RING_PACKETS: u64 = (AQL_RING_SIZE / 64) as u64;
 const KERNARG_RING_SIZE: usize = 4 * 1024 * 1024; // 4 MiB zero-syscall kernarg arena
 const DOORBELL_MAP_SIZE: usize = 8192; // 2 pages on GFX10/11/12

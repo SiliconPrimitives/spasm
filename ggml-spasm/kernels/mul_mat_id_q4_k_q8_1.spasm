@@ -139,12 +139,19 @@ q8_col_done:
     s_mov_b32          s40, 0x00003030
     s_mov_b32          s41, 0x00000f0f
     s_mov_b32          s42, 0x000000ff
-    s_lshr_b32         s33, s24, 10
+    s_lshr_b32         s50, s24, 8         ; n_sb = K / 256
+    s_lshr_b32         s33, s50, 2         ; n_full = n_sb / 4
+    s_and_b32          s51, s50, 3         ; rem_sb = n_sb % 4
+    s_lshl_b32         s51, s51, 3         ; rem_lanes = rem_sb * 8
+    s_mov_b32          s52, 0              ; tail_done = 0
 
     v_mov_b32          v6,  0
     v_mov_b32          v7,  0
     v_mov_b32          v40, 0
     v_mov_b32          v41, 0
+
+    s_cmp_eq_u32       s33, 0
+    s_cbranch_scc1     do_tail
 
 k_loop:
     global_load_b128   v[24:27], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
@@ -415,6 +422,23 @@ k_loop:
     s_sub_co_u32       s33, s33, 1
     s_cmp_lg_u32       s33, 0
     s_cbranch_scc1     k_loop
+
+do_tail:
+    s_cmp_lg_u32       s52, 0
+    s_cbranch_scc1     tail_finished
+    s_cmp_eq_u32       s51, 0
+    s_cbranch_scc1     tail_finished
+    s_mov_b32          s52, 1
+    s_mov_b32          s33, 1
+    v_cmp_gt_u32       vcc_lo, s51, v0
+    s_and_saveexec_b32 s53, vcc_lo
+    s_branch           k_loop
+
+tail_finished:
+    s_cmp_eq_u32       s52, 0
+    s_cbranch_scc1     reduce_start
+    s_mov_b32          exec_lo, s53
+reduce_start:
 
     s_mov_b32          s40, 0x76543210
     s_mov_b32          s41, 0xfedcba98
