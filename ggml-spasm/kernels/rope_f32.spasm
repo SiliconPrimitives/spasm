@@ -1,6 +1,6 @@
 ; RDNA4 (gfx1201) 2D-Batched ROPE F32 (all heads x tokens in 1 dispatch)
 ; Launch: grid = (ne1 * 32, ne2, 1), wg = (32, 1, 1)
-; Kernarg (s[0:1], 80 bytes):
+; Kernarg (s[0:1], 96 bytes):
 ;   [0x00] ptr_src        : u64
 ;   [0x08] ptr_dst        : u64
 ;   [0x10] ptr_pos        : u64
@@ -8,7 +8,7 @@
 ;   [0x20] ne0            : u32
 ;   [0x24] n_dims         : u32
 ;   [0x28] n_offs         : u32
-;   [0x2c] flags          : u32 (bit 0=is_neox, bit 1=has_ff)
+;   [0x2c] flags          : u32 (bit 0=is_neox, bit 1=has_ff, bit 2=has_yarn)
 ;   [0x30] src_nb1        : u32
 ;   [0x34] dst_nb1        : u32
 ;   [0x38] freq_scale     : f32
@@ -17,6 +17,10 @@
 ;   [0x44] dst_nb2        : u32
 ;   [0x48] pos_nb0        : u32
 ;   [0x4c] pad            : u32
+;   [0x50] ext_factor     : f32
+;   [0x54] mscale_eff     : f32
+;   [0x58] corr_low       : f32
+;   [0x5c] inv_corr_span  : f32
 
 .arch gfx1201
 .wg_dims 2
@@ -26,6 +30,7 @@
     s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU
     s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU
     s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU
+    s_load_b128        s[40:43], s[0:1], 0x50 scope:SCOPE_CU
     s_wait_kmcnt       0
 
     s_and_b32          s36, ttmp7, 0xffff  ; tok (i2)
@@ -36,8 +41,7 @@
     s_add_co_ci_u32    s9, s9, 0
     s_load_b32         s20, s[8:9], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
-    v_cvt_f32_i32      v15, s20
-    v_mul_f32          v15, s18, v15
+    v_cvt_f32_i32      v15, s20            ; pos (unscaled for YaRN!)
 
     ; ptr_src += head * src_nb1 + tok * src_nb2
     v_mov_b32          v10, ttmp9
@@ -79,10 +83,10 @@ rot_loop:
     s_and_saveexec_b32 s25, vcc_lo
     s_cbranch_execz    rot_skip
 
-    v_cvt_f32_u32      v2, v1
-    v_mul_f32          v2, s19, v2
+    v_cvt_f32_u32      v16, v1             ; dim_pair = i0 / 2
+    v_mul_f32          v2, s19, v16
     v_exp_f32          v2, v2
-    v_mul_f32          v2, v15, v2
+    v_mul_f32          v2, v15, v2         ; theta_extrap = pos * theta_scale^(i0/2)
 
     s_and_b32          s26, s15, 2
     s_cmp_eq_u32       s26, 0
@@ -91,16 +95,32 @@ rot_loop:
     global_load_b32    v4, v3, s[10:11] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_rcp_f32          v4, v4
-    v_mul_f32          v2, v2, v4
+    v_mul_f32          v2, v2, v4          ; theta_extrap /= ff
 no_ff:
 
-    v_mul_f32          v2, 0x3e22f983, v2
+    v_mul_f32          v3, s18, v2         ; theta_interp = freq_scale * theta_extrap
+    s_and_b32          s26, s15, 4
+    s_cmp_eq_u32       s26, 0
+    s_cbranch_scc1     yarn_done
+    ; YaRN ramp: y = clamp((dim_pair - corr_low) * inv_corr_span, 0, 1)
+    v_subrev_f32       v4, s42, v16
+    v_mul_f32          v4, s43, v4
+    v_med3_num_f32     v4, v4, 0, 1.0
+    v_sub_f32          v4, 1.0, v4
+    v_mul_f32          v4, s40, v4         ; ramp_mix = (1 - y) * ext_factor
+    v_sub_f32          v2, v2, v3          ; theta_extrap - theta_interp
+    v_fma_f32          v3, v4, v2, v3      ; theta = theta_interp + ramp_mix * (extrap - interp)
+yarn_done:
+
+    v_mul_f32          v2, 0x3e22f983, v3
     v_cvt_i32_f32      v3, v2
     v_cvt_f32_i32      v3, v3
     v_sub_f32          v2, v2, v3
 
     v_cos_f32          v5, v2
     v_sin_f32          v6, v2
+    v_mul_f32          v5, s41, v5         ; cos * mscale_eff
+    v_mul_f32          v6, s41, v6         ; sin * mscale_eff
 
     s_and_b32          s26, s15, 1
     s_cmp_eq_u32       s26, 0
