@@ -15,7 +15,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::os::raw::{c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -495,6 +495,10 @@ impl Device {
         SdmaQueue::new(Arc::clone(self))
     }
 
+    pub fn create_event(self: &Arc<Self>) -> Result<Event, RuntimeError> {
+        Event::new(Arc::clone(self))
+    }
+
     pub fn load_kernel(self: &Arc<Self>, bytecode: &[u8]) -> Result<Kernel, RuntimeError> {
         let l = rdna4::lower_detailed(bytecode)?;
         let code_obj = rdna4::build_code_object_with_flags(
@@ -711,6 +715,20 @@ impl Queue {
         match self {
             Self::Aql(q) => q.sync(timeout_ms),
             Self::Pm4(q) => q.sync(timeout_ms),
+        }
+    }
+
+    pub fn record_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
+        match self {
+            Self::Aql(q) => q.record_event(ev),
+            Self::Pm4(q) => q.record_event(ev),
+        }
+    }
+
+    pub fn wait_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
+        match self {
+            Self::Aql(q) => q.wait_event(ev),
+            Self::Pm4(q) => q.wait_event(ev),
         }
     }
 
@@ -1189,6 +1207,112 @@ impl AqlQueue {
         self.in_flight = 0;
         Ok(rptr)
     }
+
+    pub fn record_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
+        self.barrier_sync(10_000)?;
+        let seq = ev.next_target()?;
+        ev.signal_host(seq);
+        Ok(())
+    }
+
+    pub fn wait_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
+        ev.sync(10_000)
+    }
+}
+
+/// Coherent GTT GPU timeline event for zero-CPU-stall PM4 / SDMA synchronization.
+pub struct Event {
+    dev: Arc<Device>,
+    buf: GpuBuffer,
+    target_seq: AtomicU32,
+}
+
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
+impl Event {
+    fn new(dev: Arc<Device>) -> Result<Self, RuntimeError> {
+        let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+            | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let buf = dev.alloc_raw(4096, gtt_flags, true, false)?;
+        unsafe {
+            ptr::write_bytes(buf.host_ptr, 0, 4096);
+        }
+        Ok(Self {
+            dev,
+            buf,
+            target_seq: AtomicU32::new(0),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn gpu_id(&self) -> u32 {
+        self.dev.info.gpu_id
+    }
+
+    #[inline]
+    pub(crate) fn gpu_va(&self) -> u64 {
+        self.buf.gpu_va()
+    }
+
+    #[inline]
+    pub(crate) fn fence_atomic(&self) -> &AtomicU32 {
+        unsafe { &*(self.buf.host_ptr as *const AtomicU32) }
+    }
+
+    #[inline]
+    pub(crate) fn target(&self) -> u32 {
+        self.target_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn next_target(&self) -> Result<u32, RuntimeError> {
+        let cur = self.target_seq.load(Ordering::Acquire);
+        if cur == u32::MAX {
+            self.sync(10_000)?;
+            self.fence_atomic().store(0, Ordering::Release);
+            self.target_seq.store(1, Ordering::Release);
+            return Ok(1);
+        }
+        let next = cur + 1;
+        self.target_seq.store(next, Ordering::Release);
+        Ok(next)
+    }
+
+    #[inline]
+    pub(crate) fn signal_host(&self, seq: u32) {
+        self.fence_atomic().store(seq, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        let t = self.target();
+        t == 0 || self.fence_atomic().load(Ordering::Acquire) >= t
+    }
+
+    pub fn sync(&self, timeout_ms: u32) -> Result<(), RuntimeError> {
+        let t = self.target();
+        if t == 0 {
+            return Ok(());
+        }
+        let f = self.fence_atomic();
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let mut spins: u32 = 0;
+        loop {
+            if f.load(Ordering::Acquire) >= t {
+                return Ok(());
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 255) == 0 && Instant::now() >= deadline {
+                return Err(RuntimeError::Timeout(
+                    "GPU event did not complete before timeout",
+                ));
+            }
+            std::hint::spin_loop();
+        }
+    }
 }
 
 impl Drop for AqlQueue {
@@ -1204,13 +1328,17 @@ impl Drop for AqlQueue {
     }
 }
 
-const SDMA_RING_SIZE: usize = 64 * 1024; // 64 KiB SDMA ring
+const SDMA_RING_SIZE: usize = 256 * 1024; // 256 KiB SDMA ring
 const SDMA_RING_DWORDS: u64 = (SDMA_RING_SIZE / 4) as u64;
 const SDMA_MAX_COPY_BYTES: usize = (1 << 22) - 4096; // < 4 MiB per SDMA linear copy packet
 const SDMA_OP_NOP: u32 = 0;
 const SDMA_OP_COPY: u32 = 1;
 const SDMA_OP_FENCE: u32 = 5;
+const SDMA_OP_POLL_REGMEM: u32 = 8;
 const SDMA_FENCE_MTYPE_UC: u32 = 3 << 16;
+const SDMA_POLL_MEM_SPACE: u32 = 1 << 31;
+const SDMA_POLL_FUNC_GE: u32 = 5 << 28;
+const SDMA_POLL_DW5_INFINITE: u32 = (0xFFF << 16) | 10;
 
 /// User-mode KFD hardware SDMA queue (SDMA 7.0 on RDNA4) for full-rate PCIe DMA copies.
 pub struct SdmaQueue {
@@ -1219,7 +1347,9 @@ pub struct SdmaQueue {
     doorbell_map: *mut c_void,
     doorbell_ptr: *const AtomicU64,
     wptr_dwords: u64,
+    last_synced_wptr: u64,
     next_seq: u32,
+    pending_seq: u32,
     ring_buf: GpuBuffer,
     ctrl_buf: GpuBuffer, // [0..8] wptr (bytes), [64..72] rptr (bytes), [128..132] fence u32
 }
@@ -1295,7 +1425,9 @@ impl SdmaQueue {
             doorbell_map: db_map,
             doorbell_ptr,
             wptr_dwords: 0,
+            last_synced_wptr: 0,
             next_seq: 1,
+            pending_seq: 0,
             ring_buf,
             ctrl_buf,
         })
@@ -1320,19 +1452,108 @@ impl SdmaQueue {
         }
     }
 
-    /// Copy `size` bytes linearly between GPU-accessible VAs (`src_va` -> `dst_va`) synchronously.
-    pub fn copy_sync(
+    #[inline]
+    fn emit_fence_packet(&mut self, fence_va: u64, seq: u32) {
+        self.ensure_contiguous(4);
+        self.write_dw(SDMA_OP_FENCE | SDMA_FENCE_MTYPE_UC);
+        self.write_dw(fence_va as u32);
+        self.write_dw((fence_va >> 32) as u32);
+        self.write_dw(seq);
+    }
+
+    #[inline]
+    fn emit_poll_mem_ge(&mut self, addr: u64, val: u32) {
+        self.ensure_contiguous(6);
+        self.write_dw(SDMA_OP_POLL_REGMEM | SDMA_POLL_MEM_SPACE | SDMA_POLL_FUNC_GE);
+        self.write_dw(addr as u32);
+        self.write_dw((addr >> 32) as u32);
+        self.write_dw(val);
+        self.write_dw(0xFFFF_FFFF);
+        self.write_dw(SDMA_POLL_DW5_INFINITE);
+    }
+
+    #[inline]
+    fn ring_doorbell(&mut self) {
+        let wptr_bytes = self.wptr_dwords * 4;
+        let wptr = unsafe { &*(self.ctrl_buf.host_ptr as *const AtomicU64) };
+        wptr.store(wptr_bytes, Ordering::Release);
+        fence(Ordering::SeqCst);
+        unsafe {
+            (*self.doorbell_ptr).store(wptr_bytes, Ordering::Release);
+        }
+    }
+
+    /// Wait for all previously submitted SDMA copies on this queue to complete.
+    pub fn sync(&mut self, timeout_ms: u32) -> Result<(), RuntimeError> {
+        let target = self.pending_seq;
+        if target == 0 {
+            return Ok(());
+        }
+        let fence_atomic = unsafe { &*(self.ctrl_buf.host_ptr.add(128) as *const AtomicU32) };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let mut spins: u32 = 0;
+        loop {
+            if fence_atomic.load(Ordering::Acquire) >= target {
+                self.last_synced_wptr = self.wptr_dwords;
+                return Ok(());
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 255) == 0 && Instant::now() >= deadline {
+                return Err(RuntimeError::Timeout("GPU did not complete SDMA copy before timeout"));
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn flush_and_sync_internal(&mut self, timeout_ms: u32) -> Result<(), RuntimeError> {
+        if self.next_seq == u32::MAX {
+            self.sync(timeout_ms)?;
+            let fence_atomic = unsafe { &*(self.ctrl_buf.host_ptr.add(128) as *const AtomicU32) };
+            fence_atomic.store(0, Ordering::Release);
+            self.next_seq = 1;
+            self.pending_seq = 0;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.pending_seq = seq;
+        let fence_va = self.ctrl_buf.gpu_va() + 128;
+        self.emit_fence_packet(fence_va, seq);
+        self.ring_doorbell();
+        self.sync(timeout_ms)
+    }
+
+    /// Enqueue a linear DMA copy asynchronously with optional GPU-side wait and signal events.
+    pub fn copy_async(
         &mut self,
         dst_va: u64,
         src_va: u64,
         size: usize,
-        timeout_ms: u32,
+        wait_ev: Option<&Event>,
+        signal_ev: Option<&Event>,
     ) -> Result<(), RuntimeError> {
-        if size == 0 {
+        if size == 0 && wait_ev.is_none() && signal_ev.is_none() {
             return Ok(());
         }
+
+        if let Some(ev) = wait_ev {
+            let target = ev.target();
+            if target > 0 && !ev.is_complete() {
+                if ev.gpu_id() == self.dev.info.gpu_id {
+                    if self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 64 {
+                        self.flush_and_sync_internal(10_000)?;
+                    }
+                    self.emit_poll_mem_ge(ev.gpu_va(), target);
+                } else {
+                    ev.sync(10_000)?;
+                }
+            }
+        }
+
         let mut done = 0usize;
         while done < size {
+            if self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 64 {
+                self.flush_and_sync_internal(10_000)?;
+            }
             let chunk = (size - done).min(SDMA_MAX_COPY_BYTES);
             let s_va = src_va + done as u64;
             let d_va = dst_va + done as u64;
@@ -1347,36 +1568,45 @@ impl SdmaQueue {
             done += chunk;
         }
 
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        let fence_va = self.ctrl_buf.gpu_va() + 128;
-        self.ensure_contiguous(4);
-        self.write_dw(SDMA_OP_FENCE | SDMA_FENCE_MTYPE_UC);
-        self.write_dw(fence_va as u32);
-        self.write_dw((fence_va >> 32) as u32);
-        self.write_dw(seq);
-
-        let wptr_bytes = self.wptr_dwords * 4;
-        let wptr = unsafe { &*(self.ctrl_buf.host_ptr as *const AtomicU64) };
-        wptr.store(wptr_bytes, Ordering::Release);
-        fence(Ordering::SeqCst);
-        unsafe {
-            (*self.doorbell_ptr).store(wptr_bytes, Ordering::Release);
+        if self.next_seq == u32::MAX || self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 32 {
+            self.flush_and_sync_internal(10_000)?;
         }
 
-        let fence_atomic = unsafe { &*(self.ctrl_buf.host_ptr.add(128) as *const std::sync::atomic::AtomicU32) };
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-        let mut spins: u32 = 0;
-        loop {
-            if fence_atomic.load(Ordering::Acquire) == seq {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.pending_seq = seq;
+        let fence_va = self.ctrl_buf.gpu_va() + 128;
+        self.emit_fence_packet(fence_va, seq);
+
+        if let Some(ev) = signal_ev {
+            let ev_seq = ev.next_target()?;
+            if ev.gpu_id() == self.dev.info.gpu_id {
+                self.emit_fence_packet(ev.gpu_va(), ev_seq);
+            } else {
+                self.ring_doorbell();
+                self.sync(10_000)?;
+                ev.signal_host(ev_seq);
                 return Ok(());
             }
-            spins = spins.wrapping_add(1);
-            if (spins & 255) == 0 && Instant::now() >= deadline {
-                return Err(RuntimeError::Timeout("GPU did not complete SDMA copy before timeout"));
-            }
-            std::hint::spin_loop();
         }
+
+        self.ring_doorbell();
+        Ok(())
+    }
+
+    /// Copy `size` bytes linearly between GPU-accessible VAs (`src_va` -> `dst_va`) synchronously.
+    pub fn copy_sync(
+        &mut self,
+        dst_va: u64,
+        src_va: u64,
+        size: usize,
+        timeout_ms: u32,
+    ) -> Result<(), RuntimeError> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.copy_async(dst_va, src_va, size, None, None)?;
+        self.sync(timeout_ms)
     }
 }
 

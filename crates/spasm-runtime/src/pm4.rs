@@ -20,10 +20,15 @@ const PM4_DOORBELL_MAP_SIZE: usize = 8192;
 // PM4 Type-3 opcodes (GFX10/GFX11/GFX12)
 const PACKET3_NOP_1DW: u32 = 0xFFFF_1000;
 const PACKET3_DISPATCH_DIRECT: u32 = 0x15;
+const PACKET3_WAIT_REG_MEM: u32 = 0x3C;
 const PACKET3_EVENT_WRITE: u32 = 0x46;
 const PACKET3_RELEASE_MEM: u32 = 0x49;
 const PACKET3_ACQUIRE_MEM: u32 = 0x58;
 const PACKET3_SET_SH_REG: u32 = 0x76;
+
+// WAIT_REG_MEM DW1 bits (GFX10/11/12)
+const WAIT_REG_MEM_FUNC_GE: u32 = 5;
+const WAIT_REG_MEM_MEM_SPACE_MEM: u32 = 1 << 4;
 
 // SH register offsets relative to SI_SH_REG_OFFSET (0xB000 -> dword 0x2C00)
 const SH_COMPUTE_START_X: u32 = (0xB810 - 0xB000) >> 2;
@@ -86,6 +91,7 @@ pub struct Pm4Queue {
     kernarg_cursor: usize,
     // Cached SH state to skip redundant SET_SH_REG packets
     init_sent: bool,
+    need_full_acquire: bool,
     last_pgm_va: u64,
     last_rsrc1: u32,
     last_rsrc2: u32,
@@ -204,6 +210,7 @@ impl Pm4Queue {
             next_fence: 1,
             kernarg_cursor: 0,
             init_sent: false,
+            need_full_acquire: false,
             last_pgm_va: 0,
             last_rsrc1: 0,
             last_rsrc2: 0,
@@ -280,6 +287,60 @@ impl Pm4Queue {
         self.write_dw(seq as u32);
         self.write_dw((seq >> 32) as u32);
         self.write_dw(0);
+    }
+
+    #[inline]
+    fn emit_wait_reg_mem_ge(&mut self, addr: u64, val: u32) {
+        self.ensure_contiguous(7);
+        self.write_dw(packet3(PACKET3_WAIT_REG_MEM, 6));
+        self.write_dw(WAIT_REG_MEM_MEM_SPACE_MEM | WAIT_REG_MEM_FUNC_GE);
+        self.write_dw(addr as u32);
+        self.write_dw((addr >> 32) as u32);
+        self.write_dw(val);
+        self.write_dw(0xFFFF_FFFF);
+        self.write_dw(0x0000_000A);
+    }
+
+    pub fn record_event(&mut self, ev: &crate::Event) -> Result<(), RuntimeError> {
+        if self.wptr_dwords - self.last_synced_wptr >= PM4_RING_DWORDS - 4096 {
+            self.sync(10_000)?;
+        }
+        let seq = ev.next_target()?;
+        if ev.gpu_id() == self.dev.info.gpu_id {
+            self.emit_release_mem(ev.gpu_va(), seq as u64, true);
+            self.in_flight += 1;
+            self.unflushed_dispatches += 1;
+            self.flush();
+            Ok(())
+        } else {
+            self.barrier_sync(10_000)?;
+            ev.signal_host(seq);
+            Ok(())
+        }
+    }
+
+    pub fn wait_event(&mut self, ev: &crate::Event) -> Result<(), RuntimeError> {
+        let target = ev.target();
+        if target == 0 {
+            return Ok(());
+        }
+        self.need_full_acquire = true;
+        if ev.is_complete() {
+            return Ok(());
+        }
+        if ev.gpu_id() == self.dev.info.gpu_id {
+            if self.wptr_dwords - self.last_synced_wptr >= PM4_RING_DWORDS - 4096 {
+                self.sync(10_000)?;
+            }
+            self.emit_wait_reg_mem_ge(ev.gpu_va(), target);
+            self.emit_acquire_mem(ACQ_GCR_FULL);
+            self.need_full_acquire = false;
+            self.in_flight += 1;
+            self.unflushed_dispatches += 1;
+            Ok(())
+        } else {
+            ev.sync(10_000)
+        }
     }
 
     pub fn flush(&mut self) {
@@ -377,8 +438,12 @@ impl Pm4Queue {
             self.init_sent = true;
         }
 
-        if self.in_flight == 0 {
+        if self.in_flight == 0 || self.need_full_acquire {
+            if self.in_flight > 0 && barrier {
+                self.emit_cs_partial_flush();
+            }
             self.emit_acquire_mem(ACQ_GCR_FULL);
+            self.need_full_acquire = false;
         } else if barrier {
             self.emit_cs_partial_flush();
             self.emit_acquire_mem(ACQ_GCR_INTER_OP);

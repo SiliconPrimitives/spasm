@@ -5,7 +5,7 @@
 pub mod rdna4;
 
 use spasm_isa::{Arch, Builder};
-use spasm_runtime::{Context, Device, GpuBuffer, Kernel, MemKind, Queue, RuntimeError, SdmaQueue};
+use spasm_runtime::{Context, Device, Event, GpuBuffer, Kernel, MemKind, Queue, RuntimeError, SdmaQueue};
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -172,6 +172,11 @@ pub struct spasm_device {
 
 pub struct spasm_queue {
     inner: Queue,
+    alloc: HostAllocator,
+}
+
+pub struct spasm_event {
+    inner: Event,
     alloc: HostAllocator,
 }
 
@@ -506,6 +511,142 @@ pub unsafe extern "C" fn spasm_device_dma_copy(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn spasm_device_dma_copy_async(
+    dev: *mut spasm_device,
+    dst_va: u64,
+    src_va: u64,
+    size: usize,
+    wait_event: *mut spasm_event,
+    signal_event: *mut spasm_event,
+) -> spasm_status {
+    ffi_guard(|| {
+        if dev.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let mut guard = match (*dev).sdma.lock() {
+            Ok(g) => g,
+            Err(_) => return SPASM_ERR_INTERNAL,
+        };
+        if guard.is_none() {
+            match (*dev).inner.create_sdma_queue() {
+                Ok(q) => *guard = Some(q),
+                Err(e) => return map_runtime_err(e),
+            }
+        }
+        let wait_ref = if wait_event.is_null() {
+            None
+        } else {
+            Some(&(*wait_event).inner)
+        };
+        let signal_ref = if signal_event.is_null() {
+            None
+        } else {
+            Some(&(*signal_event).inner)
+        };
+        match guard
+            .as_mut()
+            .unwrap()
+            .copy_async(dst_va, src_va, size, wait_ref, signal_ref)
+        {
+            Ok(()) => SPASM_OK,
+            Err(e) => map_runtime_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_device_dma_sync(
+    dev: *mut spasm_device,
+    timeout_ms: u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if dev.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let mut guard = match (*dev).sdma.lock() {
+            Ok(g) => g,
+            Err(_) => return SPASM_ERR_INTERNAL,
+        };
+        if let Some(q) = guard.as_mut() {
+            match q.sync(timeout_ms) {
+                Ok(()) => SPASM_OK,
+                Err(e) => map_runtime_err(e),
+            }
+        } else {
+            SPASM_OK
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_event_create(
+    dev: *mut spasm_device,
+    out: *mut *mut spasm_event,
+) -> spasm_status {
+    ffi_guard(|| {
+        if dev.is_null() || out.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let ev = match (*dev).inner.create_event() {
+            Ok(e) => e,
+            Err(e) => return map_runtime_err(e),
+        };
+        let host_alloc = (*dev).alloc;
+        match host_alloc.alloc_val(spasm_event {
+            inner: ev,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_event_destroy(event: *mut spasm_event) {
+    if event.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let host_alloc = (*event).alloc;
+        host_alloc.free_val(event);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_event_sync(
+    event: *mut spasm_event,
+    timeout_ms: u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if event.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        match (*event).inner.sync(timeout_ms) {
+            Ok(()) => SPASM_OK,
+            Err(e) => map_runtime_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_event_query(
+    event: *const spasm_event,
+    out_complete: *mut u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if event.is_null() || out_complete.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        *out_complete = if (*event).inner.is_complete() { 1 } else { 0 };
+        SPASM_OK
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn spasm_queue_create(
     dev: *mut spasm_device,
     out: *mut *mut spasm_queue,
@@ -589,6 +730,38 @@ pub unsafe extern "C" fn spasm_queue_flush(queue: *mut spasm_queue) -> spasm_sta
         }
         (*queue).inner.flush();
         SPASM_OK
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_queue_record_event(
+    queue: *mut spasm_queue,
+    event: *mut spasm_event,
+) -> spasm_status {
+    ffi_guard(|| {
+        if queue.is_null() || event.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        match (*queue).inner.record_event(&(*event).inner) {
+            Ok(()) => SPASM_OK,
+            Err(e) => map_runtime_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_queue_wait_event(
+    queue: *mut spasm_queue,
+    event: *mut spasm_event,
+) -> spasm_status {
+    ffi_guard(|| {
+        if queue.is_null() || event.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        match (*queue).inner.wait_event(&(*event).inner) {
+            Ok(()) => SPASM_OK,
+            Err(e) => map_runtime_err(e),
+        }
     })
 }
 

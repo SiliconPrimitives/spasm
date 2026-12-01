@@ -17,6 +17,7 @@ extern "C" {
 typedef struct spasm_ctx spasm_ctx;
 typedef struct spasm_device spasm_device;
 typedef struct spasm_queue spasm_queue;
+typedef struct spasm_event spasm_event;
 typedef struct spasm_buffer spasm_buffer;
 typedef struct spasm_builder spasm_builder;
 typedef struct spasm_bytecode spasm_bytecode;
@@ -97,18 +98,34 @@ void spasm_device_close(spasm_device *dev);
 spasm_status spasm_device_dma_copy(spasm_device *dev, uint64_t dst_va,
                                    uint64_t src_va, size_t size,
                                    uint32_t timeout_ms);
+/* Async linear DMA copy on hardware SDMA engine with optional GPU-side wait/signal events. */
+spasm_status spasm_device_dma_copy_async(spasm_device *dev, uint64_t dst_va,
+                                         uint64_t src_va, size_t size,
+                                         spasm_event *wait_event,
+                                         spasm_event *signal_event);
+/* Wait for all previously submitted async SDMA copies on `dev` to finish. */
+spasm_status spasm_device_dma_sync(spasm_device *dev, uint32_t timeout_ms);
 
-/* Device queues (user-mode AQL compute queue). */
+/* Device-backed GPU timeline events (zero-CPU-stall PM4 / SDMA synchronization). */
+spasm_status spasm_event_create(spasm_device *dev, spasm_event **out);
+void spasm_event_destroy(spasm_event *event);
+spasm_status spasm_event_sync(spasm_event *event, uint32_t timeout_ms);
+spasm_status spasm_event_query(const spasm_event *event, uint32_t *out_complete);
+
+/* Device queues (native GFX12 PM4 or HSA AQL compute queue). */
 spasm_status spasm_queue_create(spasm_device *dev, spasm_queue **out);
 void spasm_queue_destroy(spasm_queue *queue);
 
-/* Submit an empty AQL barrier packet and wait for GPU completion. */
+/* Submit an empty barrier packet and wait for GPU completion. */
 spasm_status spasm_queue_barrier_sync(spasm_queue *queue, uint32_t timeout_ms,
                                       uint64_t *out_rptr);
 /* Wait for all previously enqueued async dispatches on `queue` to finish. */
 spasm_status spasm_queue_sync(spasm_queue *queue, uint32_t timeout_ms);
-/* Ring the AQL hardware doorbell for any deferred batched packets on `queue`. */
+/* Ring the hardware doorbell for any deferred batched packets on `queue`. */
 spasm_status spasm_queue_flush(spasm_queue *queue);
+/* Record / wait on a GPU timeline event on `queue` (GPU-side on PM4, no host stall). */
+spasm_status spasm_queue_record_event(spasm_queue *queue, spasm_event *event);
+spasm_status spasm_queue_wait_event(spasm_queue *queue, spasm_event *event);
 
 /* GPU memory buffer (host-coherent GTT, public VRAM, or device-local VRAM). */
 spasm_status spasm_buffer_alloc(spasm_device *dev, size_t size,
