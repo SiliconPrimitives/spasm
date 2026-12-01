@@ -1,0 +1,466 @@
+//! Native GFX12 (RDNA4) PM4 compute queue over `/dev/kfd` (`KFD_IOC_QUEUE_TYPE_COMPUTE`).
+//!
+//! Bypasses AQL-to-PM4 MEC firmware translation and coarse `HSA_FENCE_SCOPE_AGENT` GL2 flushes:
+//! inter-op barriers emit `EVENT_WRITE(CS_PARTIAL_FLUSH)` + `ACQUIRE_MEM(GLK|GLV|GL1_INV)`,
+//! keeping GL2 hot across consecutive dispatches while preserving full L0/L1/K$ coherence.
+
+use crate::kfd::*;
+use crate::{align_up, GpuBuffer, Kernel, RuntimeError};
+use std::os::raw::c_void;
+use std::ptr;
+use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const PM4_RING_SIZE: usize = 1024 * 1024; // 1 MiB PM4 ring (262,144 dwords)
+const PM4_RING_DWORDS: u64 = (PM4_RING_SIZE / 4) as u64;
+const PM4_KERNARG_RING_SIZE: usize = 4 * 1024 * 1024;
+const PM4_DOORBELL_MAP_SIZE: usize = 8192;
+
+// PM4 Type-3 opcodes (GFX10/GFX11/GFX12)
+const PACKET3_NOP_1DW: u32 = 0xFFFF_1000;
+const PACKET3_DISPATCH_DIRECT: u32 = 0x15;
+const PACKET3_EVENT_WRITE: u32 = 0x46;
+const PACKET3_RELEASE_MEM: u32 = 0x49;
+const PACKET3_ACQUIRE_MEM: u32 = 0x58;
+const PACKET3_SET_SH_REG: u32 = 0x76;
+
+// SH register offsets relative to SI_SH_REG_OFFSET (0xB000 -> dword 0x2C00)
+const SH_COMPUTE_START_X: u32 = (0xB810 - 0xB000) >> 2;
+const SH_COMPUTE_NUM_THREAD_X: u32 = (0xB81C - 0xB000) >> 2;
+const SH_COMPUTE_PGM_LO: u32 = (0xB830 - 0xB000) >> 2;
+const SH_COMPUTE_PGM_RSRC1: u32 = (0xB848 - 0xB000) >> 2;
+const SH_COMPUTE_RESOURCE_LIMITS: u32 = (0xB854 - 0xB000) >> 2;
+const SH_COMPUTE_PGM_RSRC3: u32 = (0xB8A0 - 0xB000) >> 2;
+const SH_COMPUTE_USER_DATA_0: u32 = (0xB900 - 0xB000) >> 2;
+
+// COMPUTE_DISPATCH_INITIATOR bits (GFX10/11/12)
+const DISPATCH_COMPUTE_SHADER_EN: u32 = 1 << 0;
+const DISPATCH_FORCE_START_AT_000: u32 = 1 << 2;
+const DISPATCH_CS_W32_EN: u32 = 1 << 15;
+
+// EVENT_WRITE(CS_PARTIAL_FLUSH = 7, EVENT_INDEX = 4)
+const EVENT_CS_PARTIAL_FLUSH: u32 = (4 << 8) | 7;
+
+// ACQUIRE_MEM GCR_CNTL bits (GFX10/11/12)
+const ACQ_GCR_GLI_INV_ALL: u32 = 1 << 0;
+const ACQ_GCR_GLM_INV: u32 = 1 << 5;
+const ACQ_GCR_GLK_INV: u32 = 1 << 7;
+const ACQ_GCR_GLV_INV: u32 = 1 << 8;
+const ACQ_GCR_GL1_INV: u32 = 1 << 9;
+const ACQ_GCR_GL2_INV: u32 = 1 << 14;
+
+// Fast inter-op barrier: invalidate L0/L1/K$ only, keeping GL2 hot!
+const ACQ_GCR_INTER_OP: u32 = ACQ_GCR_GLK_INV | ACQ_GCR_GLV_INV | ACQ_GCR_GL1_INV;
+// Start-of-graph acquire: ensure CPU uploads to VRAM/GTT are visible across all GPU caches.
+const ACQ_GCR_FULL: u32 =
+    ACQ_GCR_GLI_INV_ALL | ACQ_GCR_GLM_INV | ACQ_GCR_GLK_INV | ACQ_GCR_GLV_INV | ACQ_GCR_GL1_INV | ACQ_GCR_GL2_INV;
+
+// RELEASE_MEM DW1 & DW2 bits (GFX10/11/12)
+const REL_EVENT_CS_DONE: u32 = 0x2F;
+const REL_EVENT_INDEX_EOP: u32 = 5 << 8;
+const REL_GCR_GLM_WB: u32 = 1 << 12;
+const REL_GCR_GLM_INV: u32 = 1 << 13;
+const REL_GCR_GLV_INV: u32 = 1 << 14;
+const REL_GCR_GL1_INV: u32 = 1 << 15;
+const REL_GCR_GL2_INV: u32 = 1 << 20;
+const REL_GCR_GL2_WB: u32 = 1 << 21;
+const REL_GCR_SEQ: u32 = 1 << 22;
+const REL_DATA_SEL_IMM64: u32 = 2 << 29;
+
+#[inline]
+const fn packet3(op: u32, payload_dwords: u32) -> u32 {
+    (3u32 << 30) | (((payload_dwords - 1) & 0x3FFF) << 16) | ((op & 0xFF) << 8)
+}
+
+pub struct Pm4Queue {
+    dev: Arc<crate::Device>,
+    queue_id: u32,
+    doorbell_map: *mut c_void,
+    doorbell_ptr: *const AtomicU64,
+    wptr_dwords: u64,
+    last_synced_wptr: u64,
+    in_flight: u64,
+    unflushed_dispatches: u64,
+    next_fence: u64,
+    kernarg_cursor: usize,
+    // Cached SH state to skip redundant SET_SH_REG packets
+    init_sent: bool,
+    last_pgm_va: u64,
+    last_rsrc1: u32,
+    last_rsrc2: u32,
+    last_wg: [u16; 3],
+    // Backing buffers (must outlive queue_id)
+    ring_buf: GpuBuffer,
+    ctrl_buf: GpuBuffer, // [0..8] wptr (dwords), [64..72] rptr (dwords), [128..136] fence u64
+    kernarg_buf: GpuBuffer,
+    _eop_buf: GpuBuffer,
+    _cwsr_buf: GpuBuffer,
+}
+
+unsafe impl Send for Pm4Queue {}
+
+impl Pm4Queue {
+    pub(crate) fn new(dev: Arc<crate::Device>) -> Result<Self, RuntimeError> {
+        let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+            | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+
+        let ring_buf = dev.alloc_raw(PM4_RING_SIZE, gtt_flags, true, false)?;
+        unsafe {
+            ptr::write_bytes(ring_buf.host_ptr, 0, PM4_RING_SIZE);
+        }
+
+        let ctrl_buf = dev.alloc_raw(4096, gtt_flags, true, false)?;
+        unsafe {
+            ptr::write_bytes(ctrl_buf.host_ptr, 0, 4096);
+        }
+
+        let kernarg_vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+            | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let kernarg_buf = dev
+            .alloc_raw(PM4_KERNARG_RING_SIZE, kernarg_vram_flags, true, false)
+            .or_else(|_| dev.alloc_raw(PM4_KERNARG_RING_SIZE, gtt_flags, true, false))?;
+
+        let eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+            | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let eop_buf = dev.alloc_raw(4096, eop_flags, false, false)?;
+
+        let wave_num = (dev.info.simd_count as usize) * (dev.info.max_waves_per_simd as usize);
+        let debug_mem_size = align_up(wave_num * 32, 4096);
+        let cwsr_total_size = align_up(
+            (dev.info.cwsr_size as usize) + debug_mem_size * (dev.info.num_xcc as usize),
+            4096,
+        );
+        let cwsr_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let cwsr_buf = dev.alloc_raw(cwsr_total_size, cwsr_flags, false, false)?;
+
+        let mut qargs = KfdIoctlCreateQueueArgs {
+            ring_base_address: ring_buf.gpu_va(),
+            write_pointer_address: ctrl_buf.gpu_va(),
+            read_pointer_address: ctrl_buf.gpu_va() + 64,
+            doorbell_offset: 0,
+            ring_size: PM4_RING_SIZE as u32,
+            gpu_id: dev.info.gpu_id,
+            queue_type: KFD_IOC_QUEUE_TYPE_COMPUTE,
+            queue_percentage: KFD_MAX_QUEUE_PERCENTAGE,
+            queue_priority: 7,
+            queue_id: 0,
+            eop_buffer_address: eop_buf.gpu_va(),
+            eop_buffer_size: eop_buf.size() as u64,
+            ctx_save_restore_address: cwsr_buf.gpu_va(),
+            ctx_save_restore_size: dev.info.cwsr_size,
+            ctl_stack_size: dev.info.ctl_stack_size,
+            sdma_engine_id: 0,
+            metadata_ring_size: 0,
+        };
+        kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_CREATE_QUEUE, &mut qargs)
+            .map_err(|e| RuntimeError::Os("AMDKFD_IOC_CREATE_QUEUE(PM4)", e))?;
+
+        let db_page_off = qargs.doorbell_offset & !((PM4_DOORBELL_MAP_SIZE as u64) - 1);
+        let db_in_page = (qargs.doorbell_offset & ((PM4_DOORBELL_MAP_SIZE as u64) - 1)) as usize;
+        let db_map = unsafe {
+            mmap(
+                ptr::null_mut(),
+                PM4_DOORBELL_MAP_SIZE,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                dev.ctx.kfd_fd,
+                db_page_off as i64,
+            )
+        };
+        if db_map == MAP_FAILED {
+            let err = last_errno();
+            let mut dargs = KfdIoctlDestroyQueueArgs {
+                queue_id: qargs.queue_id,
+                pad: 0,
+            };
+            let _ = kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &mut dargs);
+            return Err(RuntimeError::Os("mmap(kfd pm4 doorbell)", err));
+        }
+        let doorbell_ptr = unsafe { (db_map as *const u8).add(db_in_page) as *const AtomicU64 };
+
+        Ok(Self {
+            dev,
+            queue_id: qargs.queue_id,
+            doorbell_map: db_map,
+            doorbell_ptr,
+            wptr_dwords: 0,
+            last_synced_wptr: 0,
+            in_flight: 0,
+            unflushed_dispatches: 0,
+            next_fence: 1,
+            kernarg_cursor: 0,
+            init_sent: false,
+            last_pgm_va: 0,
+            last_rsrc1: 0,
+            last_rsrc2: 0,
+            last_wg: [0; 3],
+            ring_buf,
+            ctrl_buf,
+            kernarg_buf,
+            _eop_buf: eop_buf,
+            _cwsr_buf: cwsr_buf,
+        })
+    }
+
+    #[inline]
+    fn write_dw(&mut self, val: u32) {
+        let slot = (self.wptr_dwords % PM4_RING_DWORDS) as usize;
+        unsafe {
+            ptr::write_volatile((self.ring_buf.host_ptr as *mut u32).add(slot), val);
+        }
+        self.wptr_dwords += 1;
+    }
+
+    #[inline]
+    fn ensure_contiguous(&mut self, need_dwords: u64) {
+        let rem = PM4_RING_DWORDS - (self.wptr_dwords % PM4_RING_DWORDS);
+        if rem < need_dwords {
+            for _ in 0..rem {
+                self.write_dw(PACKET3_NOP_1DW);
+            }
+        }
+    }
+
+    #[inline]
+    fn emit_set_sh_reg(&mut self, reg_off: u32, vals: &[u32]) {
+        self.ensure_contiguous(2 + vals.len() as u64);
+        self.write_dw(packet3(PACKET3_SET_SH_REG, 1 + vals.len() as u32));
+        self.write_dw(reg_off);
+        for &v in vals {
+            self.write_dw(v);
+        }
+    }
+
+    #[inline]
+    fn emit_cs_partial_flush(&mut self) {
+        self.ensure_contiguous(2);
+        self.write_dw(packet3(PACKET3_EVENT_WRITE, 1));
+        self.write_dw(EVENT_CS_PARTIAL_FLUSH);
+    }
+
+    #[inline]
+    fn emit_acquire_mem(&mut self, gcr_cntl: u32) {
+        self.ensure_contiguous(8);
+        self.write_dw(packet3(PACKET3_ACQUIRE_MEM, 7));
+        self.write_dw(0);
+        self.write_dw(0xFFFF_FFFF);
+        self.write_dw(0x00FF_FFFF);
+        self.write_dw(0);
+        self.write_dw(0);
+        self.write_dw(0x0000_000A);
+        self.write_dw(gcr_cntl);
+    }
+
+    #[inline]
+    fn emit_release_mem(&mut self, fence_va: u64, seq: u64, flush_gl2: bool) {
+        let mut dw1 = REL_EVENT_CS_DONE | REL_EVENT_INDEX_EOP | REL_GCR_GLV_INV | REL_GCR_GL1_INV;
+        if flush_gl2 {
+            dw1 |= REL_GCR_GLM_WB | REL_GCR_GLM_INV | REL_GCR_GL2_INV | REL_GCR_GL2_WB | REL_GCR_SEQ;
+        }
+        self.ensure_contiguous(8);
+        self.write_dw(packet3(PACKET3_RELEASE_MEM, 7));
+        self.write_dw(dw1);
+        self.write_dw(REL_DATA_SEL_IMM64);
+        self.write_dw(fence_va as u32);
+        self.write_dw((fence_va >> 32) as u32);
+        self.write_dw(seq as u32);
+        self.write_dw((seq >> 32) as u32);
+        self.write_dw(0);
+    }
+
+    pub fn flush(&mut self) {
+        if self.unflushed_dispatches == 0 {
+            return;
+        }
+        let wptr = unsafe { &*(self.ctrl_buf.host_ptr as *const AtomicU64) };
+        wptr.store(self.wptr_dwords, Ordering::Release);
+        fence(Ordering::SeqCst);
+        unsafe {
+            (*self.doorbell_ptr).store(self.wptr_dwords, Ordering::Release);
+        }
+        self.unflushed_dispatches = 0;
+    }
+
+    pub fn barrier_sync(&mut self, timeout_ms: u32) -> Result<u64, RuntimeError> {
+        let seq = self.next_fence;
+        self.next_fence += 1;
+        let fence_va = self.ctrl_buf.gpu_va() + 128;
+        self.emit_release_mem(fence_va, seq, true);
+        self.unflushed_dispatches += 1;
+        self.flush();
+
+        let fence_atomic = unsafe { &*(self.ctrl_buf.host_ptr.add(128) as *const AtomicU64) };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let mut spins: u32 = 0;
+        loop {
+            if fence_atomic.load(Ordering::Acquire) >= seq {
+                self.in_flight = 0;
+                self.last_synced_wptr = self.wptr_dwords;
+                let rptr = unsafe { &*(self.ctrl_buf.host_ptr.add(64) as *const AtomicU64) };
+                return Ok(rptr.load(Ordering::Acquire));
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 255) == 0 && Instant::now() >= deadline {
+                return Err(RuntimeError::Timeout(
+                    "GPU did not complete PM4 packet before timeout",
+                ));
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    pub fn sync(&mut self, timeout_ms: u32) -> Result<(), RuntimeError> {
+        if self.in_flight == 0 {
+            return Ok(());
+        }
+        self.barrier_sync(timeout_ms)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_async_ex(
+        &mut self,
+        kernel: &Kernel,
+        grid: [u32; 3],
+        workgroup: [u16; 3],
+        dynamic_lds_bytes: u32,
+        kernarg: Option<&[u8]>,
+        barrier: bool,
+        defer_doorbell: bool,
+    ) -> Result<(), RuntimeError> {
+        let arg_bytes = kernarg.unwrap_or(&[]);
+        let arg_aligned = align_up(arg_bytes.len(), 128);
+        if arg_aligned > PM4_KERNARG_RING_SIZE {
+            return Err(RuntimeError::InvalidArg("kernarg exceeds kernarg ring size"));
+        }
+
+        if arg_aligned > 0 && self.kernarg_cursor + arg_aligned > PM4_KERNARG_RING_SIZE {
+            self.barrier_sync(10_000)?;
+            self.kernarg_cursor = 0;
+        } else if self.wptr_dwords - self.last_synced_wptr >= PM4_RING_DWORDS - 4096 {
+            self.sync(10_000)?;
+        }
+
+        let kernarg_va = if !arg_bytes.is_empty() {
+            let off = self.kernarg_cursor;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    arg_bytes.as_ptr(),
+                    self.kernarg_buf.host_ptr.add(off),
+                    arg_bytes.len(),
+                );
+            }
+            self.kernarg_cursor += arg_aligned;
+            self.kernarg_buf.gpu_va() + off as u64
+        } else {
+            0
+        };
+
+        if !self.init_sent {
+            self.emit_set_sh_reg(SH_COMPUTE_START_X, &[0, 0, 0]);
+            self.emit_set_sh_reg(SH_COMPUTE_RESOURCE_LIMITS, &[0]);
+            self.emit_set_sh_reg(SH_COMPUTE_PGM_RSRC3, &[0]);
+            self.init_sent = true;
+        }
+
+        if self.in_flight == 0 {
+            self.emit_acquire_mem(ACQ_GCR_FULL);
+        } else if barrier {
+            self.emit_cs_partial_flush();
+            self.emit_acquire_mem(ACQ_GCR_INTER_OP);
+        }
+
+        let wg_x = (workgroup[0] as u32).max(1);
+        let wg_y = (workgroup[1] as u32).max(1);
+        let wg_z = (workgroup[2] as u32).max(1);
+        if workgroup != self.last_wg {
+            self.emit_set_sh_reg(SH_COMPUTE_NUM_THREAD_X, &[wg_x, wg_y, wg_z]);
+            self.last_wg = workgroup;
+        }
+
+        let pgm_va = kernel.code_entry_va();
+        if pgm_va != self.last_pgm_va {
+            self.emit_set_sh_reg(
+                SH_COMPUTE_PGM_LO,
+                &[(pgm_va >> 8) as u32, (pgm_va >> 40) as u32],
+            );
+            self.last_pgm_va = pgm_va;
+        }
+
+        let total_lds = kernel.lds_bytes().saturating_add(dynamic_lds_bytes);
+        let lds_gran = ((total_lds + 511) / 512).min(0x1FF);
+        let rsrc1 = kernel.rsrc1();
+        let rsrc2 = (kernel.rsrc2() & !(0x1FF << 15)) | (lds_gran << 15);
+        if rsrc1 != self.last_rsrc1 || rsrc2 != self.last_rsrc2 {
+            self.emit_set_sh_reg(SH_COMPUTE_PGM_RSRC1, &[rsrc1, rsrc2]);
+            self.last_rsrc1 = rsrc1;
+            self.last_rsrc2 = rsrc2;
+        }
+
+        self.emit_set_sh_reg(
+            SH_COMPUTE_USER_DATA_0,
+            &[kernarg_va as u32, (kernarg_va >> 32) as u32],
+        );
+
+        let dim_x = grid[0].div_ceil(wg_x).max(1);
+        let dim_y = grid[1].div_ceil(wg_y).max(1);
+        let dim_z = grid[2].div_ceil(wg_z).max(1);
+        let mut init = DISPATCH_COMPUTE_SHADER_EN | DISPATCH_FORCE_START_AT_000;
+        if !kernel.is_wave64() {
+            init |= DISPATCH_CS_W32_EN;
+        }
+        self.ensure_contiguous(5);
+        self.write_dw(packet3(PACKET3_DISPATCH_DIRECT, 4));
+        self.write_dw(dim_x);
+        self.write_dw(dim_y);
+        self.write_dw(dim_z);
+        self.write_dw(init);
+
+        self.in_flight += 1;
+        self.unflushed_dispatches += 1;
+        if !defer_doorbell || self.unflushed_dispatches >= 64 {
+            self.flush();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_sync(
+        &mut self,
+        kernel: &Kernel,
+        grid: [u32; 3],
+        workgroup: [u16; 3],
+        kernarg: Option<&[u8]>,
+        timeout_ms: u32,
+    ) -> Result<u64, RuntimeError> {
+        self.dispatch_async_ex(kernel, grid, workgroup, 0, kernarg, true, true)?;
+        self.barrier_sync(timeout_ms)
+    }
+}
+
+impl Drop for Pm4Queue {
+    fn drop(&mut self) {
+        let mut dargs = KfdIoctlDestroyQueueArgs {
+            queue_id: self.queue_id,
+            pad: 0,
+        };
+        let _ = kfd_ioctl(self.dev.ctx.kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &mut dargs);
+        unsafe {
+            munmap(self.doorbell_map, PM4_DOORBELL_MAP_SIZE);
+        }
+    }
+}

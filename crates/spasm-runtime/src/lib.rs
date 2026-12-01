@@ -1,5 +1,6 @@
 pub mod aql;
 pub mod kfd;
+pub mod pm4;
 pub mod topology;
 
 use crate::aql::{
@@ -490,6 +491,10 @@ impl Device {
         Queue::new(Arc::clone(self))
     }
 
+    pub fn create_sdma_queue(self: &Arc<Self>) -> Result<SdmaQueue, RuntimeError> {
+        SdmaQueue::new(Arc::clone(self))
+    }
+
     pub fn load_kernel(self: &Arc<Self>, bytecode: &[u8]) -> Result<Kernel, RuntimeError> {
         let l = rdna4::lower_detailed(bytecode)?;
         let code_obj = rdna4::build_code_object_with_flags(
@@ -504,6 +509,9 @@ impl Device {
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
             | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
             | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let rsrc1 = u32::from_le_bytes(code_obj[48..52].try_into().unwrap());
+        let rsrc2 = u32::from_le_bytes(code_obj[52..56].try_into().unwrap());
+        let wave64 = (l.kernel_flags & rdna4::KERNEL_FLAG_WAVE64) != 0;
         let buf = self.alloc_raw(code_obj.len(), flags, true, false)?;
         unsafe {
             ptr::copy_nonoverlapping(code_obj.as_ptr(), buf.host_ptr, code_obj.len());
@@ -512,6 +520,9 @@ impl Device {
         Ok(Kernel {
             code_buf: buf,
             lds_bytes: l.lds_bytes,
+            rsrc1,
+            rsrc2,
+            wave64,
         })
     }
 }
@@ -633,6 +644,9 @@ impl Drop for GpuBuffer {
 pub struct Kernel {
     code_buf: GpuBuffer,
     lds_bytes: u32,
+    rsrc1: u32,
+    rsrc2: u32,
+    wave64: bool,
 }
 
 impl Kernel {
@@ -640,8 +654,108 @@ impl Kernel {
         self.code_buf.gpu_va()
     }
 
+    pub fn code_entry_va(&self) -> u64 {
+        self.code_buf.gpu_va() + rdna4::CODE_ENTRY_OFFSET as u64
+    }
+
     pub fn lds_bytes(&self) -> u32 {
         self.lds_bytes
+    }
+
+    pub fn rsrc1(&self) -> u32 {
+        self.rsrc1
+    }
+
+    pub fn rsrc2(&self) -> u32 {
+        self.rsrc2
+    }
+
+    pub fn is_wave64(&self) -> bool {
+        self.wave64
+    }
+}
+
+/// User-mode compute queue over `/dev/kfd` (PM4 or HSA AQL).
+pub enum Queue {
+    Aql(AqlQueue),
+    Pm4(pm4::Pm4Queue),
+}
+
+impl Queue {
+    fn new(dev: Arc<Device>) -> Result<Self, RuntimeError> {
+        let force_aql = std::env::var("SPASM_QUEUE")
+            .map(|v| v.eq_ignore_ascii_case("aql"))
+            .unwrap_or(false);
+        if force_aql {
+            Ok(Self::Aql(AqlQueue::new(dev)?))
+        } else {
+            Ok(Self::Pm4(pm4::Pm4Queue::new(dev)?))
+        }
+    }
+
+    pub fn flush(&mut self) {
+        match self {
+            Self::Aql(q) => q.flush(),
+            Self::Pm4(q) => q.flush(),
+        }
+    }
+
+    pub fn barrier_sync(&mut self, timeout_ms: u32) -> Result<u64, RuntimeError> {
+        match self {
+            Self::Aql(q) => q.barrier_sync(timeout_ms),
+            Self::Pm4(q) => q.barrier_sync(timeout_ms),
+        }
+    }
+
+    pub fn sync(&mut self, timeout_ms: u32) -> Result<(), RuntimeError> {
+        match self {
+            Self::Aql(q) => q.sync(timeout_ms),
+            Self::Pm4(q) => q.sync(timeout_ms),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_async(
+        &mut self,
+        kernel: &Kernel,
+        grid: [u32; 3],
+        workgroup: [u16; 3],
+        dynamic_lds_bytes: u32,
+        kernarg: Option<&[u8]>,
+    ) -> Result<(), RuntimeError> {
+        self.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, true, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_async_ex(
+        &mut self,
+        kernel: &Kernel,
+        grid: [u32; 3],
+        workgroup: [u16; 3],
+        dynamic_lds_bytes: u32,
+        kernarg: Option<&[u8]>,
+        barrier: bool,
+        defer_doorbell: bool,
+    ) -> Result<(), RuntimeError> {
+        match self {
+            Self::Aql(q) => q.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, barrier, defer_doorbell),
+            Self::Pm4(q) => q.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, barrier, defer_doorbell),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_sync(
+        &mut self,
+        kernel: &Kernel,
+        grid: [u32; 3],
+        workgroup: [u16; 3],
+        kernarg: Option<&[u8]>,
+        timeout_ms: u32,
+    ) -> Result<u64, RuntimeError> {
+        match self {
+            Self::Aql(q) => q.dispatch_sync(kernel, grid, workgroup, kernarg, timeout_ms),
+            Self::Pm4(q) => q.dispatch_sync(kernel, grid, workgroup, kernarg, timeout_ms),
+        }
     }
 }
 
@@ -651,7 +765,7 @@ const KERNARG_RING_SIZE: usize = 4 * 1024 * 1024; // 4 MiB zero-syscall kernarg 
 const DOORBELL_MAP_SIZE: usize = 8192; // 2 pages on GFX10/11/12
 
 /// User-mode HSA AQL compute queue on `/dev/kfd` with persistent kernarg ring.
-pub struct Queue {
+pub struct AqlQueue {
     dev: Arc<Device>,
     queue_id: u32,
     doorbell_map: *mut c_void,
@@ -668,9 +782,9 @@ pub struct Queue {
     _cwsr_buf: GpuBuffer,
 }
 
-unsafe impl Send for Queue {}
+unsafe impl Send for AqlQueue {}
 
-impl Queue {
+impl AqlQueue {
     fn new(dev: Arc<Device>) -> Result<Self, RuntimeError> {
         let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
@@ -998,7 +1112,7 @@ impl Queue {
         Ok(())
     }
 
-    /// Dispatch an RDNA4 kernel synchronously on this AQL queue.
+    /// Dispatch an RDNA4 kernel synchronously on this AQL queue (single-packet completion signal).
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_sync(
         &mut self,
@@ -1008,12 +1122,265 @@ impl Queue {
         kernarg: Option<&[u8]>,
         timeout_ms: u32,
     ) -> Result<u64, RuntimeError> {
-        self.dispatch_async(kernel, grid, workgroup, 0, kernarg)?;
-        self.barrier_sync(timeout_ms)
+        let arg_bytes = kernarg.unwrap_or(&[]);
+        let arg_aligned = align_up(arg_bytes.len(), 128);
+        if arg_aligned > KERNARG_RING_SIZE {
+            return Err(RuntimeError::InvalidArg("kernarg exceeds kernarg ring size"));
+        }
+        if arg_aligned > 0 && self.kernarg_cursor + arg_aligned > KERNARG_RING_SIZE {
+            self.barrier_sync(timeout_ms)?;
+            self.kernarg_cursor = 0;
+        } else if self.in_flight >= AQL_RING_PACKETS - 4 {
+            self.sync(timeout_ms)?;
+        }
+        let kernarg_va = if !arg_bytes.is_empty() {
+            let off = self.kernarg_cursor;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    arg_bytes.as_ptr(),
+                    self.kernarg_buf.host_ptr.add(off),
+                    arg_bytes.len(),
+                );
+            }
+            self.kernarg_cursor += arg_aligned;
+            self.kernarg_buf.gpu_va() + off as u64
+        } else {
+            0
+        };
+        let idx = self.next_packet_id;
+        let slot = (idx % AQL_RING_PACKETS) as usize;
+        let dims: u16 = if grid[2] > 1 || workgroup[2] > 1 { 3 } else if grid[1] > 1 || workgroup[1] > 1 { 2 } else { 1 };
+        let (sig, sig_va) = self.signal_mut();
+        sig.kind = AMD_SIGNAL_KIND_USER;
+        sig.value.store(1, Ordering::Relaxed);
+        sig.event_mailbox_ptr = 0;
+        sig.event_id = 0;
+        sig.start_ts = 0;
+        sig.end_ts = 0;
+        sig.queue_ptr = 0;
+        unsafe {
+            let pkt = &mut *(self.ring_buf.host_ptr.add(slot * 64) as *mut HsaKernelDispatchPacket);
+            pkt.setup = dims;
+            pkt.workgroup_size_x = workgroup[0];
+            pkt.workgroup_size_y = workgroup[1];
+            pkt.workgroup_size_z = workgroup[2];
+            pkt.reserved0 = 0;
+            pkt.grid_size_x = grid[0];
+            pkt.grid_size_y = grid[1];
+            pkt.grid_size_z = grid[2];
+            pkt.private_segment_size = 0;
+            pkt.group_segment_size = kernel.lds_bytes();
+            pkt.kernel_object = kernel.descriptor_va();
+            pkt.kernarg_address = kernarg_va;
+            pkt.reserved2 = 0;
+            pkt.completion_signal = sig_va;
+            pkt.header.store(
+                aql_header_scopes(
+                    HSA_PACKET_TYPE_KERNEL_DISPATCH,
+                    true,
+                    HSA_FENCE_SCOPE_SYSTEM,
+                    HSA_FENCE_SCOPE_SYSTEM,
+                ),
+                Ordering::Release,
+            );
+        }
+        self.finish_packet(idx, false);
+        let rptr = self.wait_signal(timeout_ms)?;
+        self.in_flight = 0;
+        Ok(rptr)
     }
 }
 
-impl Drop for Queue {
+impl Drop for AqlQueue {
+    fn drop(&mut self) {
+        let mut dargs = KfdIoctlDestroyQueueArgs {
+            queue_id: self.queue_id,
+            pad: 0,
+        };
+        let _ = kfd_ioctl(self.dev.ctx.kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &mut dargs);
+        unsafe {
+            munmap(self.doorbell_map, DOORBELL_MAP_SIZE);
+        }
+    }
+}
+
+const SDMA_RING_SIZE: usize = 64 * 1024; // 64 KiB SDMA ring
+const SDMA_RING_DWORDS: u64 = (SDMA_RING_SIZE / 4) as u64;
+const SDMA_MAX_COPY_BYTES: usize = (1 << 22) - 4096; // < 4 MiB per SDMA linear copy packet
+const SDMA_OP_NOP: u32 = 0;
+const SDMA_OP_COPY: u32 = 1;
+const SDMA_OP_FENCE: u32 = 5;
+const SDMA_FENCE_MTYPE_UC: u32 = 3 << 16;
+
+/// User-mode KFD hardware SDMA queue (SDMA 7.0 on RDNA4) for full-rate PCIe DMA copies.
+pub struct SdmaQueue {
+    dev: Arc<Device>,
+    queue_id: u32,
+    doorbell_map: *mut c_void,
+    doorbell_ptr: *const AtomicU64,
+    wptr_dwords: u64,
+    next_seq: u32,
+    ring_buf: GpuBuffer,
+    ctrl_buf: GpuBuffer, // [0..8] wptr (bytes), [64..72] rptr (bytes), [128..132] fence u32
+}
+
+unsafe impl Send for SdmaQueue {}
+
+impl SdmaQueue {
+    fn new(dev: Arc<Device>) -> Result<Self, RuntimeError> {
+        let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+            | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+
+        let ring_buf = dev.alloc_raw(SDMA_RING_SIZE, gtt_flags, true, false)?;
+        unsafe {
+            ptr::write_bytes(ring_buf.host_ptr, 0, SDMA_RING_SIZE);
+        }
+
+        let ctrl_buf = dev.alloc_raw(4096, gtt_flags, true, false)?;
+        unsafe {
+            ptr::write_bytes(ctrl_buf.host_ptr, 0, 4096);
+        }
+
+        let mut qargs = KfdIoctlCreateQueueArgs {
+            ring_base_address: ring_buf.gpu_va(),
+            write_pointer_address: ctrl_buf.gpu_va(),
+            read_pointer_address: ctrl_buf.gpu_va() + 64,
+            doorbell_offset: 0,
+            ring_size: SDMA_RING_SIZE as u32,
+            gpu_id: dev.info.gpu_id,
+            queue_type: KFD_IOC_QUEUE_TYPE_SDMA,
+            queue_percentage: KFD_MAX_QUEUE_PERCENTAGE,
+            queue_priority: 7,
+            queue_id: 0,
+            eop_buffer_address: 0,
+            eop_buffer_size: 0,
+            ctx_save_restore_address: 0,
+            ctx_save_restore_size: 0,
+            ctl_stack_size: 0,
+            sdma_engine_id: 0,
+            metadata_ring_size: 0,
+        };
+        kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_CREATE_QUEUE, &mut qargs)
+            .map_err(|e| RuntimeError::Os("AMDKFD_IOC_CREATE_QUEUE(SDMA)", e))?;
+
+        let db_page_off = qargs.doorbell_offset & !((DOORBELL_MAP_SIZE as u64) - 1);
+        let db_in_page = (qargs.doorbell_offset & ((DOORBELL_MAP_SIZE as u64) - 1)) as usize;
+        let db_map = unsafe {
+            mmap(
+                ptr::null_mut(),
+                DOORBELL_MAP_SIZE,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                dev.ctx.kfd_fd,
+                db_page_off as i64,
+            )
+        };
+        if db_map == MAP_FAILED {
+            let err = last_errno();
+            let mut dargs = KfdIoctlDestroyQueueArgs {
+                queue_id: qargs.queue_id,
+                pad: 0,
+            };
+            let _ = kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &mut dargs);
+            return Err(RuntimeError::Os("mmap(kfd sdma doorbell)", err));
+        }
+        let doorbell_ptr = unsafe { (db_map as *const u8).add(db_in_page) as *const AtomicU64 };
+
+        Ok(Self {
+            dev,
+            queue_id: qargs.queue_id,
+            doorbell_map: db_map,
+            doorbell_ptr,
+            wptr_dwords: 0,
+            next_seq: 1,
+            ring_buf,
+            ctrl_buf,
+        })
+    }
+
+    #[inline]
+    fn write_dw(&mut self, val: u32) {
+        let slot = (self.wptr_dwords % SDMA_RING_DWORDS) as usize;
+        unsafe {
+            ptr::write_volatile((self.ring_buf.host_ptr as *mut u32).add(slot), val);
+        }
+        self.wptr_dwords += 1;
+    }
+
+    #[inline]
+    fn ensure_contiguous(&mut self, need_dwords: u64) {
+        let rem = SDMA_RING_DWORDS - (self.wptr_dwords % SDMA_RING_DWORDS);
+        if rem < need_dwords {
+            for _ in 0..rem {
+                self.write_dw(SDMA_OP_NOP);
+            }
+        }
+    }
+
+    /// Copy `size` bytes linearly between GPU-accessible VAs (`src_va` -> `dst_va`) synchronously.
+    pub fn copy_sync(
+        &mut self,
+        dst_va: u64,
+        src_va: u64,
+        size: usize,
+        timeout_ms: u32,
+    ) -> Result<(), RuntimeError> {
+        if size == 0 {
+            return Ok(());
+        }
+        let mut done = 0usize;
+        while done < size {
+            let chunk = (size - done).min(SDMA_MAX_COPY_BYTES);
+            let s_va = src_va + done as u64;
+            let d_va = dst_va + done as u64;
+            self.ensure_contiguous(7);
+            self.write_dw(SDMA_OP_COPY);
+            self.write_dw((chunk - 1) as u32);
+            self.write_dw(0);
+            self.write_dw(s_va as u32);
+            self.write_dw((s_va >> 32) as u32);
+            self.write_dw(d_va as u32);
+            self.write_dw((d_va >> 32) as u32);
+            done += chunk;
+        }
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let fence_va = self.ctrl_buf.gpu_va() + 128;
+        self.ensure_contiguous(4);
+        self.write_dw(SDMA_OP_FENCE | SDMA_FENCE_MTYPE_UC);
+        self.write_dw(fence_va as u32);
+        self.write_dw((fence_va >> 32) as u32);
+        self.write_dw(seq);
+
+        let wptr_bytes = self.wptr_dwords * 4;
+        let wptr = unsafe { &*(self.ctrl_buf.host_ptr as *const AtomicU64) };
+        wptr.store(wptr_bytes, Ordering::Release);
+        fence(Ordering::SeqCst);
+        unsafe {
+            (*self.doorbell_ptr).store(wptr_bytes, Ordering::Release);
+        }
+
+        let fence_atomic = unsafe { &*(self.ctrl_buf.host_ptr.add(128) as *const std::sync::atomic::AtomicU32) };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let mut spins: u32 = 0;
+        loop {
+            if fence_atomic.load(Ordering::Acquire) == seq {
+                return Ok(());
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 255) == 0 && Instant::now() >= deadline {
+                return Err(RuntimeError::Timeout("GPU did not complete SDMA copy before timeout"));
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for SdmaQueue {
     fn drop(&mut self) {
         let mut dargs = KfdIoctlDestroyQueueArgs {
             queue_id: self.queue_id,

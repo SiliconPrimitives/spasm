@@ -93,6 +93,10 @@ spasm_status spasm_ctx_device_cu_count(const spasm_ctx *ctx, uint32_t index,
 spasm_status spasm_device_open(spasm_ctx *ctx, uint32_t index,
                                spasm_device **out);
 void spasm_device_close(spasm_device *dev);
+/* Synchronous linear DMA copy between GPU-accessible VAs using hardware SDMA engine. */
+spasm_status spasm_device_dma_copy(spasm_device *dev, uint64_t dst_va,
+                                   uint64_t src_va, size_t size,
+                                   uint32_t timeout_ms);
 
 /* Device queues (user-mode AQL compute queue). */
 spasm_status spasm_queue_create(spasm_device *dev, spasm_queue **out);

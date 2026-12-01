@@ -71,6 +71,8 @@ const fn kfd_iowr<T>(nr: u8) -> c_ulong {
 }
 
 // Queue types
+pub const KFD_IOC_QUEUE_TYPE_COMPUTE: u32 = 0x0;
+pub const KFD_IOC_QUEUE_TYPE_SDMA: u32 = 0x1;
 pub const KFD_IOC_QUEUE_TYPE_COMPUTE_AQL: u32 = 0x2;
 pub const KFD_MAX_QUEUE_PERCENTAGE: u32 = 100;
 

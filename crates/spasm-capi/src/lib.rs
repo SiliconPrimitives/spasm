@@ -5,14 +5,14 @@
 pub mod rdna4;
 
 use spasm_isa::{Arch, Builder};
-use spasm_runtime::{Context, Device, GpuBuffer, Kernel, MemKind, Queue, RuntimeError};
+use spasm_runtime::{Context, Device, GpuBuffer, Kernel, MemKind, Queue, RuntimeError, SdmaQueue};
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// ABI-compatible wrapper for C `enum spasm_status` (32-bit signed).
 #[repr(transparent)]
@@ -165,6 +165,7 @@ pub struct spasm_ctx {
 }
 
 pub struct spasm_device {
+    sdma: Mutex<Option<SdmaQueue>>,
     inner: Arc<Device>,
     alloc: HostAllocator,
 }
@@ -451,6 +452,7 @@ pub unsafe extern "C" fn spasm_device_open(
         };
         let host_alloc = (*ctx).alloc;
         match host_alloc.alloc_val(spasm_device {
+            sdma: Mutex::new(None),
             inner: dev,
             alloc: host_alloc,
         }) {
@@ -472,6 +474,35 @@ pub unsafe extern "C" fn spasm_device_close(dev: *mut spasm_device) {
         let host_alloc = (*dev).alloc;
         host_alloc.free_val(dev);
     }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_device_dma_copy(
+    dev: *mut spasm_device,
+    dst_va: u64,
+    src_va: u64,
+    size: usize,
+    timeout_ms: u32,
+) -> spasm_status {
+    ffi_guard(|| {
+        if dev.is_null() {
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let mut guard = match (*dev).sdma.lock() {
+            Ok(g) => g,
+            Err(_) => return SPASM_ERR_INTERNAL,
+        };
+        if guard.is_none() {
+            match (*dev).inner.create_sdma_queue() {
+                Ok(q) => *guard = Some(q),
+                Err(e) => return map_runtime_err(e),
+            }
+        }
+        match guard.as_mut().unwrap().copy_sync(dst_va, src_va, size, timeout_ms) {
+            Ok(()) => SPASM_OK,
+            Err(e) => map_runtime_err(e),
+        }
+    })
 }
 
 #[no_mangle]
