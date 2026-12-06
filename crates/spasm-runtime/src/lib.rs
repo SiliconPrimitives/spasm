@@ -67,6 +67,7 @@ pub struct Context {
     kfd_fd: c_int,
     kfd_version: (u32, u32),
     gpus: Vec<GpuNodeInfo>,
+    va_next: AtomicU64,
 }
 
 impl Context {
@@ -87,6 +88,7 @@ impl Context {
             kfd_fd,
             kfd_version: (ver.major_version, ver.minor_version),
             gpus,
+            va_next: AtomicU64::new(0),
         }))
     }
 
@@ -142,9 +144,20 @@ impl VaAllocator {
 
     /// Reserve `size` bytes of virtual address space inside `[gpuvm_base, gpuvm_limit)`
     /// via `PROT_NONE` + `MAP_FIXED_NOREPLACE` so CPU pointers and GPU VAs match 1:1.
-    fn reserve(&mut self, size: usize, align: usize) -> Result<u64, RuntimeError> {
+    fn reserve(
+        &mut self,
+        shared_next: &AtomicU64,
+        size: usize,
+        align: usize,
+    ) -> Result<u64, RuntimeError> {
         let align = align.max(4096) as u64;
         let size_u64 = align_up(size, 4096) as u64;
+        let step = ((size_u64.max(align).max(0x20_0000)) + 0x1F_FFFF) & !0x1F_FFFF;
+
+        let shared = shared_next.load(Ordering::Relaxed);
+        if shared > self.next && shared < self.limit {
+            self.next = shared;
+        }
 
         for _ in 0..4096 {
             let candidate = (self.next + align - 1) & !(align - 1);
@@ -167,10 +180,14 @@ impl VaAllocator {
             };
             if ptr != MAP_FAILED {
                 self.next = end;
+                shared_next.fetch_max(end, Ordering::Relaxed);
                 return Ok(candidate);
             }
-            // Region busy; advance past candidate and retry.
-            self.next = candidate + align.max(0x20_0000);
+            // Region busy; jump past the colliding span and retry.
+            let Some(next) = candidate.checked_add(step) else {
+                return Err(RuntimeError::OutOfMemory("GPUVM VA overflow"));
+            };
+            self.next = next;
         }
 
         Err(RuntimeError::OutOfMemory(
@@ -354,7 +371,7 @@ impl Device {
 
         let va = {
             let mut va_alloc = self.va_alloc.lock().unwrap();
-            va_alloc.reserve(reserve_size, 4096)?
+            va_alloc.reserve(&self.ctx.va_next, reserve_size, 4096)?
         };
 
         // For KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM, KFD allocates a physical BO
