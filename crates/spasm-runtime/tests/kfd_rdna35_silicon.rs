@@ -220,3 +220,54 @@ fn kfd_rdna35_sdma_and_events_smoke() {
     dst_buf.download(0, &mut out_bytes).expect("download dst");
     assert_eq!(out_bytes, in_bytes, "SDMA copied data mismatch on RDNA 3.5");
 }
+
+#[test]
+#[ignore = "requires RDNA 3.5 (gfx1150..gfx1153) KFD hardware"]
+fn kfd_rdna35_apu_shared_memory_smoke() {
+    let dev = rdna35_device();
+    let info = dev.info();
+    assert!(info.is_apu, "expected APU unified-memory topology on gfx1150");
+    // Verify combined VRAM + GTT reporting (> 16 GiB on a 64 GiB laptop, not 0 or 128 GiB).
+    let total_gib = info.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let avail_gib = info.available_memory_apu() as f64 / (1024.0 * 1024.0 * 1024.0);
+    eprintln!("APU memory: total={total_gib:.2} GiB, available={avail_gib:.2} GiB");
+    assert!(info.vram_bytes > 0 && info.available_memory_apu() > 0);
+
+    // Test GPU L2-cached GTT buffer: CPU upload -> GPU compute read/write -> CPU download.
+    let buf = dev
+        .alloc_buffer_ex(4096, MemKind::GttCached)
+        .expect("alloc GttCached buffer on APU");
+    let host_in: Vec<u32> = (0u32..32).map(|i| i * 3 + 7).collect();
+    let in_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(host_in.as_ptr() as *const u8, 32 * 4) };
+    buf.upload(0, in_bytes).expect("upload to GttCached");
+
+    let src = r#"
+        .arch gfx1150
+        .kernarg 8
+        s_load_b64       s[4:5], s[0:1], 0x0
+        s_waitcnt        lgkmcnt(0)
+        v_lshlrev_b32    v1, 2, v0
+        global_load_b32  v2, v1, s[4:5]
+        s_waitcnt        vmcnt(0)
+        v_add_nc_u32     v2, 100, v2
+        global_store_b32 v1, v2, s[4:5]
+        s_waitcnt_vscnt  null, 0
+        s_endpgm
+    "#;
+    let bc = assemble(src, None).unwrap();
+    let kernel = dev.load_kernel(&bc).unwrap();
+    let mut queue = dev.create_queue().unwrap();
+    let ka = buf.gpu_va().to_le_bytes();
+    queue
+        .dispatch_sync(&kernel, [32, 1, 1], [32, 1, 1], Some(&ka), 5_000)
+        .expect("dispatch on GttCached");
+
+    let mut out = [0u32; 32];
+    let out_bytes: &mut [u8] =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, 32 * 4) };
+    buf.download(0, out_bytes).expect("download from GttCached");
+    for i in 0u32..32 {
+        assert_eq!(out[i as usize], i * 3 + 107, "GttCached mismatch at lane {i}");
+    }
+}

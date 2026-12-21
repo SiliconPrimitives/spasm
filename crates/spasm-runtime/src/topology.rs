@@ -18,6 +18,7 @@ pub struct GpuNodeInfo {
     pub cwsr_size: u32,
     pub ctl_stack_size: u32,
     pub vram_bytes: u64,
+    pub is_apu: bool,
     pub pci_domain: u32,
     pub pci_location_id: u32,
     pub has_display: bool,
@@ -31,6 +32,62 @@ impl GpuNodeInfo {
         let func = self.pci_location_id & 0x07;
         format!("{:04x}:{:02x}:{:02x}.{:x}", self.pci_domain, bus, dev, func)
     }
+
+    /// Estimate available GPU-usable unified memory (VRAM carveout + GTT) on APUs
+    /// where `AMDKFD_IOC_AVAILABLE_MEMORY` reports 0.
+    pub fn available_memory_apu(&self) -> u64 {
+        let (vram_total, vram_used, gtt_total, gtt_used) = drm_mem_info(self.drm_render_minor);
+        let vram_free = vram_total.saturating_sub(vram_used);
+        let gtt_free = gtt_total.saturating_sub(gtt_used);
+        let sys_avail = system_mem_available();
+        let gtt_usable = if sys_avail > 0 {
+            gtt_free.min(sys_avail)
+        } else {
+            gtt_free
+        };
+        let combined = vram_free.saturating_add(gtt_usable);
+        if combined > 0 {
+            combined
+        } else {
+            self.vram_bytes
+        }
+    }
+}
+
+fn read_u64_file(path: &Path) -> u64 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Read `(vram_total, vram_used, gtt_total, gtt_used)` in bytes from DRM sysfs.
+pub fn drm_mem_info(render_minor: u32) -> (u64, u64, u64, u64) {
+    let dev_dir = format!("/sys/class/drm/renderD{render_minor}/device");
+    let base = Path::new(&dev_dir);
+    (
+        read_u64_file(&base.join("mem_info_vram_total")),
+        read_u64_file(&base.join("mem_info_vram_used")),
+        read_u64_file(&base.join("mem_info_gtt_total")),
+        read_u64_file(&base.join("mem_info_gtt_used")),
+    )
+}
+
+/// Read Linux `MemAvailable` in bytes from `/proc/meminfo`.
+pub fn system_mem_available() -> u64 {
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb_str) = rest.split_whitespace().next() {
+                if let Ok(kb) = kb_str.parse::<u64>() {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    0
 }
 
 fn parse_kv_file(path: &Path) -> Vec<(String, u64)> {
@@ -118,14 +175,27 @@ pub fn discover_gpus() -> Result<Vec<GpuNodeInfo>, std::io::Error> {
         let simd_per_cu = get_prop(&props, "simd_per_cu").max(1) as u32;
         let drm_render_minor = get_prop(&props, "drm_render_minor") as u32;
 
+        let local_mem_size = get_prop(&props, "local_mem_size");
+        let is_apu = local_mem_size == 0;
+
         // Read primary VRAM bank size (heap_type 1 or 2).
+        // On APUs (`local_mem_size == 0`), KFD's mem_banks often reflects `ttm.pages_limit`
+        // rather than real physical VRAM+GTT; prefer DRM `mem_info_vram_total + mem_info_gtt_total`.
         let mut vram_bytes = 0u64;
-        if let Ok(banks) = fs::read_dir(node_path.join("mem_banks")) {
-            for b in banks.flatten() {
-                let bprops = parse_kv_file(&b.path().join("properties"));
-                let heap = get_prop(&bprops, "heap_type");
-                if heap == 1 || heap == 2 {
-                    vram_bytes += get_prop(&bprops, "size_in_bytes");
+        if is_apu {
+            let (vram_total, _, gtt_total, _) = drm_mem_info(drm_render_minor);
+            if vram_total > 0 || gtt_total > 0 {
+                vram_bytes = vram_total.saturating_add(gtt_total);
+            }
+        }
+        if vram_bytes == 0 {
+            if let Ok(banks) = fs::read_dir(node_path.join("mem_banks")) {
+                for b in banks.flatten() {
+                    let bprops = parse_kv_file(&b.path().join("properties"));
+                    let heap = get_prop(&bprops, "heap_type");
+                    if heap == 1 || heap == 2 {
+                        vram_bytes += get_prop(&bprops, "size_in_bytes");
+                    }
                 }
             }
         }
@@ -146,6 +216,7 @@ pub fn discover_gpus() -> Result<Vec<GpuNodeInfo>, std::io::Error> {
             cwsr_size: get_prop(&props, "cwsr_size") as u32,
             ctl_stack_size: get_prop(&props, "ctl_stack_size") as u32,
             vram_bytes,
+            is_apu,
             pci_domain: get_prop(&props, "domain") as u32,
             pci_location_id: get_prop(&props, "location_id") as u32,
             has_display,

@@ -100,7 +100,8 @@ impl Context {
         &self.gpus
     }
 
-    /// Query live free VRAM in bytes for `index` via `AMDKFD_IOC_AVAILABLE_MEMORY`.
+    /// Query live free GPU memory in bytes for `index` via `AMDKFD_IOC_AVAILABLE_MEMORY`
+    /// (on APUs where KFD returns 0, reports combined DRM VRAM + GTT available memory).
     pub fn available_vram_bytes(&self, index: usize) -> Result<u64, RuntimeError> {
         let info = self.gpus.get(index).ok_or(RuntimeError::NoDevice)?;
         let mut args = KfdIoctlGetAvailableMemoryArgs {
@@ -110,6 +111,9 @@ impl Context {
         };
         kfd_ioctl(self.kfd_fd, AMDKFD_IOC_AVAILABLE_MEMORY, &mut args)
             .map_err(|e| RuntimeError::Os("AMDKFD_IOC_AVAILABLE_MEMORY", e))?;
+        if args.available == 0 && info.is_apu {
+            return Ok(info.available_memory_apu());
+        }
         Ok(args.available)
     }
 
@@ -200,12 +204,14 @@ impl VaAllocator {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum MemKind {
-    /// CPU-mapped coherent GTT (system RAM accessible by GPU).
+    /// CPU-mapped coherent uncached GTT (system RAM accessible by GPU; ideal for rings/staging).
     HostCoherent = 0,
-    /// CPU-mapped public VRAM (Resizable BAR — fast GPU bandwidth + direct host access).
+    /// CPU-mapped public VRAM (Resizable BAR; on APUs spills automatically to GPU-cached GTT).
     VramPublic = 1,
-    /// Device-local VRAM (no CPU mapping).
+    /// Device-local VRAM (no CPU mapping; on APUs spills automatically to GPU-cached GTT).
     VramLocal = 2,
+    /// CPU-mapped GPU L2-cached GTT (shared system RAM at full APU bandwidth).
+    GttCached = 3,
 }
 
 impl MemKind {
@@ -214,6 +220,7 @@ impl MemKind {
             0 => Some(Self::HostCoherent),
             1 => Some(Self::VramPublic),
             2 => Some(Self::VramLocal),
+            3 => Some(Self::GttCached),
             _ => None,
         }
     }
@@ -326,7 +333,11 @@ impl Device {
         if size == 0 {
             return Err(RuntimeError::InvalidArg("buffer size must be > 0"));
         }
-        let (flags, cpu_map) = match kind {
+        let gtt_cached_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let (flags, cpu_map, apu_gtt_fallback) = match kind {
             MemKind::HostCoherent => (
                 KFD_IOC_ALLOC_MEM_FLAGS_GTT
                     | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
@@ -335,6 +346,7 @@ impl Device {
                     | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
                     | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
                 true,
+                false,
             ),
             MemKind::VramPublic => (
                 KFD_IOC_ALLOC_MEM_FLAGS_VRAM
@@ -343,6 +355,7 @@ impl Device {
                     | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
                     | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
                 true,
+                self.info.is_apu,
             ),
             MemKind::VramLocal => (
                 KFD_IOC_ALLOC_MEM_FLAGS_VRAM
@@ -350,9 +363,15 @@ impl Device {
                     | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
                     | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
                 false,
+                self.info.is_apu,
             ),
+            MemKind::GttCached => (gtt_cached_flags, true, false),
         };
-        self.alloc_raw(size, flags, cpu_map, false)
+        match self.alloc_raw(size, flags, cpu_map, false) {
+            Ok(buf) => Ok(buf),
+            Err(_) if apu_gtt_fallback => self.alloc_raw(size, gtt_cached_flags, cpu_map, false),
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn alloc_raw(

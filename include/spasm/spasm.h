@@ -51,9 +51,10 @@ typedef enum spasm_arch {
 
 /* GPU buffer memory placement. */
 typedef enum spasm_mem_kind {
-    SPASM_MEM_HOST_COHERENT = 0, /* CPU-mapped coherent GTT (system RAM) */
-    SPASM_MEM_VRAM_PUBLIC = 1,   /* CPU-mapped public VRAM (Resizable BAR) */
-    SPASM_MEM_VRAM_LOCAL = 2,    /* Device-local VRAM (no CPU mapping) */
+    SPASM_MEM_HOST_COHERENT = 0, /* CPU-mapped coherent uncached GTT (system RAM) */
+    SPASM_MEM_VRAM_PUBLIC = 1,   /* CPU-mapped public VRAM (APUs spill to GPU-cached GTT) */
+    SPASM_MEM_VRAM_LOCAL = 2,    /* Device-local VRAM (APUs spill to GPU-cached GTT) */
+    SPASM_MEM_GTT_CACHED = 3,    /* CPU-mapped GPU L2-cached GTT (shared APU RAM) */
     SPASM_MEM_KIND_FORCE_U32 = 0x7FFFFFFF
 } spasm_mem_kind;
 
