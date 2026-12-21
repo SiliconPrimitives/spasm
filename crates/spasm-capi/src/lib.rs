@@ -2,6 +2,7 @@
 
 #![allow(non_camel_case_types)]
 
+pub mod rdna35;
 pub mod rdna4;
 
 use spasm_isa::{Arch, Builder};

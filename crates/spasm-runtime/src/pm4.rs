@@ -1,4 +1,4 @@
-//! Native GFX12 (RDNA4) PM4 compute queue over `/dev/kfd` (`KFD_IOC_QUEUE_TYPE_COMPUTE`).
+//! Native GFX11.5 (RDNA 3.5) / GFX12 (RDNA4) PM4 compute queue over `/dev/kfd` (`KFD_IOC_QUEUE_TYPE_COMPUTE`).
 //!
 //! Bypasses AQL-to-PM4 MEC firmware translation and coarse `HSA_FENCE_SCOPE_AGENT` GL2 flushes:
 //! inter-op barriers emit `EVENT_WRITE(CS_PARTIAL_FLUSH)` + `ACQUIRE_MEM(GLK|GLV|GL1_INV)`,
@@ -95,6 +95,7 @@ pub struct Pm4Queue {
     last_pgm_va: u64,
     last_rsrc1: u32,
     last_rsrc2: u32,
+    last_rsrc3: u32,
     last_wg: [u16; 3],
     // Backing buffers (must outlive queue_id)
     ring_buf: GpuBuffer,
@@ -139,7 +140,9 @@ impl Pm4Queue {
             | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
             | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
             | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-        let eop_buf = dev.alloc_raw(4096, eop_flags, false, false)?;
+        let eop_buf = dev
+            .alloc_raw(4096, eop_flags, false, false)
+            .or_else(|_| dev.alloc_raw(4096, gtt_flags, false, false))?;
 
         let wave_num = (dev.info.simd_count as usize) * (dev.info.max_waves_per_simd as usize);
         let debug_mem_size = align_up(wave_num * 32, 4096);
@@ -214,6 +217,7 @@ impl Pm4Queue {
             last_pgm_va: 0,
             last_rsrc1: 0,
             last_rsrc2: 0,
+            last_rsrc3: u32::MAX,
             last_wg: [0; 3],
             ring_buf,
             ctrl_buf,
@@ -434,7 +438,6 @@ impl Pm4Queue {
         if !self.init_sent {
             self.emit_set_sh_reg(SH_COMPUTE_START_X, &[0, 0, 0]);
             self.emit_set_sh_reg(SH_COMPUTE_RESOURCE_LIMITS, &[0]);
-            self.emit_set_sh_reg(SH_COMPUTE_PGM_RSRC3, &[0]);
             self.init_sent = true;
         }
 
@@ -470,10 +473,15 @@ impl Pm4Queue {
         let lds_gran = ((total_lds + 511) / 512).min(0x1FF);
         let rsrc1 = kernel.rsrc1();
         let rsrc2 = (kernel.rsrc2() & !(0x1FF << 15)) | (lds_gran << 15);
+        let rsrc3 = kernel.rsrc3();
         if rsrc1 != self.last_rsrc1 || rsrc2 != self.last_rsrc2 {
             self.emit_set_sh_reg(SH_COMPUTE_PGM_RSRC1, &[rsrc1, rsrc2]);
             self.last_rsrc1 = rsrc1;
             self.last_rsrc2 = rsrc2;
+        }
+        if rsrc3 != self.last_rsrc3 {
+            self.emit_set_sh_reg(SH_COMPUTE_PGM_RSRC3, &[rsrc3]);
+            self.last_rsrc3 = rsrc3;
         }
 
         self.emit_set_sh_reg(

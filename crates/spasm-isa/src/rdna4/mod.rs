@@ -249,6 +249,11 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredRdna4, IsaError> {
                 };
                 words.push(placeholder);
             }
+            Op::Rdna35Raw { .. } | Op::Rdna35BranchRaw { .. } => {
+                return Err(IsaError::InvalidInstruction(
+                    "RDNA 3.5 instruction op cannot be lowered for RDNA4 target",
+                ));
+            }
         }
     }
 

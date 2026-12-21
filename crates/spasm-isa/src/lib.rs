@@ -1,4 +1,6 @@
 pub mod asm;
+mod asm_rdna35;
+pub mod rdna35;
 pub mod rdna4;
 
 pub use asm::{assemble, AsmError};
@@ -12,6 +14,10 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Arch {
+    Rdna35Gfx1150 = 110500,
+    Rdna35Gfx1151 = 110501,
+    Rdna35Gfx1152 = 110502,
+    Rdna35Gfx1153 = 110503,
     Rdna4Gfx1200 = 120000,
     Rdna4Gfx1201 = 120001,
 }
@@ -19,10 +25,24 @@ pub enum Arch {
 impl Arch {
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
+            110500 => Some(Self::Rdna35Gfx1150),
+            110501 => Some(Self::Rdna35Gfx1151),
+            110502 => Some(Self::Rdna35Gfx1152),
+            110503 => Some(Self::Rdna35Gfx1153),
             120000 => Some(Self::Rdna4Gfx1200),
             120001 => Some(Self::Rdna4Gfx1201),
             _ => None,
         }
+    }
+
+    pub fn is_rdna35(self) -> bool {
+        matches!(
+            self,
+            Self::Rdna35Gfx1150
+                | Self::Rdna35Gfx1151
+                | Self::Rdna35Gfx1152
+                | Self::Rdna35Gfx1153
+        )
     }
 
     pub fn is_rdna4(self) -> bool {
@@ -151,6 +171,19 @@ pub enum Op {
         sdst: u8,
         label: u32,
     },
+    /// Pre-encoded RDNA 3.5 (GFX11.5) instruction words (1..=4 DWORDs) + highest VGPR count touched (`0..=256`).
+    Rdna35Raw {
+        words: [u32; 4],
+        len: u8,
+        vgpr_count: u16,
+    },
+    /// Generic RDNA 3.5 (GFX11.5) symbolic label branch (`SOPP` or `SOPK` `s_call_b64`).
+    Rdna35BranchRaw {
+        is_sopk: bool,
+        opcode: u8,
+        sdst: u8,
+        label: u32,
+    },
 }
 
 const BYTECODE_MAGIC: [u8; 4] = *b"SPMB";
@@ -173,6 +206,8 @@ const TAG_RDNA4_VGLOBAL: u8 = 0x1C;
 const TAG_RDNA4_VOP3P: u8 = 0x1D;
 const TAG_RDNA4_RAW: u8 = 0x20;
 const TAG_RDNA4_BRANCH_RAW: u8 = 0x21;
+const TAG_RDNA35_RAW: u8 = 0x30;
+const TAG_RDNA35_BRANCH_RAW: u8 = 0x31;
 
 /// Programmatic kernel builder emitting a flat instruction stream into bytecode.
 #[derive(Debug, Clone)]
@@ -263,6 +298,15 @@ impl Builder {
         if !self.arch.is_rdna4() {
             return Err(IsaError::InvalidInstruction(
                 "instruction requires an RDNA4 target",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_rdna35(&self) -> Result<(), IsaError> {
+        if !self.arch.is_rdna35() {
+            return Err(IsaError::InvalidInstruction(
+                "instruction requires an RDNA 3.5 target",
             ));
         }
         Ok(())
@@ -528,6 +572,43 @@ impl Builder {
         Ok(())
     }
 
+    pub fn emit_rdna35_raw(&mut self, words: &[u32], vgpr_count: u16) -> Result<(), IsaError> {
+        self.require_rdna35()?;
+        if words.is_empty() || words.len() > 4 {
+            return Err(IsaError::InvalidInstruction(
+                "raw RDNA 3.5 instruction must be 1..=4 DWORDs",
+            ));
+        }
+        let mut buf = [0u32; 4];
+        buf[..words.len()].copy_from_slice(words);
+        self.ops.push(Op::Rdna35Raw {
+            words: buf,
+            len: words.len() as u8,
+            vgpr_count,
+        });
+        Ok(())
+    }
+
+    pub fn emit_rdna35_branch_raw(
+        &mut self,
+        is_sopk: bool,
+        opcode: u8,
+        sdst: u8,
+        label: u32,
+    ) -> Result<(), IsaError> {
+        self.require_rdna35()?;
+        if label >= self.next_label {
+            return Err(IsaError::InvalidInstruction("unknown branch target label"));
+        }
+        self.ops.push(Op::Rdna35BranchRaw {
+            is_sopk,
+            opcode,
+            sdst,
+            label,
+        });
+        Ok(())
+    }
+
     /// Serialize the instruction stream into flat `spasm` bytecode.
     pub fn finalize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(24 + self.ops.len() * 10);
@@ -718,6 +799,30 @@ impl Builder {
                     label,
                 } => {
                     out.push(TAG_RDNA4_BRANCH_RAW);
+                    out.push(u8::from(is_sopk));
+                    out.push(opcode);
+                    out.push(sdst);
+                    out.extend_from_slice(&label.to_le_bytes());
+                }
+                Op::Rdna35Raw {
+                    words,
+                    len,
+                    vgpr_count,
+                } => {
+                    out.push(TAG_RDNA35_RAW);
+                    out.push(len);
+                    out.extend_from_slice(&vgpr_count.to_le_bytes());
+                    for &w in &words[..(len as usize).min(4)] {
+                        out.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+                Op::Rdna35BranchRaw {
+                    is_sopk,
+                    opcode,
+                    sdst,
+                    label,
+                } => {
+                    out.push(TAG_RDNA35_BRANCH_RAW);
                     out.push(u8::from(is_sopk));
                     out.push(opcode);
                     out.push(sdst);
@@ -1227,6 +1332,36 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
                     label,
                 });
             }
+            TAG_RDNA35_RAW => {
+                let len = read_u8(bytes, &mut pos)?;
+                if len == 0 || len > 4 {
+                    return Err(IsaError::InvalidBytecode(
+                        "invalid raw RDNA 3.5 instruction length",
+                    ));
+                }
+                let vgpr_count = read_u16(bytes, &mut pos)?;
+                let mut words = [0u32; 4];
+                for w in words.iter_mut().take(len as usize) {
+                    *w = read_u32(bytes, &mut pos)?;
+                }
+                ops.push(Op::Rdna35Raw {
+                    words,
+                    len,
+                    vgpr_count,
+                });
+            }
+            TAG_RDNA35_BRANCH_RAW => {
+                let is_sopk = read_u8(bytes, &mut pos)? != 0;
+                let opcode = read_u8(bytes, &mut pos)?;
+                let sdst = read_u8(bytes, &mut pos)?;
+                let label = read_u32(bytes, &mut pos)?;
+                ops.push(Op::Rdna35BranchRaw {
+                    is_sopk,
+                    opcode,
+                    sdst,
+                    label,
+                });
+            }
             _ => return Err(IsaError::InvalidBytecode("unknown instruction tag")),
         }
     }
@@ -1244,10 +1379,85 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
     })
 }
 
+/// Lowered machine code + kernel descriptor resource metadata (architecture-agnostic).
+#[derive(Debug, Clone)]
+pub struct LoweredKernel {
+    pub arch: Arch,
+    pub words: Vec<u32>,
+    pub vgpr_count: u32,
+    pub lds_bytes: u32,
+    pub kernarg_size: u32,
+    pub kernel_flags: u16,
+}
+
+/// Peek the target `Arch` stored in the `spasm` bytecode header without decoding all ops.
+pub fn bytecode_arch(bytes: &[u8]) -> Result<Arch, IsaError> {
+    if bytes.len() < 12 {
+        return Err(IsaError::InvalidBytecode("header too short"));
+    }
+    if bytes[0..4] != BYTECODE_MAGIC {
+        return Err(IsaError::InvalidBytecode("bad magic"));
+    }
+    let arch_raw = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    Arch::from_u32(arch_raw).ok_or(IsaError::UnsupportedArch(arch_raw))
+}
+
+/// Lower `spasm` bytecode for its target architecture (RDNA 3.5 or RDNA4).
+pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredKernel, IsaError> {
+    let arch = bytecode_arch(bytecode)?;
+    if arch.is_rdna35() {
+        let l = rdna35::lower_detailed(bytecode)?;
+        Ok(LoweredKernel {
+            arch,
+            words: l.words,
+            vgpr_count: l.vgpr_count,
+            lds_bytes: l.lds_bytes,
+            kernarg_size: l.kernarg_size,
+            kernel_flags: l.kernel_flags,
+        })
+    } else {
+        let l = rdna4::lower_detailed(bytecode)?;
+        Ok(LoweredKernel {
+            arch,
+            words: l.words,
+            vgpr_count: l.vgpr_count,
+            lds_bytes: l.lds_bytes,
+            kernarg_size: l.kernarg_size,
+            kernel_flags: l.kernel_flags,
+        })
+    }
+}
+
+/// Build a ready-to-load AMDHSA code object blob from lowered machine words for `arch`.
+pub fn build_code_object_for_arch(
+    arch: Arch,
+    words: &[u32],
+    vgpr_count: u32,
+    lds_bytes: u32,
+    kernarg_size: u32,
+    kernel_flags: u16,
+) -> Vec<u8> {
+    if arch.is_rdna35() {
+        rdna35::build_code_object_with_flags(words, vgpr_count, lds_bytes, kernarg_size, kernel_flags)
+    } else {
+        rdna4::build_code_object_with_flags(words, vgpr_count, lds_bytes, kernarg_size, kernel_flags)
+    }
+}
+
+/// Lower `spasm` bytecode to raw machine words + `(vgpr_count, lds_bytes, kernarg_size)`.
+pub fn lower_to_words(bytecode: &[u8]) -> Result<(Vec<u32>, u32, u32, u32), IsaError> {
+    let l = lower_detailed(bytecode)?;
+    Ok((l.words, l.vgpr_count, l.lds_bytes, l.kernarg_size))
+}
+
 /// Disassemble `spasm` bytecode by lowering it to native machine words and decoding via the table.
 pub fn disassemble_bytecode(bytecode: &[u8]) -> Result<String, IsaError> {
-    let (words, _, _, _) = rdna4::lower_to_words(bytecode)?;
-    rdna4::disassemble_to_string(&words, false)
+    let l = lower_detailed(bytecode)?;
+    if l.arch.is_rdna35() {
+        rdna35::disassemble_to_string(&l.words, false)
+    } else {
+        rdna4::disassemble_to_string(&l.words, false)
+    }
 }
 
 #[cfg(test)]

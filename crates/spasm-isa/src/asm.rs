@@ -18,7 +18,7 @@ use crate::rdna4::operand::{
     SGPR_TTMP0, SGPR_VCC_HI, SGPR_VCC_LO, SRC_EXECZ, SRC_PRIVATE_BASE, SRC_PRIVATE_LIMIT, SRC_SCC,
     SRC_SHARED_BASE, SRC_SHARED_LIMIT, SRC_VCCZ,
 };
-use crate::rdna4;
+use crate::asm_rdna35;
 use crate::{Arch, Builder, IsaError};
 use std::collections::HashMap;
 use std::fmt;
@@ -64,13 +64,17 @@ fn strip_comment(line: &str) -> &str {
 
 fn parse_arch_name(name: &str) -> Option<Arch> {
     match name.to_ascii_lowercase().as_str() {
+        "rdna35" | "rdna3.5" | "gfx115" | "gfx1150" => Some(Arch::Rdna35Gfx1150),
+        "gfx1151" => Some(Arch::Rdna35Gfx1151),
+        "gfx1152" => Some(Arch::Rdna35Gfx1152),
+        "gfx1153" => Some(Arch::Rdna35Gfx1153),
         "gfx1200" => Some(Arch::Rdna4Gfx1200),
         "rdna4" | "gfx12" | "gfx1201" => Some(Arch::Rdna4Gfx1201),
         _ => None,
     }
 }
 
-fn parse_i64(s: &str) -> Result<i64, String> {
+pub(crate) fn parse_i64(s: &str) -> Result<i64, String> {
     let s = s.trim();
     if let Some(rest) = s.strip_prefix("-0x").or_else(|| s.strip_prefix("-0X")) {
         i64::from_str_radix(rest, 16)
@@ -90,7 +94,7 @@ fn parse_i64(s: &str) -> Result<i64, String> {
     }
 }
 
-fn parse_u32_lit(s: &str) -> Result<u32, String> {
+pub(crate) fn parse_u32_lit(s: &str) -> Result<u32, String> {
     let s = s.trim();
     if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u32::from_str_radix(rest, 16).map_err(|_| format!("invalid u32 hex '{s}'"))
@@ -111,7 +115,7 @@ fn parse_u32_lit(s: &str) -> Result<u32, String> {
     }
 }
 
-fn reg_count(bits: u16) -> u8 {
+pub(crate) fn reg_count(bits: u16) -> u8 {
     if bits <= 32 {
         1
     } else {
@@ -121,7 +125,7 @@ fn reg_count(bits: u16) -> u8 {
 
 /// Parse a VGPR (`v0`..`v255`), optional `.l`/`.h` True16 suffix, or VGPR range (`v[lo:hi]`).
 /// Returns `(base, count, is_hi)`.
-fn parse_vgpr_full(tok: &str) -> Result<(u8, u8, bool), String> {
+pub(crate) fn parse_vgpr_full(tok: &str) -> Result<(u8, u8, bool), String> {
     let t = tok.trim();
     let (core, is_hi) = if let Some(c) = t.strip_suffix(".h") {
         (c, true)
@@ -157,12 +161,12 @@ fn parse_vgpr_full(tok: &str) -> Result<(u8, u8, bool), String> {
     }
 }
 
-fn parse_vgpr_range(tok: &str) -> Result<(u8, u8), String> {
+pub(crate) fn parse_vgpr_range(tok: &str) -> Result<(u8, u8), String> {
     let (base, cnt, _) = parse_vgpr_full(tok)?;
     Ok((base, cnt))
 }
 
-fn parse_vgpr(tok: &str) -> Result<u8, String> {
+pub(crate) fn parse_vgpr(tok: &str) -> Result<u8, String> {
     let (base, count, _) = parse_vgpr_full(tok)?;
     if count != 1 {
         return Err(format!("expected single VGPR, got range '{tok}'"));
@@ -172,7 +176,7 @@ fn parse_vgpr(tok: &str) -> Result<u8, String> {
 
 /// Parse a VGPR for a True16 32-bit operand (`v0..v127` with `.l`/`.h` -> bit 7).
 /// Returns `(encoded_byte, vgpr_count)`.
-fn parse_vgpr_e32_operand(tok: &str, bits: u16, is_t16: bool) -> Result<(u8, u16), String> {
+pub(crate) fn parse_vgpr_e32_operand(tok: &str, bits: u16, is_t16: bool) -> Result<(u8, u16), String> {
     let (base, cnt, is_hi) = parse_vgpr_full(tok)?;
     let expected = reg_count(bits);
     if cnt != expected && !(expected > 1 && cnt == 1) {
@@ -194,7 +198,7 @@ fn parse_vgpr_e32_operand(tok: &str, bits: u16, is_t16: bool) -> Result<(u8, u16
 }
 
 /// Parse an SGPR / special scalar reg or range (`s[0:1]`, `s4`, `vcc_lo`, `null`, `off`, `ttmp9`, `src_scc`, ...).
-fn parse_scalar_range(tok: &str) -> Result<(u8, u8), String> {
+pub(crate) fn parse_scalar_range(tok: &str) -> Result<(u8, u8), String> {
     let t = tok.trim();
     match t {
         "vcc" | "vcc_lo" => return Ok((SGPR_VCC_LO, 1)),
@@ -263,7 +267,7 @@ fn parse_scalar_range(tok: &str) -> Result<(u8, u8), String> {
     }
 }
 
-fn parse_scalar(tok: &str) -> Result<u8, String> {
+pub(crate) fn parse_scalar(tok: &str) -> Result<u8, String> {
     let (base, count) = parse_scalar_range(tok)?;
     if count != 1 {
         return Err(format!("expected single SGPR, got range '{tok}'"));
@@ -272,7 +276,7 @@ fn parse_scalar(tok: &str) -> Result<u8, String> {
 }
 
 /// Strip optional `-`/`neg(...)` and `|...|`/`abs(...)` wrappers from a source operand token.
-fn strip_src_mods(tok: &str) -> (&str, bool, bool) {
+pub(crate) fn strip_src_mods(tok: &str) -> (&str, bool, bool) {
     let mut s = tok.trim();
     let mut neg = false;
     let mut abs = false;
@@ -302,7 +306,7 @@ fn strip_src_mods(tok: &str) -> (&str, bool, bool) {
 
 /// Parse a 9-bit source operand (VGPR, VGPR range, SGPR, SGPR range, special scalar, or literal).
 /// Returns `(Src, is_hi_t16, vgpr_count)`.
-fn parse_src_full(tok: &str, bits: u16, is_t16_e32: bool) -> Result<(Src, bool, u16), String> {
+pub(crate) fn parse_src_full(tok: &str, bits: u16, is_t16_e32: bool) -> Result<(Src, bool, u16), String> {
     let t = tok.trim();
     if let Ok((v, cnt, is_hi)) = parse_vgpr_full(t) {
         if is_t16_e32 && bits == 16 {
@@ -323,7 +327,7 @@ fn parse_src_full(tok: &str, bits: u16, is_t16_e32: bool) -> Result<(Src, bool, 
     Ok((Src::Literal(lit), false, 0))
 }
 
-fn parse_scalar_src(tok: &str, bits: u16) -> Result<Src, String> {
+pub(crate) fn parse_scalar_src(tok: &str, bits: u16) -> Result<Src, String> {
     let (src, _, _) = parse_src_full(tok, bits, false)?;
     if matches!(src, Src::Vgpr(_)) {
         return Err(format!("scalar operand cannot be VGPR '{tok}'"));
@@ -341,7 +345,7 @@ fn parse_scope(val: &str) -> Result<Scope, String> {
     }
 }
 
-fn parse_bit_list(val: &str, max_len: usize) -> Result<(u8, usize), String> {
+pub(crate) fn parse_bit_list(val: &str, max_len: usize) -> Result<(u8, usize), String> {
     let inner = val
         .trim()
         .strip_prefix('[')
@@ -397,7 +401,7 @@ fn parse_u8_list<const N: usize>(val: &str, max_val: u8) -> Result<[u8; N], Stri
     Ok(out)
 }
 
-fn parse_attr(tok: &str) -> Result<(u8, u8), String> {
+pub(crate) fn parse_attr(tok: &str) -> Result<(u8, u8), String> {
     let t = tok.trim();
     let rest = t
         .strip_prefix("attr")
@@ -421,7 +425,7 @@ fn parse_attr(tok: &str) -> Result<(u8, u8), String> {
     Ok((attr, chan))
 }
 
-fn parse_export_tgt(tok: &str) -> Result<u8, String> {
+pub(crate) fn parse_export_tgt(tok: &str) -> Result<u8, String> {
     let t = tok.trim().to_ascii_lowercase();
     if let Ok(v) = parse_i64(&t) {
         if (0..=63).contains(&v) {
@@ -461,7 +465,7 @@ fn parse_export_tgt(tok: &str) -> Result<u8, String> {
     }
 }
 
-fn parse_hwreg_or_simm16(tok: &str) -> Result<u16, String> {
+pub(crate) fn parse_hwreg_or_simm16(tok: &str) -> Result<u16, String> {
     let t = tok.trim();
     if let Some(inner) = t.strip_prefix("hwreg(").and_then(|s| s.strip_suffix(')')) {
         let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
@@ -541,6 +545,10 @@ fn is_bare_modifier(tok: &str) -> bool {
             | "row_en"
             | "row_mirror"
             | "row_half_mirror"
+            | "glc"
+            | "slc"
+            | "dlc"
+            | "gds"
     )
 }
 
@@ -557,7 +565,7 @@ fn is_kv_modifier(tok: &str) -> Option<(&str, &str)> {
 /// Split positional comma-separated operands from trailing `key:value` and bare flag modifiers,
 /// preserving bracketed lists (`v[0:3]`, `[v4, v5]`, `op_sel:[0,1]`, `quad_perm:[3,2,1,0]`)
 /// and parenthesized expressions (`hwreg(1,0,32)`, `abs(v1)`).
-fn split_operands_and_modifiers<'a>(rest: &'a str) -> (Vec<&'a str>, Vec<(&'a str, &'a str)>) {
+pub(crate) fn split_operands_and_modifiers<'a>(rest: &'a str) -> (Vec<&'a str>, Vec<(&'a str, &'a str)>) {
     let mut positionals = Vec::new();
     let mut modifiers = Vec::new();
     let rest = rest.trim();
@@ -644,19 +652,19 @@ fn split_operands_and_modifiers<'a>(rest: &'a str) -> (Vec<&'a str>, Vec<(&'a st
 }
 
 #[derive(Default)]
-struct ParsedDppMods {
-    has_dpp: bool,
-    is_dpp8: bool,
-    lanes: [u8; 8],
-    dpp_ctrl: u16,
-    row_mask: u8,
-    bank_mask: u8,
-    bound_ctrl: bool,
-    fi: bool,
+pub(crate) struct ParsedDppMods {
+    pub(crate) has_dpp: bool,
+    pub(crate) is_dpp8: bool,
+    pub(crate) lanes: [u8; 8],
+    pub(crate) dpp_ctrl: u16,
+    pub(crate) row_mask: u8,
+    pub(crate) bank_mask: u8,
+    pub(crate) bound_ctrl: bool,
+    pub(crate) fi: bool,
 }
 
 impl ParsedDppMods {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             row_mask: 0xF,
             bank_mask: 0xF,
@@ -664,7 +672,7 @@ impl ParsedDppMods {
         }
     }
 
-    fn try_consume(&mut self, k: &str, v: &str) -> Result<bool, String> {
+    pub(crate) fn try_consume(&mut self, k: &str, v: &str) -> Result<bool, String> {
         match k {
             "dpp8" => {
                 self.has_dpp = true;
@@ -775,7 +783,7 @@ impl ParsedDppMods {
         }
     }
 
-    fn build(
+    pub(crate) fn build(
         &self,
         vsrc0: u8,
         src0_neg: bool,
@@ -815,7 +823,7 @@ fn is_valid_label(s: &str) -> bool {
         && !s.as_bytes()[0].is_ascii_digit()
 }
 
-fn split_mnemonic_and_rest(s: &str) -> (&str, &str) {
+pub(crate) fn split_mnemonic_and_rest(s: &str) -> (&str, &str) {
     match s.find(char::is_whitespace) {
         Some(ws) => (&s[..ws], s[ws..].trim()),
         None => (s, ""),
@@ -1215,6 +1223,12 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
             continue;
         };
 
+        if arch.is_rdna35() {
+            asm_rdna35::assemble_line_rdna35(&mut builder, &label_map, raw)
+                .map_err(|msg| AsmError::new(line_no, msg))?;
+            continue;
+        }
+
         // VOPD dual-issue (`lhs :: rhs`)
         if let Some((lhs, rhs)) = raw.split_once("::") {
             let (enc, vgprs) =
@@ -1251,7 +1265,7 @@ pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, Asm
     }
 
     let bc = builder.finalize();
-    rdna4::lower_to_words(&bc).map_err(|e: IsaError| AsmError::new(0, e.to_string()))?;
+    crate::lower_to_words(&bc).map_err(|e: IsaError| AsmError::new(0, e.to_string()))?;
     Ok(bc)
 }
 
@@ -2572,6 +2586,7 @@ fn emit_full_inst(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rdna4;
 
     #[test]
     fn assemble_disassemble_reassemble_roundtrip() {

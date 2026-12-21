@@ -40,6 +40,10 @@ typedef enum spasm_status {
 /* Target GPU architectures. */
 typedef enum spasm_arch {
     SPASM_ARCH_UNKNOWN = 0,
+    SPASM_ARCH_RDNA35_GFX1150 = 110500,
+    SPASM_ARCH_RDNA35_GFX1151 = 110501,
+    SPASM_ARCH_RDNA35_GFX1152 = 110502,
+    SPASM_ARCH_RDNA35_GFX1153 = 110503,
     SPASM_ARCH_RDNA4_GFX1200 = 120000,
     SPASM_ARCH_RDNA4_GFX1201 = 120001,
     SPASM_ARCH_FORCE_U32 = 0x7FFFFFFF
@@ -112,7 +116,7 @@ void spasm_event_destroy(spasm_event *event);
 spasm_status spasm_event_sync(spasm_event *event, uint32_t timeout_ms);
 spasm_status spasm_event_query(const spasm_event *event, uint32_t *out_complete);
 
-/* Device queues (native GFX12 PM4 or HSA AQL compute queue). */
+/* Device queues (native GFX11.5/GFX12 PM4 or HSA AQL compute queue). */
 spasm_status spasm_queue_create(spasm_device *dev, spasm_queue **out);
 void spasm_queue_destroy(spasm_queue *queue);
 

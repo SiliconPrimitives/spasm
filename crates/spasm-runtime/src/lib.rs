@@ -10,7 +10,7 @@ use crate::aql::{
 };
 use crate::kfd::*;
 use crate::topology::{discover_gpus, GpuNodeInfo};
-use spasm_isa::rdna4;
+use spasm_isa::{rdna4, Arch, IsaError};
 use std::ffi::CString;
 use std::fmt;
 use std::os::raw::{c_int, c_void};
@@ -517,23 +517,38 @@ impl Device {
     }
 
     pub fn load_kernel(self: &Arc<Self>, bytecode: &[u8]) -> Result<Kernel, RuntimeError> {
-        let l = rdna4::lower_detailed(bytecode)?;
-        let code_obj = rdna4::build_code_object_with_flags(
+        let l = spasm_isa::lower_detailed(bytecode)?;
+        if let Some(dev_arch) = Arch::from_u32(self.info.gfx_target_version) {
+            if dev_arch.is_rdna35() != l.arch.is_rdna35() || dev_arch.is_rdna4() != l.arch.is_rdna4() {
+                return Err(RuntimeError::Isa(IsaError::UnsupportedArch(l.arch as u32)));
+            }
+        }
+        let code_obj = spasm_isa::build_code_object_for_arch(
+            l.arch,
             &l.words,
             l.vgpr_count,
             l.lds_bytes,
             l.kernarg_size,
             l.kernel_flags,
         );
-        let flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+        let vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
             | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
             | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
             | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+            | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let rsrc3 = u32::from_le_bytes(code_obj[44..48].try_into().unwrap());
         let rsrc1 = u32::from_le_bytes(code_obj[48..52].try_into().unwrap());
         let rsrc2 = u32::from_le_bytes(code_obj[52..56].try_into().unwrap());
         let wave64 = (l.kernel_flags & rdna4::KERNEL_FLAG_WAVE64) != 0;
-        let buf = self.alloc_raw(code_obj.len(), flags, true, false)?;
+        let buf = self
+            .alloc_raw(code_obj.len(), vram_flags, true, false)
+            .or_else(|_| self.alloc_raw(code_obj.len(), gtt_flags, true, false))?;
         unsafe {
             ptr::copy_nonoverlapping(code_obj.as_ptr(), buf.host_ptr, code_obj.len());
         }
@@ -543,6 +558,7 @@ impl Device {
             lds_bytes: l.lds_bytes,
             rsrc1,
             rsrc2,
+            rsrc3,
             wave64,
         })
     }
@@ -667,6 +683,7 @@ pub struct Kernel {
     lds_bytes: u32,
     rsrc1: u32,
     rsrc2: u32,
+    rsrc3: u32,
     wave64: bool,
 }
 
@@ -689,6 +706,10 @@ impl Kernel {
 
     pub fn rsrc2(&self) -> u32 {
         self.rsrc2
+    }
+
+    pub fn rsrc3(&self) -> u32 {
+        self.rsrc3
     }
 
     pub fn is_wave64(&self) -> bool {
@@ -859,14 +880,16 @@ impl AqlQueue {
             .alloc_raw(KERNARG_RING_SIZE, kernarg_vram_flags, true, false)
             .or_else(|_| dev.alloc_raw(KERNARG_RING_SIZE, gtt_flags, true, false))?;
 
-        // 3. EOP (End-of-Pipe) buffer in VRAM (4 KiB).
+        // 3. EOP (End-of-Pipe) buffer in VRAM (4 KiB), falling back to GTT on APUs if needed.
         let eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
             | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
             | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
             | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
             | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-        let eop_buf = dev.alloc_raw(4096, eop_flags, false, false)?;
+        let eop_buf = dev
+            .alloc_raw(4096, eop_flags, false, false)
+            .or_else(|_| dev.alloc_raw(4096, gtt_flags, false, false))?;
 
         // 4. CWSR (Context Wave Save/Restore) + debug memory area sized from KFD sysfs topology.
         // KFD's kfd_queue_acquire_buffers requires BO size >= cwsr_size + debug_memory_size * num_xcc.

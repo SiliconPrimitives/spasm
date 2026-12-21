@@ -1,6 +1,6 @@
 //! `spasm` command-line assembler and disassembler (zero external dependencies).
 
-use spasm_isa::{assemble, disassemble_bytecode, rdna4, Arch};
+use spasm_isa::{assemble, disassemble_bytecode, lower_detailed, rdna35, rdna4, Arch};
 use std::env;
 use std::fs;
 use std::process;
@@ -10,19 +10,23 @@ fn usage() -> ! {
         "spasm — Silicon Primitives Assembler\n\
          \n\
          Usage:\n\
-           spasm asm <input.spasm> -o <output.spmb> [--arch gfx1201|gfx1200]\n\
+           spasm asm <input.spasm> -o <output.spmb> [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n\
            spasm disasm <input.spmb>\n\
-           spasm check <input.spasm> [--arch gfx1201|gfx1200]\n"
+           spasm check <input.spasm> [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n"
     );
     process::exit(2);
 }
 
 fn parse_arch(s: &str) -> Arch {
     match s.to_ascii_lowercase().as_str() {
+        "rdna35" | "rdna3.5" | "gfx115" | "gfx1150" => Arch::Rdna35Gfx1150,
+        "gfx1151" => Arch::Rdna35Gfx1151,
+        "gfx1152" => Arch::Rdna35Gfx1152,
+        "gfx1153" => Arch::Rdna35Gfx1153,
         "gfx1200" => Arch::Rdna4Gfx1200,
         "rdna4" | "gfx12" | "gfx1201" => Arch::Rdna4Gfx1201,
         _ => {
-            eprintln!("error: unsupported arch '{s}' (expected gfx1200 or gfx1201)");
+            eprintln!("error: unsupported arch '{s}' (expected gfx1150..gfx1153 or gfx1200..gfx1201)");
             process::exit(1);
         }
     }
@@ -101,20 +105,25 @@ fn main() {
                 eprintln!("{input}:{e}");
                 process::exit(1);
             });
-            let (words, vgprs, lds, _) = rdna4::lower_to_words(&bc).unwrap_or_else(|e| {
+            let l = lower_detailed(&bc).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 process::exit(1);
             });
-            let text = rdna4::disassemble_to_string(&words, false).unwrap_or_else(|e| {
+            let text = if l.arch.is_rdna35() {
+                rdna35::disassemble_to_string(&l.words, false)
+            } else {
+                rdna4::disassemble_to_string(&l.words, false)
+            }
+            .unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 process::exit(1);
             });
             println!(
                 "; OK: {} bytes bytecode -> {} bytes machine code ({} VGPRs, {} bytes LDS)",
                 bc.len(),
-                words.len() * 4,
-                vgprs,
-                lds
+                l.words.len() * 4,
+                l.vgpr_count,
+                l.lds_bytes
             );
             print!("{text}");
         }

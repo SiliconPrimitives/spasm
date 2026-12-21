@@ -4,23 +4,23 @@
   <img alt="spasm" src="images/spasm-logo-light.svg">
 </picture>
 
-Silicon Primitives Assembler: a zero-dependency Rust RDNA4 (`gfx1200` / `gfx1201`) GPU assembler, disassembler, Linux `/dev/kfd` user-mode compute runtime, and C ABI.
+Silicon Primitives Assembler: a zero-dependency Rust RDNA 3.5 (`gfx1150`–`gfx1153`) and RDNA4 (`gfx1200` / `gfx1201`) GPU assembler, disassembler, Linux `/dev/kfd` user-mode compute runtime, and C ABI.
 
 No ROCm, HIP, LLVM, Vulkan, or external Rust crate dependencies are required at build or runtime.
 
 ## Workspace Layout
 
-- `crates/spasm-isa` - RDNA4 (`gfx1200`/`gfx1201`) instruction tables, text assembler, disassembler, flat bytecode format, and machine-code lowering (SOP, SMEM, VOP1/2/3/3P/VOPD/VOPC, DPP, VDS, VGLOBAL/VFLAT, WMMA).
-- `crates/spasm-runtime` - Linux `/dev/kfd` topology discovery, GPU memory management (host-coherent GTT, CPU-mapped public VRAM, device-local VRAM), kernel descriptor generation, and user-mode AQL compute queues with deferred doorbells and concurrent dispatch.
-- `crates/spasm-capi` - C11 ABI library (`libspasm.so` and `libspasm.a`) with opaque handles defined in `include/spasm/spasm.h` and programmatic RDNA4 emitters in `include/spasm/rdna4.h`.
+- `crates/spasm-isa` - RDNA 3.5 (`gfx1150`–`gfx1153`) and RDNA4 (`gfx1200`/`gfx1201`) instruction tables, text assembler, disassembler, flat bytecode format, and machine-code lowering (SOP, SMEM, VOP1/2/3/3P/VOPD/VOPC, DPP, DS/VDS, FLAT/GLOBAL/SCRATCH, MUBUF/MTBUF/VBUFFER, MIMG/VIMAGE/VSAMPLE, WMMA).
+- `crates/spasm-runtime` - Linux `/dev/kfd` topology discovery, GPU memory management (host-coherent GTT, CPU-mapped public VRAM, device-local VRAM), kernel descriptor generation, and user-mode PM4 / AQL compute queues + hardware SDMA queues with GPU timeline events.
+- `crates/spasm-capi` - C11 ABI library (`libspasm.so` and `libspasm.a`) with opaque handles defined in `include/spasm/spasm.h` and programmatic emitters in `include/spasm/rdna35.h` and `include/spasm/rdna4.h`.
 - `crates/spasm-cli` - Command-line assembler, disassembler, and verifier (`spasm`).
 - `examples/` - Standalone C and `.spasm` examples (`proof_of_life`, `vector_add`, `gemv_f16`, `run_asm`, `bench_async`).
-- `tools/gen_rdna4_isa.py` - Script used to generate RDNA4 ISA tables from AMD's XML specification.
+- `tools/gen_rdna35_isa.py`, `tools/gen_rdna4_isa.py` - Scripts used to generate RDNA 3.5 and RDNA4 ISA tables from AMD's official XML specifications.
 
 ## Requirements
 
 - Rust toolchain (`cargo`, edition 2021)
-- For GPU execution: Linux with `amdgpu`, RDNA4 hardware (`gfx1200`/`gfx1201`), and read/write access to `/dev/kfd` (usually membership in the `render` or `video` group). The assembler/disassembler and `spasm-isa` tests do not require a GPU.
+- For GPU execution: Linux with `amdgpu`, RDNA 3.5 (`gfx1150`–`gfx1153`) or RDNA4 (`gfx1200`/`gfx1201`) hardware, and read/write access to `/dev/kfd` (usually membership in the `render` or `video` group). The assembler/disassembler and `spasm-isa` tests do not require a GPU.
 
 ## Building
 
@@ -53,7 +53,7 @@ cargo test -p spasm-isa
 
 Supported assembly directives:
 
-- `.arch gfx1200|gfx1201`
+- `.arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201`
 - `.lds <bytes>`
 - `.kernarg <bytes>` (alias: `.kernarg_size`)
 - `.wg_dims 1|2|3`
