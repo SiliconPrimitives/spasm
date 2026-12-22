@@ -226,12 +226,23 @@ impl MemKind {
     }
 }
 
+pub(crate) struct SignalPage {
+    pub(crate) handle: u64,
+    pub(crate) gpu_va: u64,
+    pub(crate) host_ptr: *mut u8,
+    pub(crate) size: usize,
+    pub(crate) registered: bool,
+}
+
+unsafe impl Send for SignalPage {}
+
 /// An open KFD GPU device bound to its `/dev/dri/renderD*` VM.
 pub struct Device {
     ctx: Arc<Context>,
     info: GpuNodeInfo,
     drm_fd: c_int,
     va_alloc: Mutex<VaAllocator>,
+    pub(crate) signal_page: Mutex<Option<SignalPage>>,
 }
 
 impl Device {
@@ -314,6 +325,7 @@ impl Device {
             info,
             drm_fd,
             va_alloc: Mutex::new(VaAllocator::new(ap.gpuvm_base, ap.gpuvm_limit)),
+            signal_page: Mutex::new(None),
         }))
     }
 
@@ -388,9 +400,19 @@ impl Device {
             alloc_size
         };
 
+        // Align large GPUVM allocations to 2 MiB (or 64 KiB) boundaries so
+        // amdgpu can populate 2 MiB huge PTEs / 64 KiB fragments and avoid
+        // 4 KiB GPU TLB thrashing across multi-GiB model weight buffers.
+        let va_align = if reserve_size >= (2 << 20) {
+            2 << 20
+        } else if reserve_size >= (64 << 10) {
+            64 << 10
+        } else {
+            4096
+        };
         let va = {
             let mut va_alloc = self.va_alloc.lock().unwrap();
-            va_alloc.reserve(&self.ctx.va_next, reserve_size, 4096)?
+            va_alloc.reserve(&self.ctx.va_next, reserve_size, va_align)?
         };
 
         // For KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM, KFD allocates a physical BO
@@ -585,6 +607,35 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.signal_page.lock() {
+            if let Some(sp) = guard.take() {
+                let mut gpu_ids = [self.info.gpu_id];
+                let mut unmap_args = KfdIoctlUnmapMemoryFromGpuArgs {
+                    handle: sp.handle,
+                    device_ids_array_ptr: gpu_ids.as_mut_ptr() as u64,
+                    n_devices: 1,
+                    n_success: 0,
+                };
+                let _ = kfd_ioctl(
+                    self.ctx.kfd_fd,
+                    AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU,
+                    &mut unmap_args,
+                );
+                let mut free_args = KfdIoctlFreeMemoryOfGpuArgs { handle: sp.handle };
+                let _ = kfd_ioctl(
+                    self.ctx.kfd_fd,
+                    AMDKFD_IOC_FREE_MEMORY_OF_GPU,
+                    &mut free_args,
+                );
+                unsafe {
+                    if !sp.host_ptr.is_null() {
+                        munmap(sp.host_ptr as *mut c_void, sp.size);
+                    } else {
+                        munmap(sp.gpu_va as *mut c_void, sp.size);
+                    }
+                }
+            }
+        }
         unsafe {
             close(self.drm_fd);
         }
@@ -611,6 +662,22 @@ impl GpuBuffer {
 
     pub fn host_ptr(&self) -> *mut u8 {
         self.host_ptr
+    }
+
+    pub(crate) fn into_signal_page(self) -> SignalPage {
+        let mut md = std::mem::ManuallyDrop::new(self);
+        let sp = SignalPage {
+            handle: md.handle,
+            gpu_va: md.gpu_va,
+            host_ptr: md.host_ptr,
+            size: md.reserve_size,
+            registered: false,
+        };
+        // Drop only the Arc<Device> reference; KFD handle + VA stay owned by Device::signal_page.
+        unsafe {
+            ptr::drop_in_place(&mut md.dev);
+        }
+        sp
     }
 
     pub fn size(&self) -> usize {

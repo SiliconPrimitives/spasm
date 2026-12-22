@@ -64,6 +64,7 @@ const ACQ_GCR_FULL: u32 =
 
 // RELEASE_MEM DW1 & DW2 bits (GFX10/11/12)
 const REL_EVENT_CS_DONE: u32 = 0x2F;
+const REL_EVENT_BOTTOM_OF_PIPE_TS: u32 = 0x28;
 const REL_EVENT_INDEX_EOP: u32 = 5 << 8;
 const REL_GCR_GLM_WB: u32 = 1 << 12;
 const REL_GCR_GLM_INV: u32 = 1 << 13;
@@ -103,6 +104,7 @@ pub struct Pm4Queue {
     // Hardware interrupt signal event for blocking waits after short spin
     sync_event_id: Option<u32>,
     sync_event_trigger: u32,
+    sync_event_slot_va: u64,
     sync_event_age: u64,
     // Backing buffers (must outlive queue_id)
     ring_buf: GpuBuffer,
@@ -208,17 +210,39 @@ impl Pm4Queue {
         }
         let doorbell_ptr = unsafe { (db_map as *const u8).add(db_in_page) as *const AtomicU64 };
 
-        let mut ev_args = KfdIoctlCreateEventArgs {
-            event_type: KFD_IOC_EVENT_SIGNAL,
-            auto_reset: 1,
-            ..Default::default()
-        };
-        let (sync_event_id, sync_event_trigger) =
-            if kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_CREATE_EVENT, &mut ev_args).is_ok() {
-                (Some(ev_args.event_id), ev_args.event_trigger_data)
+        // KFD >= 1.1 requires a process-wide 32 KiB (KFD_SIGNAL_EVENT_LIMIT * 8)
+        // GTT signal page BO handle passed in `event_page_offset` on the first
+        // signal event creation; subsequent creations reuse the same signal page.
+        let (sync_event_id, sync_event_trigger, sync_event_slot_va) = {
+            let mut sp_guard = dev.signal_page.lock().unwrap();
+            if sp_guard.is_none() {
+                if let Ok(ev_buf) = dev.alloc_raw(4096 * 8, gtt_flags, true, false) {
+                    unsafe {
+                        ptr::write_bytes(ev_buf.host_ptr, 0, 4096 * 8);
+                    }
+                    let sp = ev_buf.into_signal_page();
+                    *sp_guard = Some(sp);
+                }
+            }
+            if let Some(sp) = sp_guard.as_mut() {
+                let mut ev_args = KfdIoctlCreateEventArgs {
+                    event_page_offset: if sp.registered { 0 } else { sp.handle },
+                    event_type: KFD_IOC_EVENT_SIGNAL,
+                    auto_reset: 1,
+                    node_id: dev.info.gpu_id,
+                    ..Default::default()
+                };
+                if kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_CREATE_EVENT, &mut ev_args).is_ok() {
+                    sp.registered = true;
+                    let slot_va = sp.gpu_va + (ev_args.event_slot_index as u64) * 8;
+                    (Some(ev_args.event_id), ev_args.event_trigger_data, slot_va)
+                } else {
+                    (None, 0, 0)
+                }
             } else {
-                (None, 0)
-            };
+                (None, 0, 0)
+            }
+        };
 
         Ok(Self {
             dev,
@@ -240,6 +264,7 @@ impl Pm4Queue {
             last_wg: [0; 3],
             sync_event_id,
             sync_event_trigger,
+            sync_event_slot_va,
             sync_event_age: 1,
             ring_buf,
             ctrl_buf,
@@ -300,7 +325,11 @@ impl Pm4Queue {
 
     #[inline]
     fn emit_release_mem(&mut self, fence_va: u64, seq: u64, flush_gl2: bool, int_ctxid: Option<u32>) {
-        let mut dw1 = REL_EVENT_CS_DONE | REL_EVENT_INDEX_EOP | REL_GCR_GLV_INV | REL_GCR_GL1_INV;
+        let mut dw1 = if int_ctxid.is_some() && !flush_gl2 {
+            REL_EVENT_BOTTOM_OF_PIPE_TS | REL_EVENT_INDEX_EOP
+        } else {
+            REL_EVENT_CS_DONE | REL_EVENT_INDEX_EOP | REL_GCR_GLV_INV | REL_GCR_GL1_INV
+        };
         if flush_gl2 {
             dw1 |= REL_GCR_GLM_WB | REL_GCR_GLM_INV | REL_GCR_GL2_INV | REL_GCR_GL2_WB | REL_GCR_SEQ;
         }
@@ -390,8 +419,15 @@ impl Pm4Queue {
         let seq = self.next_fence;
         self.next_fence += 1;
         let fence_va = self.ctrl_buf.gpu_va() + 128;
-        let int_ctxid = self.sync_event_id.map(|_| self.sync_event_trigger);
-        self.emit_release_mem(fence_va, seq, true, int_ctxid);
+        self.emit_release_mem(fence_va, seq, true, None);
+        if self.sync_event_id.is_some() && self.sync_event_slot_va != 0 {
+            self.emit_release_mem(
+                self.sync_event_slot_va,
+                1,
+                false,
+                Some(self.sync_event_trigger),
+            );
+        }
         self.unflushed_dispatches += 1;
         self.flush();
 
