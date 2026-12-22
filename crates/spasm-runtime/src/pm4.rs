@@ -16,6 +16,7 @@ const PM4_RING_SIZE: usize = 1024 * 1024; // 1 MiB PM4 ring (262,144 dwords)
 const PM4_RING_DWORDS: u64 = (PM4_RING_SIZE / 4) as u64;
 const PM4_KERNARG_RING_SIZE: usize = 4 * 1024 * 1024;
 const PM4_DOORBELL_MAP_SIZE: usize = 8192;
+const PM4_INTERNAL_SYNC_TIMEOUT_MS: u32 = 120_000;
 
 // PM4 Type-3 opcodes (GFX10/GFX11/GFX12)
 const PACKET3_NOP_1DW: u32 = 0xFFFF_1000;
@@ -307,7 +308,7 @@ impl Pm4Queue {
 
     pub fn record_event(&mut self, ev: &crate::Event) -> Result<(), RuntimeError> {
         if self.wptr_dwords - self.last_synced_wptr >= PM4_RING_DWORDS - 4096 {
-            self.sync(10_000)?;
+            self.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
         }
         let seq = ev.next_target()?;
         if ev.gpu_id() == self.dev.info.gpu_id {
@@ -317,7 +318,7 @@ impl Pm4Queue {
             self.flush();
             Ok(())
         } else {
-            self.barrier_sync(10_000)?;
+            self.barrier_sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
             ev.signal_host(seq);
             Ok(())
         }
@@ -334,7 +335,7 @@ impl Pm4Queue {
         }
         if ev.gpu_id() == self.dev.info.gpu_id {
             if self.wptr_dwords - self.last_synced_wptr >= PM4_RING_DWORDS - 4096 {
-                self.sync(10_000)?;
+                self.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
             }
             self.emit_wait_reg_mem_ge(ev.gpu_va(), target);
             self.emit_acquire_mem(ACQ_GCR_FULL);
@@ -343,7 +344,7 @@ impl Pm4Queue {
             self.unflushed_dispatches += 1;
             Ok(())
         } else {
-            ev.sync(10_000)
+            ev.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)
         }
     }
 
@@ -374,6 +375,7 @@ impl Pm4Queue {
         loop {
             if fence_atomic.load(Ordering::Acquire) >= seq {
                 self.in_flight = 0;
+                self.kernarg_cursor = 0;
                 self.last_synced_wptr = self.wptr_dwords;
                 let rptr = unsafe { &*(self.ctrl_buf.host_ptr.add(64) as *const AtomicU64) };
                 return Ok(rptr.load(Ordering::Acquire));
@@ -414,10 +416,10 @@ impl Pm4Queue {
         }
 
         if arg_aligned > 0 && self.kernarg_cursor + arg_aligned > PM4_KERNARG_RING_SIZE {
-            self.barrier_sync(10_000)?;
+            self.barrier_sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
             self.kernarg_cursor = 0;
         } else if self.wptr_dwords - self.last_synced_wptr >= PM4_RING_DWORDS - 4096 {
-            self.sync(10_000)?;
+            self.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
         }
 
         let kernarg_va = if !arg_bytes.is_empty() {

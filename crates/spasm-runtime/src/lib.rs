@@ -1072,6 +1072,7 @@ impl AqlQueue {
         self.finish_packet(idx, false);
         let rptr = self.wait_signal(timeout_ms)?;
         self.in_flight = 0;
+        self.kernarg_cursor = 0;
         Ok(rptr)
     }
 
@@ -1117,10 +1118,10 @@ impl AqlQueue {
 
         // Wrap kernarg ring only after full SYSTEM-scope barrier_sync so GPU L2 has no stale lines.
         if arg_aligned > 0 && self.kernarg_cursor + arg_aligned > KERNARG_RING_SIZE {
-            self.barrier_sync(10_000)?;
+            self.barrier_sync(120_000)?;
             self.kernarg_cursor = 0;
         } else if self.in_flight >= AQL_RING_PACKETS - 4 {
-            self.sync(10_000)?;
+            self.sync(120_000)?;
         }
 
         let kernarg_va = if !arg_bytes.is_empty() {
@@ -1264,18 +1265,19 @@ impl AqlQueue {
         self.finish_packet(idx, false);
         let rptr = self.wait_signal(timeout_ms)?;
         self.in_flight = 0;
+        self.kernarg_cursor = 0;
         Ok(rptr)
     }
 
     pub fn record_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
-        self.barrier_sync(10_000)?;
+        self.barrier_sync(120_000)?;
         let seq = ev.next_target()?;
         ev.signal_host(seq);
         Ok(())
     }
 
     pub fn wait_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
-        ev.sync(10_000)
+        ev.sync(120_000)
     }
 }
 
@@ -1330,7 +1332,7 @@ impl Event {
     pub(crate) fn next_target(&self) -> Result<u32, RuntimeError> {
         let cur = self.target_seq.load(Ordering::Acquire);
         if cur == u32::MAX {
-            self.sync(10_000)?;
+            self.sync(120_000)?;
             self.fence_atomic().store(0, Ordering::Release);
             self.target_seq.store(1, Ordering::Release);
             return Ok(1);
@@ -1599,11 +1601,11 @@ impl SdmaQueue {
             if target > 0 && !ev.is_complete() {
                 if ev.gpu_id() == self.dev.info.gpu_id {
                     if self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 64 {
-                        self.flush_and_sync_internal(10_000)?;
+                        self.flush_and_sync_internal(120_000)?;
                     }
                     self.emit_poll_mem_ge(ev.gpu_va(), target);
                 } else {
-                    ev.sync(10_000)?;
+                    ev.sync(120_000)?;
                 }
             }
         }
@@ -1611,7 +1613,7 @@ impl SdmaQueue {
         let mut done = 0usize;
         while done < size {
             if self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 64 {
-                self.flush_and_sync_internal(10_000)?;
+                self.flush_and_sync_internal(120_000)?;
             }
             let chunk = (size - done).min(SDMA_MAX_COPY_BYTES);
             let s_va = src_va + done as u64;
@@ -1628,7 +1630,7 @@ impl SdmaQueue {
         }
 
         if self.next_seq == u32::MAX || self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 32 {
-            self.flush_and_sync_internal(10_000)?;
+            self.flush_and_sync_internal(120_000)?;
         }
 
         let seq = self.next_seq;
@@ -1643,7 +1645,7 @@ impl SdmaQueue {
                 self.emit_fence_packet(ev.gpu_va(), ev_seq);
             } else {
                 self.ring_doorbell();
-                self.sync(10_000)?;
+                self.sync(120_000)?;
                 ev.signal_host(ev_seq);
                 return Ok(());
             }
