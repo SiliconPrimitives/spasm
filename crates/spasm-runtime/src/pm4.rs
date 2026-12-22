@@ -72,7 +72,9 @@ const REL_GCR_GL1_INV: u32 = 1 << 15;
 const REL_GCR_GL2_INV: u32 = 1 << 20;
 const REL_GCR_GL2_WB: u32 = 1 << 21;
 const REL_GCR_SEQ: u32 = 1 << 22;
+const REL_INT_SEL_SEND_DATA_AFTER_WRITE_CONFIRM: u32 = 2 << 24;
 const REL_DATA_SEL_IMM64: u32 = 2 << 29;
+const PM4_SPIN_BEFORE_WAIT_US: u64 = 50;
 
 #[inline]
 const fn packet3(op: u32, payload_dwords: u32) -> u32 {
@@ -98,6 +100,10 @@ pub struct Pm4Queue {
     last_rsrc2: u32,
     last_rsrc3: u32,
     last_wg: [u16; 3],
+    // Hardware interrupt signal event for blocking waits after short spin
+    sync_event_id: Option<u32>,
+    sync_event_trigger: u32,
+    sync_event_age: u64,
     // Backing buffers (must outlive queue_id)
     ring_buf: GpuBuffer,
     ctrl_buf: GpuBuffer, // [0..8] wptr (dwords), [64..72] rptr (dwords), [128..136] fence u64
@@ -202,6 +208,18 @@ impl Pm4Queue {
         }
         let doorbell_ptr = unsafe { (db_map as *const u8).add(db_in_page) as *const AtomicU64 };
 
+        let mut ev_args = KfdIoctlCreateEventArgs {
+            event_type: KFD_IOC_EVENT_SIGNAL,
+            auto_reset: 1,
+            ..Default::default()
+        };
+        let (sync_event_id, sync_event_trigger) =
+            if kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_CREATE_EVENT, &mut ev_args).is_ok() {
+                (Some(ev_args.event_id), ev_args.event_trigger_data)
+            } else {
+                (None, 0)
+            };
+
         Ok(Self {
             dev,
             queue_id: qargs.queue_id,
@@ -220,6 +238,9 @@ impl Pm4Queue {
             last_rsrc2: 0,
             last_rsrc3: u32::MAX,
             last_wg: [0; 3],
+            sync_event_id,
+            sync_event_trigger,
+            sync_event_age: 1,
             ring_buf,
             ctrl_buf,
             kernarg_buf,
@@ -278,20 +299,24 @@ impl Pm4Queue {
     }
 
     #[inline]
-    fn emit_release_mem(&mut self, fence_va: u64, seq: u64, flush_gl2: bool) {
+    fn emit_release_mem(&mut self, fence_va: u64, seq: u64, flush_gl2: bool, int_ctxid: Option<u32>) {
         let mut dw1 = REL_EVENT_CS_DONE | REL_EVENT_INDEX_EOP | REL_GCR_GLV_INV | REL_GCR_GL1_INV;
         if flush_gl2 {
             dw1 |= REL_GCR_GLM_WB | REL_GCR_GLM_INV | REL_GCR_GL2_INV | REL_GCR_GL2_WB | REL_GCR_SEQ;
         }
+        let mut dw2 = REL_DATA_SEL_IMM64;
+        if int_ctxid.is_some() {
+            dw2 |= REL_INT_SEL_SEND_DATA_AFTER_WRITE_CONFIRM;
+        }
         self.ensure_contiguous(8);
         self.write_dw(packet3(PACKET3_RELEASE_MEM, 7));
         self.write_dw(dw1);
-        self.write_dw(REL_DATA_SEL_IMM64);
+        self.write_dw(dw2);
         self.write_dw(fence_va as u32);
         self.write_dw((fence_va >> 32) as u32);
         self.write_dw(seq as u32);
         self.write_dw((seq >> 32) as u32);
-        self.write_dw(0);
+        self.write_dw(int_ctxid.unwrap_or(0));
     }
 
     #[inline]
@@ -312,7 +337,7 @@ impl Pm4Queue {
         }
         let seq = ev.next_target()?;
         if ev.gpu_id() == self.dev.info.gpu_id {
-            self.emit_release_mem(ev.gpu_va(), seq as u64, true);
+            self.emit_release_mem(ev.gpu_va(), seq as u64, true, None);
             self.in_flight += 1;
             self.unflushed_dispatches += 1;
             self.flush();
@@ -365,13 +390,18 @@ impl Pm4Queue {
         let seq = self.next_fence;
         self.next_fence += 1;
         let fence_va = self.ctrl_buf.gpu_va() + 128;
-        self.emit_release_mem(fence_va, seq, true);
+        let int_ctxid = self.sync_event_id.map(|_| self.sync_event_trigger);
+        self.emit_release_mem(fence_va, seq, true, int_ctxid);
         self.unflushed_dispatches += 1;
         self.flush();
 
         let fence_atomic = unsafe { &*(self.ctrl_buf.host_ptr.add(128) as *const AtomicU64) };
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms as u64);
+        let spin_until = start + Duration::from_micros(PM4_SPIN_BEFORE_WAIT_US);
         let mut spins: u32 = 0;
+
+        // Fast path: short user-space spin for tiny micro-dispatches (~50 us).
         loop {
             if fence_atomic.load(Ordering::Acquire) >= seq {
                 self.in_flight = 0;
@@ -381,12 +411,70 @@ impl Pm4Queue {
                 return Ok(rptr.load(Ordering::Acquire));
             }
             spins = spins.wrapping_add(1);
-            if (spins & 255) == 0 && Instant::now() >= deadline {
+            if (spins & 63) == 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RuntimeError::Timeout(
+                        "GPU did not complete PM4 packet before timeout",
+                    ));
+                }
+                if now >= spin_until {
+                    break;
+                }
+            }
+            std::hint::spin_loop();
+        }
+
+        // Blocking path: sleep on KFD hardware interrupt event (0% CPU usage).
+        let mut wait_failed = false;
+        loop {
+            if fence_atomic.load(Ordering::Acquire) >= seq {
+                self.in_flight = 0;
+                self.kernarg_cursor = 0;
+                self.last_synced_wptr = self.wptr_dwords;
+                let rptr = unsafe { &*(self.ctrl_buf.host_ptr.add(64) as *const AtomicU64) };
+                return Ok(rptr.load(Ordering::Acquire));
+            }
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(RuntimeError::Timeout(
                     "GPU did not complete PM4 packet before timeout",
                 ));
             }
-            std::hint::spin_loop();
+            if let (Some(ev_id), false) = (self.sync_event_id, wait_failed) {
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 1000) as u32;
+                let mut ev_data = KfdEventData {
+                    last_event_age: self.sync_event_age,
+                    event_id: ev_id,
+                    ..Default::default()
+                };
+                let mut wargs = KfdIoctlWaitEventsArgs {
+                    events_ptr: (&mut ev_data as *mut KfdEventData) as u64,
+                    num_events: 1,
+                    wait_for_all: 1,
+                    timeout: rem_ms,
+                    wait_result: 0,
+                };
+                match kfd_ioctl(self.dev.ctx.kfd_fd, AMDKFD_IOC_WAIT_EVENTS, &mut wargs) {
+                    Ok(()) => {
+                        if ev_data.last_event_age != 0 {
+                            self.sync_event_age = ev_data.last_event_age;
+                        }
+                        if wargs.wait_result == KFD_IOC_WAIT_RESULT_FAIL {
+                            wait_failed = true;
+                        }
+                    }
+                    Err(e) if e == 4 /* EINTR */ => continue,
+                    Err(_) => {
+                        wait_failed = true;
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_micros(100));
+            }
         }
     }
 
@@ -534,6 +622,13 @@ impl Drop for Pm4Queue {
             pad: 0,
         };
         let _ = kfd_ioctl(self.dev.ctx.kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &mut dargs);
+        if let Some(ev_id) = self.sync_event_id.take() {
+            let mut ev_dargs = KfdIoctlDestroyEventArgs {
+                event_id: ev_id,
+                pad: 0,
+            };
+            let _ = kfd_ioctl(self.dev.ctx.kfd_fd, AMDKFD_IOC_DESTROY_EVENT, &mut ev_dargs);
+        }
         unsafe {
             munmap(self.doorbell_map, PM4_DOORBELL_MAP_SIZE);
         }

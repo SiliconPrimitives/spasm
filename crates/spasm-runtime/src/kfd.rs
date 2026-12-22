@@ -221,10 +221,63 @@ pub struct KfdIoctlGetAvailableMemoryArgs {
 }
 const _: () = assert!(size_of::<KfdIoctlGetAvailableMemoryArgs>() == 16);
 
+// Event types & wait results
+pub const KFD_IOC_EVENT_SIGNAL: u32 = 0;
+pub const KFD_IOC_WAIT_RESULT_COMPLETE: u32 = 0;
+pub const KFD_IOC_WAIT_RESULT_TIMEOUT: u32 = 1;
+pub const KFD_IOC_WAIT_RESULT_FAIL: u32 = 2;
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KfdIoctlCreateEventArgs {
+    pub event_page_offset: u64,
+    pub event_trigger_data: u32,
+    pub event_type: u32,
+    pub auto_reset: u32,
+    pub node_id: u32,
+    pub event_id: u32,
+    pub event_slot_index: u32,
+}
+const _: () = assert!(size_of::<KfdIoctlCreateEventArgs>() == 32);
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KfdIoctlDestroyEventArgs {
+    pub event_id: u32,
+    pub pad: u32,
+}
+const _: () = assert!(size_of::<KfdIoctlDestroyEventArgs>() == 8);
+
+/// Matches `struct kfd_event_data` (48 bytes) for `KFD_IOC_EVENT_SIGNAL`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KfdEventData {
+    pub last_event_age: u64,
+    pub _union_pad: [u64; 3],
+    pub kfd_event_data_ext: u64,
+    pub event_id: u32,
+    pub pad: u32,
+}
+const _: () = assert!(size_of::<KfdEventData>() == 48);
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KfdIoctlWaitEventsArgs {
+    pub events_ptr: u64,
+    pub num_events: u32,
+    pub wait_for_all: u32,
+    pub timeout: u32,
+    pub wait_result: u32,
+}
+const _: () = assert!(size_of::<KfdIoctlWaitEventsArgs>() == 24);
+
 pub const AMDKFD_IOC_GET_VERSION: c_ulong = kfd_ior::<KfdIoctlGetVersionArgs>(0x01);
 pub const AMDKFD_IOC_CREATE_QUEUE: c_ulong = kfd_iowr::<KfdIoctlCreateQueueArgs>(0x02);
 pub const AMDKFD_IOC_DESTROY_QUEUE: c_ulong = kfd_iowr::<KfdIoctlDestroyQueueArgs>(0x03);
 pub const AMDKFD_IOC_SET_MEMORY_POLICY: c_ulong = kfd_iow::<KfdIoctlSetMemoryPolicyArgs>(0x04);
+pub const AMDKFD_IOC_CREATE_EVENT: c_ulong = kfd_iowr::<KfdIoctlCreateEventArgs>(0x08);
+pub const AMDKFD_IOC_DESTROY_EVENT: c_ulong = kfd_iow::<KfdIoctlDestroyEventArgs>(0x09);
+pub const AMDKFD_IOC_WAIT_EVENTS: c_ulong = kfd_iowr::<KfdIoctlWaitEventsArgs>(0x0C);
 pub const AMDKFD_IOC_GET_PROCESS_APERTURES_NEW: c_ulong =
     kfd_iowr::<KfdIoctlGetProcessAperturesNewArgs>(0x14);
 pub const AMDKFD_IOC_ACQUIRE_VM: c_ulong = kfd_iow::<KfdIoctlAcquireVmArgs>(0x15);

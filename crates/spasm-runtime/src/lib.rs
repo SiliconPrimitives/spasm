@@ -1027,15 +1027,36 @@ impl AqlQueue {
 
     fn wait_signal(&self, timeout_ms: u32) -> Result<u64, RuntimeError> {
         let sig = unsafe { &*(self.ctrl_buf.host_ptr.add(128) as *const AmdSignal) };
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms as u64);
+        let spin_until = start + Duration::from_micros(50);
+        let mut spins: u32 = 0;
+        let mut sleeping = false;
         loop {
             if sig.value.load(Ordering::Acquire) == 0 {
                 return Ok(self.rptr().load(Ordering::Acquire));
             }
-            if Instant::now() >= deadline {
-                return Err(RuntimeError::Timeout(
-                    "GPU did not complete AQL packet before timeout",
-                ));
+            if sleeping {
+                if Instant::now() >= deadline {
+                    return Err(RuntimeError::Timeout(
+                        "GPU did not complete AQL packet before timeout",
+                    ));
+                }
+                std::thread::sleep(Duration::from_micros(100));
+                continue;
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 63) == 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RuntimeError::Timeout(
+                        "GPU did not complete AQL packet before timeout",
+                    ));
+                }
+                if now >= spin_until {
+                    sleeping = true;
+                    continue;
+                }
             }
             std::hint::spin_loop();
         }
@@ -1359,17 +1380,36 @@ impl Event {
             return Ok(());
         }
         let f = self.fence_atomic();
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms as u64);
+        let spin_until = start + Duration::from_micros(50);
         let mut spins: u32 = 0;
+        let mut sleeping = false;
         loop {
             if f.load(Ordering::Acquire) >= t {
                 return Ok(());
             }
+            if sleeping {
+                if Instant::now() >= deadline {
+                    return Err(RuntimeError::Timeout(
+                        "GPU event did not complete before timeout",
+                    ));
+                }
+                std::thread::sleep(Duration::from_micros(100));
+                continue;
+            }
             spins = spins.wrapping_add(1);
-            if (spins & 255) == 0 && Instant::now() >= deadline {
-                return Err(RuntimeError::Timeout(
-                    "GPU event did not complete before timeout",
-                ));
+            if (spins & 63) == 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RuntimeError::Timeout(
+                        "GPU event did not complete before timeout",
+                    ));
+                }
+                if now >= spin_until {
+                    sleeping = true;
+                    continue;
+                }
             }
             std::hint::spin_loop();
         }
@@ -1551,16 +1591,33 @@ impl SdmaQueue {
             return Ok(());
         }
         let fence_atomic = unsafe { &*(self.ctrl_buf.host_ptr.add(128) as *const AtomicU32) };
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms as u64);
+        let spin_until = start + Duration::from_micros(50);
         let mut spins: u32 = 0;
+        let mut sleeping = false;
         loop {
             if fence_atomic.load(Ordering::Acquire) >= target {
                 self.last_synced_wptr = self.wptr_dwords;
                 return Ok(());
             }
+            if sleeping {
+                if Instant::now() >= deadline {
+                    return Err(RuntimeError::Timeout("GPU did not complete SDMA copy before timeout"));
+                }
+                std::thread::sleep(Duration::from_micros(100));
+                continue;
+            }
             spins = spins.wrapping_add(1);
-            if (spins & 255) == 0 && Instant::now() >= deadline {
-                return Err(RuntimeError::Timeout("GPU did not complete SDMA copy before timeout"));
+            if (spins & 63) == 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RuntimeError::Timeout("GPU did not complete SDMA copy before timeout"));
+                }
+                if now >= spin_until {
+                    sleeping = true;
+                    continue;
+                }
             }
             std::hint::spin_loop();
         }
