@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 const PM4_RING_SIZE: usize = 1024 * 1024; // 1 MiB PM4 ring (262,144 dwords)
 const PM4_RING_DWORDS: u64 = (PM4_RING_SIZE / 4) as u64;
+const PM4_MAX_CMDBUF_DWORDS: usize = (PM4_RING_DWORDS as usize) / 2 - 4096;
+const PM4_MAX_CMDBUF_KERNARG: usize = 2 * 1024 * 1024;
 const PM4_KERNARG_RING_SIZE: usize = 4 * 1024 * 1024;
 const PM4_DOORBELL_MAP_SIZE: usize = 8192;
 const PM4_INTERNAL_SYNC_TIMEOUT_MS: u32 = 120_000;
@@ -82,6 +84,167 @@ const fn packet3(op: u32, payload_dwords: u32) -> u32 {
     (3u32 << 30) | (((payload_dwords - 1) & 0x3FFF) << 16) | ((op & 0xFF) << 8)
 }
 
+struct Pm4Capture {
+    dwords: Vec<u32>,
+    kernarg_bytes: Vec<u8>,
+    kernarg_patches: Vec<(usize, u64)>,
+    dispatch_count: u32,
+    last_pgm_va: u64,
+    last_rsrc1: u32,
+    last_rsrc2: u32,
+    last_rsrc3: u32,
+    last_wg: [u16; 3],
+    aborted: bool,
+}
+
+impl Pm4Capture {
+    fn new() -> Self {
+        let mut cap = Self {
+            dwords: Vec::with_capacity(4096),
+            kernarg_bytes: Vec::with_capacity(16384),
+            kernarg_patches: Vec::with_capacity(256),
+            dispatch_count: 0,
+            last_pgm_va: 0,
+            last_rsrc1: 0,
+            last_rsrc2: 0,
+            last_rsrc3: u32::MAX,
+            last_wg: [0; 3],
+            aborted: false,
+        };
+        cap.emit_set_sh_reg(SH_COMPUTE_START_X, &[0, 0, 0]);
+        cap.emit_set_sh_reg(SH_COMPUTE_RESOURCE_LIMITS, &[0]);
+        cap.emit_acquire_mem(ACQ_GCR_FULL);
+        cap
+    }
+
+    #[inline]
+    fn emit_set_sh_reg(&mut self, reg_off: u32, vals: &[u32]) {
+        self.dwords.push(packet3(PACKET3_SET_SH_REG, 1 + vals.len() as u32));
+        self.dwords.push(reg_off);
+        self.dwords.extend_from_slice(vals);
+    }
+
+    #[inline]
+    fn emit_cs_partial_flush(&mut self) {
+        self.dwords.push(packet3(PACKET3_EVENT_WRITE, 1));
+        self.dwords.push(EVENT_CS_PARTIAL_FLUSH);
+    }
+
+    #[inline]
+    fn emit_acquire_mem(&mut self, gcr_cntl: u32) {
+        self.dwords.push(packet3(PACKET3_ACQUIRE_MEM, 7));
+        self.dwords.push(0);
+        self.dwords.push(0xFFFF_FFFF);
+        self.dwords.push(0x00FF_FFFF);
+        self.dwords.push(0);
+        self.dwords.push(0);
+        self.dwords.push(0x0000_000A);
+        self.dwords.push(gcr_cntl);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_dispatch(
+        &mut self,
+        kernel: &Kernel,
+        grid: [u32; 3],
+        workgroup: [u16; 3],
+        dynamic_lds_bytes: u32,
+        arg_bytes: &[u8],
+        barrier: bool,
+    ) {
+        if self.aborted {
+            return;
+        }
+        if self.dispatch_count > 0 && barrier {
+            self.emit_cs_partial_flush();
+            self.emit_acquire_mem(ACQ_GCR_INTER_OP);
+        }
+
+        let wg_x = (workgroup[0] as u32).max(1);
+        let wg_y = (workgroup[1] as u32).max(1);
+        let wg_z = (workgroup[2] as u32).max(1);
+        if workgroup != self.last_wg {
+            self.emit_set_sh_reg(SH_COMPUTE_NUM_THREAD_X, &[wg_x, wg_y, wg_z]);
+            self.last_wg = workgroup;
+        }
+
+        let pgm_va = kernel.code_entry_va();
+        if pgm_va != self.last_pgm_va {
+            self.emit_set_sh_reg(
+                SH_COMPUTE_PGM_LO,
+                &[(pgm_va >> 8) as u32, (pgm_va >> 40) as u32],
+            );
+            self.last_pgm_va = pgm_va;
+        }
+
+        let total_lds = kernel.lds_bytes().saturating_add(dynamic_lds_bytes);
+        let lds_gran = ((total_lds + 511) / 512).min(0x1FF);
+        let rsrc1 = kernel.rsrc1();
+        let rsrc2 = (kernel.rsrc2() & !(0x1FF << 15)) | (lds_gran << 15);
+        let rsrc3 = kernel.rsrc3();
+        if rsrc1 != self.last_rsrc1 || rsrc2 != self.last_rsrc2 {
+            self.emit_set_sh_reg(SH_COMPUTE_PGM_RSRC1, &[rsrc1, rsrc2]);
+            self.last_rsrc1 = rsrc1;
+            self.last_rsrc2 = rsrc2;
+        }
+        if rsrc3 != self.last_rsrc3 {
+            self.emit_set_sh_reg(SH_COMPUTE_PGM_RSRC3, &[rsrc3]);
+            self.last_rsrc3 = rsrc3;
+        }
+
+        if !arg_bytes.is_empty() {
+            let off = self.kernarg_bytes.len();
+            let aligned = align_up(arg_bytes.len(), 128);
+            if off + aligned > PM4_MAX_CMDBUF_KERNARG {
+                self.aborted = true;
+                return;
+            }
+            self.kernarg_bytes.extend_from_slice(arg_bytes);
+            self.kernarg_bytes.resize(off + aligned, 0);
+            let patch_dw_idx = self.dwords.len() + 2;
+            self.emit_set_sh_reg(SH_COMPUTE_USER_DATA_0, &[0, 0]);
+            self.kernarg_patches.push((patch_dw_idx, off as u64));
+        } else {
+            self.emit_set_sh_reg(SH_COMPUTE_USER_DATA_0, &[0, 0]);
+        }
+
+        let dim_x = grid[0].div_ceil(wg_x).max(1);
+        let dim_y = grid[1].div_ceil(wg_y).max(1);
+        let dim_z = grid[2].div_ceil(wg_z).max(1);
+        let mut init = DISPATCH_COMPUTE_SHADER_EN | DISPATCH_FORCE_START_AT_000;
+        if !kernel.is_wave64() {
+            init |= DISPATCH_CS_W32_EN;
+        }
+        self.dwords.push(packet3(PACKET3_DISPATCH_DIRECT, 4));
+        self.dwords.push(dim_x);
+        self.dwords.push(dim_y);
+        self.dwords.push(dim_z);
+        self.dwords.push(init);
+
+        if self.dwords.len() > PM4_MAX_CMDBUF_DWORDS {
+            self.aborted = true;
+            return;
+        }
+        self.dispatch_count += 1;
+    }
+}
+
+/// Immutable, self-contained PM4 command buffer + persistent GPU kernarg buffer for fast replay.
+pub struct Pm4CmdBuf {
+    gpu_id: u32,
+    dwords: Vec<u32>,
+    dispatch_count: u32,
+    _kernarg_buf: Option<GpuBuffer>,
+}
+
+unsafe impl Send for Pm4CmdBuf {}
+
+impl Pm4CmdBuf {
+    pub fn dispatch_count(&self) -> u32 {
+        self.dispatch_count
+    }
+}
+
 pub struct Pm4Queue {
     dev: Arc<crate::Device>,
     queue_id: u32,
@@ -101,6 +264,8 @@ pub struct Pm4Queue {
     last_rsrc2: u32,
     last_rsrc3: u32,
     last_wg: [u16; 3],
+    // Optional active PM4 tee-capture state
+    capture: Option<Pm4Capture>,
     // Hardware interrupt signal event for blocking waits after short spin
     sync_event_id: Option<u32>,
     sync_event_trigger: u32,
@@ -262,6 +427,7 @@ impl Pm4Queue {
             last_rsrc2: 0,
             last_rsrc3: u32::MAX,
             last_wg: [0; 3],
+            capture: None,
             sync_event_id,
             sync_event_trigger,
             sync_event_slot_va,
@@ -361,6 +527,9 @@ impl Pm4Queue {
     }
 
     pub fn record_event(&mut self, ev: &crate::Event) -> Result<(), RuntimeError> {
+        if let Some(cap) = self.capture.as_mut() {
+            cap.aborted = true;
+        }
         if self.wptr_dwords - self.last_synced_wptr >= PM4_RING_DWORDS - 4096 {
             self.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
         }
@@ -379,6 +548,9 @@ impl Pm4Queue {
     }
 
     pub fn wait_event(&mut self, ev: &crate::Event) -> Result<(), RuntimeError> {
+        if let Some(cap) = self.capture.as_mut() {
+            cap.aborted = true;
+        }
         let target = ev.target();
         if target == 0 {
             return Ok(());
@@ -416,6 +588,9 @@ impl Pm4Queue {
     }
 
     pub fn barrier_sync(&mut self, timeout_ms: u32) -> Result<u64, RuntimeError> {
+        if let Some(cap) = self.capture.as_mut() {
+            cap.aborted = true;
+        }
         let seq = self.next_fence;
         self.next_fence += 1;
         let fence_va = self.ctrl_buf.gpu_va() + 128;
@@ -631,9 +806,124 @@ impl Pm4Queue {
 
         self.in_flight += 1;
         self.unflushed_dispatches += 1;
+        if let Some(cap) = self.capture.as_mut() {
+            cap.record_dispatch(kernel, grid, workgroup, dynamic_lds_bytes, arg_bytes, barrier);
+        }
         if !defer_doorbell || self.unflushed_dispatches >= 64 {
             self.flush();
         }
+        Ok(())
+    }
+
+    pub fn capture_begin(&mut self) -> Result<(), RuntimeError> {
+        self.capture = Some(Pm4Capture::new());
+        Ok(())
+    }
+
+    pub fn capture_end(&mut self) -> Result<Option<Pm4CmdBuf>, RuntimeError> {
+        let Some(mut cap) = self.capture.take() else {
+            return Ok(None);
+        };
+        if cap.aborted || cap.dispatch_count == 0 {
+            return Ok(None);
+        }
+        let kernarg_buf = if !cap.kernarg_bytes.is_empty() {
+            let alloc_size = align_up(cap.kernarg_bytes.len(), 4096);
+            let kernarg_vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+                | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+                | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+            let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+                | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+                | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+                | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
+                | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+            let buf = self
+                .dev
+                .alloc_raw(alloc_size, kernarg_vram_flags, true, false)
+                .or_else(|_| self.dev.alloc_raw(alloc_size, gtt_flags, true, false))?;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    cap.kernarg_bytes.as_ptr(),
+                    buf.host_ptr,
+                    cap.kernarg_bytes.len(),
+                );
+            }
+            let base_va = buf.gpu_va();
+            for &(dw_idx, off) in &cap.kernarg_patches {
+                let va = base_va + off;
+                cap.dwords[dw_idx] = va as u32;
+                cap.dwords[dw_idx + 1] = (va >> 32) as u32;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        Ok(Some(Pm4CmdBuf {
+            gpu_id: self.dev.info.gpu_id,
+            dwords: cap.dwords,
+            dispatch_count: cap.dispatch_count,
+            _kernarg_buf: kernarg_buf,
+        }))
+    }
+
+    pub fn replay(&mut self, cmdbuf: &Pm4CmdBuf) -> Result<(), RuntimeError> {
+        if cmdbuf.gpu_id != self.dev.info.gpu_id {
+            return Err(RuntimeError::InvalidArg("cmdbuf belongs to a different GPU"));
+        }
+        if let Some(cap) = self.capture.as_mut() {
+            cap.aborted = true;
+        }
+        let n_dw = cmdbuf.dwords.len() as u64;
+        if n_dw == 0 || n_dw > PM4_MAX_CMDBUF_DWORDS as u64 {
+            return Err(RuntimeError::InvalidArg("cmdbuf size out of range"));
+        }
+        let extra_dw = 16u64;
+        let rem = PM4_RING_DWORDS - (self.wptr_dwords % PM4_RING_DWORDS);
+        let pad_dw = if rem < n_dw + extra_dw { rem } else { 0 };
+        if self.wptr_dwords - self.last_synced_wptr + pad_dw + n_dw + extra_dw >= PM4_RING_DWORDS - 4096 {
+            self.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
+        }
+        let rem = PM4_RING_DWORDS - (self.wptr_dwords % PM4_RING_DWORDS);
+        if rem < n_dw + extra_dw {
+            if self.wptr_dwords - self.last_synced_wptr + rem + n_dw + extra_dw >= PM4_RING_DWORDS - 4096 {
+                self.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
+            }
+            let rem2 = PM4_RING_DWORDS - (self.wptr_dwords % PM4_RING_DWORDS);
+            if rem2 < n_dw + extra_dw {
+                let slot = (self.wptr_dwords % PM4_RING_DWORDS) as usize;
+                unsafe {
+                    let dst = (self.ring_buf.host_ptr as *mut u32).add(slot);
+                    for i in 0..(rem2 as usize) {
+                        ptr::write_volatile(dst.add(i), PACKET3_NOP_1DW);
+                    }
+                }
+                self.wptr_dwords += rem2;
+            }
+        }
+        if self.in_flight > 0 {
+            self.emit_cs_partial_flush();
+        }
+        let slot = (self.wptr_dwords % PM4_RING_DWORDS) as usize;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                cmdbuf.dwords.as_ptr(),
+                (self.ring_buf.host_ptr as *mut u32).add(slot),
+                cmdbuf.dwords.len(),
+            );
+        }
+        self.wptr_dwords += n_dw;
+        self.in_flight += cmdbuf.dispatch_count as u64;
+        self.unflushed_dispatches += cmdbuf.dispatch_count as u64;
+        self.init_sent = true;
+        self.need_full_acquire = false;
+        self.last_pgm_va = 0;
+        self.last_rsrc1 = 0;
+        self.last_rsrc2 = 0;
+        self.last_rsrc3 = u32::MAX;
+        self.last_wg = [0; 3];
+        self.flush();
         Ok(())
     }
 

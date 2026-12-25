@@ -29,6 +29,11 @@
         spasm_queue_flush;
         spasm_queue_record_event;
         spasm_queue_wait_event;
+        spasm_queue_capture_begin;
+        spasm_queue_capture_end;
+        spasm_queue_replay;
+        spasm_cmdbuf_dispatch_count;
+        spasm_cmdbuf_destroy;
         spasm_buffer_alloc;
         spasm_buffer_alloc_ex;
         spasm_buffer_free;

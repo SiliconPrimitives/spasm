@@ -3,6 +3,8 @@ pub mod kfd;
 pub mod pm4;
 pub mod topology;
 
+pub use pm4::Pm4CmdBuf as CmdBuf;
+
 use crate::aql::{
     aql_header, aql_header_scopes, AmdSignal, HsaBarrierAndPacket, HsaKernelDispatchPacket,
     AMD_SIGNAL_KIND_USER, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_SYSTEM,
@@ -897,6 +899,27 @@ impl Queue {
         match self {
             Self::Aql(q) => q.dispatch_sync(kernel, grid, workgroup, kernarg, timeout_ms),
             Self::Pm4(q) => q.dispatch_sync(kernel, grid, workgroup, kernarg, timeout_ms),
+        }
+    }
+
+    pub fn capture_begin(&mut self) -> Result<(), RuntimeError> {
+        match self {
+            Self::Aql(_) => Err(RuntimeError::InvalidArg("capture requires PM4 queue")),
+            Self::Pm4(q) => q.capture_begin(),
+        }
+    }
+
+    pub fn capture_end(&mut self) -> Result<Option<CmdBuf>, RuntimeError> {
+        match self {
+            Self::Aql(_) => Ok(None),
+            Self::Pm4(q) => q.capture_end(),
+        }
+    }
+
+    pub fn replay(&mut self, cmdbuf: &CmdBuf) -> Result<(), RuntimeError> {
+        match self {
+            Self::Aql(_) => Err(RuntimeError::InvalidArg("replay requires PM4 queue")),
+            Self::Pm4(q) => q.replay(cmdbuf),
         }
     }
 }

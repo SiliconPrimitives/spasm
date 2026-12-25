@@ -17,6 +17,7 @@ extern "C" {
 typedef struct spasm_ctx spasm_ctx;
 typedef struct spasm_device spasm_device;
 typedef struct spasm_queue spasm_queue;
+typedef struct spasm_cmdbuf spasm_cmdbuf;
 typedef struct spasm_event spasm_event;
 typedef struct spasm_buffer spasm_buffer;
 typedef struct spasm_builder spasm_builder;
@@ -131,6 +132,13 @@ spasm_status spasm_queue_flush(spasm_queue *queue);
 /* Record / wait on a GPU timeline event on `queue` (GPU-side on PM4, no host stall). */
 spasm_status spasm_queue_record_event(spasm_queue *queue, spasm_event *event);
 spasm_status spasm_queue_wait_event(spasm_queue *queue, spasm_event *event);
+
+/* PM4 command-buffer tee-capture & single-doorbell replay (no-op/unsupported on AQL). */
+spasm_status spasm_queue_capture_begin(spasm_queue *queue);
+spasm_status spasm_queue_capture_end(spasm_queue *queue, spasm_cmdbuf **out);
+spasm_status spasm_queue_replay(spasm_queue *queue, const spasm_cmdbuf *cmdbuf);
+uint32_t spasm_cmdbuf_dispatch_count(const spasm_cmdbuf *cmdbuf);
+void spasm_cmdbuf_destroy(spasm_cmdbuf *cmdbuf);
 
 /* GPU memory buffer (host-coherent GTT, public VRAM, or device-local VRAM). */
 spasm_status spasm_buffer_alloc(spasm_device *dev, size_t size,
