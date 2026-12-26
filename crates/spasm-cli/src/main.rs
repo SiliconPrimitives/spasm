@@ -1,8 +1,12 @@
 //! `spasm` command-line assembler and disassembler (zero external dependencies).
 
-use spasm_isa::{assemble, disassemble_bytecode, lower_detailed, rdna35, rdna4, Arch};
+use spasm_isa::{
+    assemble_with_includes, disassemble_bytecode, lower_detailed, preprocess_with_includes,
+    rdna35, rdna4, Arch,
+};
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process;
 
 fn usage() -> ! {
@@ -10,11 +14,38 @@ fn usage() -> ! {
         "spasm — Silicon Primitives Assembler\n\
          \n\
          Usage:\n\
-           spasm asm <input.spasm> -o <output.spmb> [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n\
+           spasm asm <input.spasm> -o <output.spmb> [-I <dir>...] [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n\
            spasm disasm <input.spmb>\n\
-           spasm check <input.spasm> [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n"
+           spasm check <input.spasm> [-I <dir>...] [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n\
+           spasm preprocess <input.spasm> [-I <dir>...]\n"
     );
     process::exit(2);
+}
+
+fn make_fs_resolver(input: &str, include_dirs: &[PathBuf]) -> impl FnMut(&str) -> Result<String, String> {
+    let base_dir = Path::new(input)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dirs: Vec<PathBuf> = std::iter::once(base_dir)
+        .chain(include_dirs.iter().cloned())
+        .collect();
+    move |rel: &str| {
+        for dir in &dirs {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return fs::read_to_string(&candidate)
+                    .map_err(|e| format!("failed to read '{}': {e}", candidate.display()));
+            }
+        }
+        Err(format!(
+            "file '{rel}' not found in search paths: {}",
+            dirs.iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
 }
 
 fn parse_arch(s: &str) -> Arch {
@@ -43,12 +74,17 @@ fn main() {
             let input = &args[2];
             let mut output: Option<String> = None;
             let mut arch: Option<Arch> = None;
+            let mut inc_dirs: Vec<PathBuf> = Vec::new();
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
                     "-o" | "--output" => {
                         i += 1;
                         output = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                    }
+                    "-I" | "--include" => {
+                        i += 1;
+                        inc_dirs.push(PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage())));
                     }
                     "--arch" => {
                         i += 1;
@@ -69,15 +105,44 @@ fn main() {
                 eprintln!("error: failed to read '{input}': {e}");
                 process::exit(1);
             });
-            let bc = assemble(&src, arch).unwrap_or_else(|e| {
-                eprintln!("{input}:{e}");
-                process::exit(1);
-            });
+            let bc = assemble_with_includes(&src, arch, make_fs_resolver(input, &inc_dirs))
+                .unwrap_or_else(|e| {
+                    eprintln!("{input}:{e}");
+                    process::exit(1);
+                });
             fs::write(&out_path, &bc).unwrap_or_else(|e| {
                 eprintln!("error: failed to write '{out_path}': {e}");
                 process::exit(1);
             });
             eprintln!("assembled {input} -> {out_path} ({} bytes bytecode)", bc.len());
+        }
+        "preprocess" => {
+            let input = &args[2];
+            let mut inc_dirs: Vec<PathBuf> = Vec::new();
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-I" | "--include" => {
+                        i += 1;
+                        inc_dirs.push(PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage())));
+                    }
+                    other => {
+                        eprintln!("error: unexpected argument '{other}'");
+                        usage();
+                    }
+                }
+                i += 1;
+            }
+            let src = fs::read_to_string(input).unwrap_or_else(|e| {
+                eprintln!("error: failed to read '{input}': {e}");
+                process::exit(1);
+            });
+            let expanded = preprocess_with_includes(&src, make_fs_resolver(input, &inc_dirs))
+                .unwrap_or_else(|e| {
+                    eprintln!("{input}:{e}");
+                    process::exit(1);
+                });
+            print!("{expanded}");
         }
         "disasm" => {
             let input = &args[2];
@@ -94,17 +159,34 @@ fn main() {
         "check" => {
             let input = &args[2];
             let mut arch: Option<Arch> = None;
-            if args.len() >= 5 && args[3] == "--arch" {
-                arch = Some(parse_arch(&args[4]));
+            let mut inc_dirs: Vec<PathBuf> = Vec::new();
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-I" | "--include" => {
+                        i += 1;
+                        inc_dirs.push(PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage())));
+                    }
+                    "--arch" => {
+                        i += 1;
+                        arch = Some(parse_arch(args.get(i).map(String::as_str).unwrap_or("")));
+                    }
+                    other => {
+                        eprintln!("error: unexpected argument '{other}'");
+                        usage();
+                    }
+                }
+                i += 1;
             }
             let src = fs::read_to_string(input).unwrap_or_else(|e| {
                 eprintln!("error: failed to read '{input}': {e}");
                 process::exit(1);
             });
-            let bc = assemble(&src, arch).unwrap_or_else(|e| {
-                eprintln!("{input}:{e}");
-                process::exit(1);
-            });
+            let bc = assemble_with_includes(&src, arch, make_fs_resolver(input, &inc_dirs))
+                .unwrap_or_else(|e| {
+                    eprintln!("{input}:{e}");
+                    process::exit(1);
+                });
             let l = lower_detailed(&bc).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 process::exit(1);

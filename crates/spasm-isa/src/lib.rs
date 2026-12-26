@@ -1,9 +1,11 @@
 pub mod asm;
 mod asm_rdna35;
+pub mod preprocess;
 pub mod rdna35;
 pub mod rdna4;
 
-pub use asm::{assemble, AsmError};
+pub use asm::{assemble, assemble_with_includes, AsmError};
+pub use preprocess::{preprocess, preprocess_with_includes};
 pub use rdna4::{
     Scope, SmemOp, Sop1Op, Sop2Op, SopcOp, SoppOp, Src, VdsOp, VglobalOp, Vop1Op, Vop2Op, Vop3Op,
     Vop3pOp, VopcOp, WmmaOp,

@@ -30,7 +30,7 @@ pub struct AsmError {
 }
 
 impl AsmError {
-    fn new(line: usize, msg: impl Into<String>) -> Self {
+    pub(crate) fn new(line: usize, msg: impl Into<String>) -> Self {
         Self {
             line,
             message: msg.into(),
@@ -1077,9 +1077,34 @@ fn choose_encoding<'a>(
 
 /// Assemble `spasm` text source into flat `spasm` bytecode.
 ///
+/// Supports macro-assembler directives (`.equ`, `.set`, `.macro`, `.rept`, `.for`, `.irp`, `.if`,
+/// `$(expr)`). Use [`assemble_with_includes`] to resolve `.include "path"` directives.
+///
 /// If `.arch <name>` appears in the source, it selects the target architecture; otherwise
 /// `default_arch` is used.
 pub fn assemble(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, AsmError> {
+    let mut no_inc = |path: &str| -> Result<String, String> {
+        Err(format!(
+            "cannot resolve .include \"{path}\": no include resolver registered"
+        ))
+    };
+    assemble_with_includes(source, default_arch, &mut no_inc)
+}
+
+/// Assemble `spasm` text source with a custom `.include` resolver callback.
+pub fn assemble_with_includes<F>(
+    source: &str,
+    default_arch: Option<Arch>,
+    mut resolver: F,
+) -> Result<Vec<u8>, AsmError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let expanded = crate::preprocess::preprocess_cow(source, &mut resolver)?;
+    assemble_expanded(&expanded, default_arch)
+}
+
+fn assemble_expanded(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, AsmError> {
     struct ParsedLine<'a> {
         line_no: usize,
         label: Option<&'a str>,

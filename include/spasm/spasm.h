@@ -174,6 +174,21 @@ void spasm_bytecode_destroy(spasm_bytecode *bc);
 const uint8_t *spasm_bytecode_data(const spasm_bytecode *bc);
 size_t spasm_bytecode_size(const spasm_bytecode *bc);
 
+/* Optional callback for resolving `.include "path"` directives from memory or disk.
+ * Return 0 on success and set `*out_src` and `*out_len` (0 means NUL-terminated).
+ * Return non-zero if the requested path cannot be found.
+ */
+typedef int (*spasm_include_fn)(const char *path, const char **out_src,
+                                size_t *out_len, void *user_data);
+
+/* Preprocess macro-assembler directives (`.include`, `.macro`, `.for`, `.rept`,
+ * `.irp`, `.equ`/`.set`, `.if`, `$(expr)`) into expanded assembly text.
+ * `include_fn` may be NULL if no `.include` directives are used.
+ */
+spasm_status spasm_preprocess(spasm_ctx *ctx, const char *source,
+                              size_t source_len, spasm_include_fn include_fn,
+                              void *user_data, spasm_text **out);
+
 /* Assemble text source into flat bytecode.
  * `default_arch` may be SPASM_ARCH_UNKNOWN if `.arch` is specified in source.
  * `source_len` may be 0 to treat `source` as a NUL-terminated C string.
@@ -181,6 +196,14 @@ size_t spasm_bytecode_size(const spasm_bytecode *bc);
 spasm_status spasm_assemble(spasm_ctx *ctx, spasm_arch default_arch,
                             const char *source, size_t source_len,
                             spasm_bytecode **out);
+
+/* Assemble text source with an optional `.include` resolver callback. */
+spasm_status spasm_assemble_with_includes(spasm_ctx *ctx,
+                                          spasm_arch default_arch,
+                                          const char *source, size_t source_len,
+                                          spasm_include_fn include_fn,
+                                          void *user_data,
+                                          spasm_bytecode **out);
 
 /* Disassemble bytecode into native architecture assembly text. */
 spasm_status spasm_bytecode_disassemble(spasm_ctx *ctx, const uint8_t *bytecode,

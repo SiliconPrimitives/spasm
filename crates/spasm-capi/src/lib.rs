@@ -1141,17 +1141,116 @@ pub unsafe extern "C" fn spasm_bytecode_size(bc: *const spasm_bytecode) -> usize
     (*bc).size
 }
 
+pub type spasm_include_fn = Option<
+    unsafe extern "C" fn(
+        path: *const c_char,
+        out_src: *mut *const c_char,
+        out_len: *mut usize,
+        user_data: *mut c_void,
+    ) -> std::ffi::c_int,
+>;
+
+unsafe fn c_source_to_str<'a>(source: *const c_char, source_len: usize) -> Result<&'a str, &'static str> {
+    if source_len == 0 {
+        std::ffi::CStr::from_ptr(source)
+            .to_str()
+            .map_err(|_| "source is not valid UTF-8")
+    } else {
+        let bytes = std::slice::from_raw_parts(source as *const u8, source_len);
+        std::str::from_utf8(bytes).map_err(|_| "source is not valid UTF-8")
+    }
+}
+
+unsafe fn resolve_c_include(
+    include_fn: spasm_include_fn,
+    user_data: *mut c_void,
+    path: &str,
+) -> Result<String, String> {
+    let Some(cb) = include_fn else {
+        return Err(format!(
+            "cannot resolve .include \"{path}\": no include resolver registered"
+        ));
+    };
+    let c_path = std::ffi::CString::new(path)
+        .map_err(|_| format!("invalid NUL byte in include path '{path}'"))?;
+    let mut out_src: *const c_char = ptr::null();
+    let mut out_len: usize = 0;
+    let rc = cb(c_path.as_ptr(), &mut out_src, &mut out_len, user_data);
+    if rc != 0 || out_src.is_null() {
+        return Err(format!("include '{path}' not found (callback rc={rc})"));
+    }
+    let s = c_source_to_str(out_src, out_len)
+        .map_err(|e| format!("include '{path}': {e}"))?;
+    Ok(s.to_owned())
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn spasm_assemble(
+pub unsafe extern "C" fn spasm_preprocess(
+    ctx: *mut spasm_ctx,
+    source: *const c_char,
+    source_len: usize,
+    include_fn: spasm_include_fn,
+    user_data: *mut c_void,
+    out: *mut *mut spasm_text,
+) -> spasm_status {
+    ffi_guard(|| {
+        if ctx.is_null() || source.is_null() || out.is_null() {
+            set_last_error("NULL pointer passed to spasm_preprocess");
+            return SPASM_ERR_INVALID_ARG;
+        }
+        let src_str = match c_source_to_str(source, source_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return SPASM_ERR_INVALID_ARG;
+            }
+        };
+        let text = match spasm_isa::preprocess_with_includes(src_str, |p| {
+            resolve_c_include(include_fn, user_data, p)
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return SPASM_ERR_INVALID_ARG;
+            }
+        };
+        let mut nul_bytes = text.into_bytes();
+        nul_bytes.push(0);
+        let host_alloc = (*ctx).alloc;
+        let (data, len_with_nul) = match host_alloc.alloc_bytes(&nul_bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match host_alloc.alloc_val(spasm_text {
+            data,
+            len_with_nul,
+            alloc: host_alloc,
+        }) {
+            Ok(ptr) => {
+                *out = ptr;
+                SPASM_OK
+            }
+            Err(code) => {
+                host_alloc.free_bytes(data, len_with_nul);
+                code
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_assemble_with_includes(
     ctx: *mut spasm_ctx,
     default_arch: spasm_arch,
     source: *const c_char,
     source_len: usize,
+    include_fn: spasm_include_fn,
+    user_data: *mut c_void,
     out: *mut *mut spasm_bytecode,
 ) -> spasm_status {
     ffi_guard(|| {
         if ctx.is_null() || source.is_null() || out.is_null() {
-            set_last_error("NULL pointer passed to spasm_assemble");
+            set_last_error("NULL pointer passed to spasm_assemble_with_includes");
             return SPASM_ERR_INVALID_ARG;
         }
         let default = if default_arch.0 == 0 {
@@ -1163,25 +1262,16 @@ pub unsafe extern "C" fn spasm_assemble(
             };
             Some(a)
         };
-        let src_str = if source_len == 0 {
-            match std::ffi::CStr::from_ptr(source).to_str() {
-                Ok(s) => s,
-                Err(_) => {
-                    set_last_error("source is not valid UTF-8");
-                    return SPASM_ERR_INVALID_ARG;
-                }
-            }
-        } else {
-            let bytes = std::slice::from_raw_parts(source as *const u8, source_len);
-            match std::str::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    set_last_error("source is not valid UTF-8");
-                    return SPASM_ERR_INVALID_ARG;
-                }
+        let src_str = match c_source_to_str(source, source_len) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return SPASM_ERR_INVALID_ARG;
             }
         };
-        let bytes = match spasm_isa::assemble(src_str, default) {
+        let bytes = match spasm_isa::assemble_with_includes(src_str, default, |p| {
+            resolve_c_include(include_fn, user_data, p)
+        }) {
             Ok(b) => b,
             Err(e) => {
                 set_last_error(e.to_string());
@@ -1208,6 +1298,17 @@ pub unsafe extern "C" fn spasm_assemble(
             }
         }
     })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spasm_assemble(
+    ctx: *mut spasm_ctx,
+    default_arch: spasm_arch,
+    source: *const c_char,
+    source_len: usize,
+    out: *mut *mut spasm_bytecode,
+) -> spasm_status {
+    spasm_assemble_with_includes(ctx, default_arch, source, source_len, None, ptr::null_mut(), out)
 }
 
 #[no_mangle]
