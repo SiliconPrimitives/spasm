@@ -1,11 +1,15 @@
 pub mod asm;
 mod asm_rdna35;
+pub mod pack;
 pub mod preprocess;
 pub mod rdna35;
 pub mod rdna4;
 
-pub use asm::{assemble, assemble_with_includes, AsmError, SourceLoc};
-pub use preprocess::{preprocess, preprocess_with_includes};
+pub use asm::{assemble, assemble_with_includes, assemble_with_options, AsmError, SourceLoc};
+pub use pack::{build_effective_defines, Pack, PackCodec, PackError};
+pub use preprocess::{
+    parse_defines, preprocess, preprocess_with_includes, preprocess_with_options,
+};
 pub use rdna4::{
     Scope, SmemOp, Sop1Op, Sop2Op, SopcOp, SoppOp, Src, VdsOp, VglobalOp, Vop1Op, Vop2Op, Vop3Op,
     Vop3pOp, VopcOp, WmmaOp,
@@ -35,6 +39,85 @@ impl Arch {
             120001 => Some(Self::Rdna4Gfx1201),
             _ => None,
         }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rdna35" | "rdna3.5" | "gfx115" | "gfx1150" => Some(Self::Rdna35Gfx1150),
+            "gfx1151" => Some(Self::Rdna35Gfx1151),
+            "gfx1152" => Some(Self::Rdna35Gfx1152),
+            "gfx1153" => Some(Self::Rdna35Gfx1153),
+            "gfx1200" => Some(Self::Rdna4Gfx1200),
+            "rdna4" | "gfx12" | "gfx1201" => Some(Self::Rdna4Gfx1201),
+            _ => None,
+        }
+    }
+
+    pub fn vendor(self) -> &'static str {
+        match self {
+            Self::Rdna35Gfx1150
+            | Self::Rdna35Gfx1151
+            | Self::Rdna35Gfx1152
+            | Self::Rdna35Gfx1153
+            | Self::Rdna4Gfx1200
+            | Self::Rdna4Gfx1201 => "amd",
+        }
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::Rdna35Gfx1150
+            | Self::Rdna35Gfx1151
+            | Self::Rdna35Gfx1152
+            | Self::Rdna35Gfx1153
+            | Self::Rdna4Gfx1200
+            | Self::Rdna4Gfx1201 => "rdna",
+        }
+    }
+
+    pub fn uarch(self) -> &'static str {
+        match self {
+            Self::Rdna35Gfx1150
+            | Self::Rdna35Gfx1151
+            | Self::Rdna35Gfx1152
+            | Self::Rdna35Gfx1153 => "rdna35",
+            Self::Rdna4Gfx1200 | Self::Rdna4Gfx1201 => "rdna4",
+        }
+    }
+
+    pub fn model(self) -> &'static str {
+        match self {
+            Self::Rdna35Gfx1150 => "gfx1150",
+            Self::Rdna35Gfx1151 => "gfx1151",
+            Self::Rdna35Gfx1152 => "gfx1152",
+            Self::Rdna35Gfx1153 => "gfx1153",
+            Self::Rdna4Gfx1200 => "gfx1200",
+            Self::Rdna4Gfx1201 => "gfx1201",
+        }
+    }
+
+    pub fn target_chain(self) -> &'static [&'static str] {
+        match self {
+            Self::Rdna35Gfx1150 => &["amd/rdna/rdna35/gfx1150", "amd/rdna/rdna35", "amd/rdna", "common"],
+            Self::Rdna35Gfx1151 => &["amd/rdna/rdna35/gfx1151", "amd/rdna/rdna35", "amd/rdna", "common"],
+            Self::Rdna35Gfx1152 => &["amd/rdna/rdna35/gfx1152", "amd/rdna/rdna35", "amd/rdna", "common"],
+            Self::Rdna35Gfx1153 => &["amd/rdna/rdna35/gfx1153", "amd/rdna/rdna35", "amd/rdna", "common"],
+            Self::Rdna4Gfx1200 => &["amd/rdna/rdna4/gfx1200", "amd/rdna/rdna4", "amd/rdna", "common"],
+            Self::Rdna4Gfx1201 => &["amd/rdna/rdna4/gfx1201", "amd/rdna/rdna4", "amd/rdna", "common"],
+        }
+    }
+
+    pub fn target_chain_str(self) -> String {
+        self.target_chain().join(":")
+    }
+
+    pub fn default_defines(self) -> [(&'static str, &'static str); 4] {
+        [
+            ("SPASM_VENDOR", self.vendor()),
+            ("SPASM_FAMILY", self.family()),
+            ("SPASM_UARCH", self.uarch()),
+            ("SPASM_MODEL", self.model()),
+        ]
     }
 
     pub fn is_rdna35(self) -> bool {

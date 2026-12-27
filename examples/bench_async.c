@@ -60,8 +60,8 @@ int main(void) {
 
     int32_t dev_idx = -1;
     for (uint32_t i = 0; i < spasm_ctx_device_count(ctx); i++) {
-        uint32_t has_disp = 1;
-        CHECK(spasm_ctx_device_has_display(ctx, i, &has_disp));
+        uint64_t has_disp = 1;
+        CHECK(spasm_ctx_device_get_u64(ctx, i, SPASM_PROP_HAS_DISPLAY, &has_disp));
         if (!has_disp) {
             dev_idx = (int32_t)i;
             break;
@@ -75,11 +75,12 @@ int main(void) {
 
     char pci_id[32] = {0};
     uint64_t total_vram = 0, avail_vram = 0;
-    CHECK(spasm_ctx_device_pci_bus_id(ctx, (uint32_t)dev_idx, pci_id,
-                                      sizeof(pci_id)));
-    CHECK(spasm_ctx_device_vram_bytes(ctx, (uint32_t)dev_idx, &total_vram));
-    CHECK(spasm_ctx_device_available_vram_bytes(ctx, (uint32_t)dev_idx,
-                                                &avail_vram));
+    CHECK(spasm_ctx_device_get_str(ctx, (uint32_t)dev_idx, SPASM_PROP_PCI_BUS_ID,
+                                   pci_id, sizeof(pci_id)));
+    CHECK(spasm_ctx_device_get_u64(ctx, (uint32_t)dev_idx, SPASM_PROP_VRAM_BYTES,
+                                   &total_vram));
+    CHECK(spasm_ctx_device_get_u64(ctx, (uint32_t)dev_idx, SPASM_PROP_AVAIL_VRAM_BYTES,
+                                   &avail_vram));
     printf("Secondary GPU [%d] PCI=%s VRAM=%.2f/%.2f GiB available\n", dev_idx,
            pci_id, (double)avail_vram / (1024.0 * 1024.0 * 1024.0),
            (double)total_vram / (1024.0 * 1024.0 * 1024.0));
@@ -87,20 +88,20 @@ int main(void) {
     spasm_device *dev = NULL;
     CHECK(spasm_device_open(ctx, (uint32_t)dev_idx, &dev));
     spasm_queue *queue = NULL;
-    CHECK(spasm_queue_create(dev, &queue));
+    CHECK(spasm_queue_create(dev, SPASM_QUEUE_COMPUTE, &queue));
 
     spasm_bytecode *bc = NULL;
-    CHECK(spasm_assemble(ctx, SPASM_ARCH_UNKNOWN, VECADD_SRC, 0, &bc));
+    CHECK(spasm_assemble(ctx, NULL, VECADD_SRC, 0, NULL, NULL, &bc));
     spasm_kernel *kernel = NULL;
     CHECK(spasm_kernel_load(dev, spasm_bytecode_data(bc),
                             spasm_bytecode_size(bc), &kernel));
 
-    /* Allocate in public VRAM (Resizable BAR)! */
+    /* Allocate in device-visible VRAM (Resizable BAR)! */
     const uint32_t N = 4096;
     const size_t BYTES = N * sizeof(float);
     spasm_buffer *buf_a = NULL, *buf_acc = NULL;
-    CHECK(spasm_buffer_alloc_ex(dev, BYTES, SPASM_MEM_VRAM_PUBLIC, &buf_a));
-    CHECK(spasm_buffer_alloc_ex(dev, BYTES, SPASM_MEM_VRAM_PUBLIC, &buf_acc));
+    CHECK(spasm_buffer_alloc(dev, BYTES, SPASM_MEM_DEVICE_VISIBLE, &buf_a));
+    CHECK(spasm_buffer_alloc(dev, BYTES, SPASM_MEM_DEVICE_VISIBLE, &buf_acc));
 
     float host_a[4096];
     float host_out[4096];
@@ -119,8 +120,8 @@ int main(void) {
     };
 
     /* Warmup 1 dispatch */
-    CHECK(spasm_queue_dispatch(queue, kernel, N, 1, 1, 64, 1, 1, 0, &args,
-                               sizeof(args)));
+    CHECK(spasm_queue_dispatch(queue, kernel, N / 64, 1, 1, 64, 1, 1, 0, &args,
+                               sizeof(args), SPASM_DISPATCH_NONE));
     CHECK(spasm_queue_sync(queue, 2000));
     CHECK(spasm_buffer_memset(buf_acc, 0, 0, BYTES));
 
@@ -128,8 +129,8 @@ int main(void) {
     const uint32_t ITERS = 500;
     double t0 = now_us();
     for (uint32_t it = 0; it < ITERS; it++) {
-        CHECK(spasm_queue_dispatch(queue, kernel, N, 1, 1, 64, 1, 1, 0, &args,
-                                   sizeof(args)));
+        CHECK(spasm_queue_dispatch(queue, kernel, N / 64, 1, 1, 64, 1, 1, 0, &args,
+                                   sizeof(args), SPASM_DISPATCH_NONE));
     }
     double t_submit = now_us();
     CHECK(spasm_queue_sync(queue, 5000));

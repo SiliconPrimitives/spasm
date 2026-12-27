@@ -146,7 +146,7 @@ impl Pm4Capture {
     fn record_dispatch(
         &mut self,
         kernel: &Kernel,
-        grid: [u32; 3],
+        groups: [u32; 3],
         workgroup: [u16; 3],
         dynamic_lds_bytes: u32,
         arg_bytes: &[u8],
@@ -208,9 +208,9 @@ impl Pm4Capture {
             self.emit_set_sh_reg(SH_COMPUTE_USER_DATA_0, &[0, 0]);
         }
 
-        let dim_x = grid[0].div_ceil(wg_x).max(1);
-        let dim_y = grid[1].div_ceil(wg_y).max(1);
-        let dim_z = grid[2].div_ceil(wg_z).max(1);
+        let dim_x = groups[0].max(1);
+        let dim_y = groups[1].max(1);
+        let dim_z = groups[2].max(1);
         let mut init = DISPATCH_COMPUTE_SHADER_EN | DISPATCH_FORCE_START_AT_000;
         if !kernel.is_wave64() {
             init |= DISPATCH_CS_W32_EN;
@@ -701,7 +701,7 @@ impl Pm4Queue {
     pub fn dispatch_async_ex(
         &mut self,
         kernel: &Kernel,
-        grid: [u32; 3],
+        groups: [u32; 3],
         workgroup: [u16; 3],
         dynamic_lds_bytes: u32,
         kernarg: Option<&[u8]>,
@@ -790,9 +790,9 @@ impl Pm4Queue {
             &[kernarg_va as u32, (kernarg_va >> 32) as u32],
         );
 
-        let dim_x = grid[0].div_ceil(wg_x).max(1);
-        let dim_y = grid[1].div_ceil(wg_y).max(1);
-        let dim_z = grid[2].div_ceil(wg_z).max(1);
+        let dim_x = groups[0].max(1);
+        let dim_y = groups[1].max(1);
+        let dim_z = groups[2].max(1);
         let mut init = DISPATCH_COMPUTE_SHADER_EN | DISPATCH_FORCE_START_AT_000;
         if !kernel.is_wave64() {
             init |= DISPATCH_CS_W32_EN;
@@ -807,7 +807,7 @@ impl Pm4Queue {
         self.in_flight += 1;
         self.unflushed_dispatches += 1;
         if let Some(cap) = self.capture.as_mut() {
-            cap.record_dispatch(kernel, grid, workgroup, dynamic_lds_bytes, arg_bytes, barrier);
+            cap.record_dispatch(kernel, groups, workgroup, dynamic_lds_bytes, arg_bytes, barrier);
         }
         if !defer_doorbell || self.unflushed_dispatches >= 64 {
             self.flush();
@@ -931,12 +931,12 @@ impl Pm4Queue {
     pub fn dispatch_sync(
         &mut self,
         kernel: &Kernel,
-        grid: [u32; 3],
+        groups: [u32; 3],
         workgroup: [u16; 3],
         kernarg: Option<&[u8]>,
         timeout_ms: u32,
     ) -> Result<u64, RuntimeError> {
-        self.dispatch_async_ex(kernel, grid, workgroup, 0, kernarg, true, true)?;
+        self.dispatch_async_ex(kernel, groups, workgroup, 0, kernarg, true, true)?;
         self.barrier_sync(timeout_ms)
     }
 }

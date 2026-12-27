@@ -173,6 +173,46 @@ pub(crate) fn needs_preprocessing(source: &str) -> bool {
     false
 }
 
+/// Parse comma- or semicolon-separated `KEY=VAL` (or bare `KEY` => `1`) define specifications.
+pub fn parse_defines(spec: &str) -> Result<Vec<(String, String)>, AsmError> {
+    let mut out = Vec::new();
+    let bytes = spec.as_bytes();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut push_item = |raw: &str| -> Result<(), AsmError> {
+        let item = raw.trim();
+        if item.is_empty() {
+            return Ok(());
+        }
+        let (k, v) = if let Some((lhs, rhs)) = item.split_once('=') {
+            (lhs.trim(), rhs.trim())
+        } else {
+            (item, "1")
+        };
+        if !is_valid_ident(k) {
+            return Err(AsmError::new(
+                0,
+                format!("invalid define name '{k}' in defines string"),
+            ));
+        }
+        out.push((k.to_owned(), v.to_owned()));
+        Ok(())
+    };
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b',' | b';' if !in_quotes => {
+                push_item(&spec[start..idx])?;
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    push_item(&spec[start..])?;
+    Ok(out)
+}
+
 /// Preprocess `source` without an `.include` resolver.
 pub fn preprocess(source: &str) -> Result<String, AsmError> {
     let mut no_inc = |path: &str| -> Result<String, String> {
@@ -188,31 +228,45 @@ pub fn preprocess_with_includes<F>(source: &str, mut resolver: F) -> Result<Stri
 where
     F: FnMut(&str) -> Result<String, String>,
 {
-    match preprocess_with_map(source, &mut resolver)?.text {
+    preprocess_with_options(source, &[], &mut resolver)
+}
+
+/// Preprocess `source` with external `defines` (`(name, value)`) and an `.include` resolver.
+pub fn preprocess_with_options<F>(
+    source: &str,
+    defines: &[(String, String)],
+    mut resolver: F,
+) -> Result<String, AsmError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    match preprocess_with_map_and_defines(source, defines, &mut resolver)?.text {
         Cow::Borrowed(s) => Ok(s.to_owned()),
         Cow::Owned(s) => Ok(s),
     }
 }
 
-pub(crate) fn preprocess_with_map<'a, F>(
+pub(crate) fn preprocess_with_map_and_defines<'a, F>(
     source: &'a str,
+    defines: &[(String, String)],
     resolver: &mut F,
 ) -> Result<PreprocessOutput<'a>, AsmError>
 where
     F: FnMut(&str) -> Result<String, String>,
 {
-    preprocess_internal(source, resolver, true)
+    preprocess_internal(source, defines, resolver, true)
 }
 
 fn preprocess_internal<'a, F>(
     source: &'a str,
+    defines: &[(String, String)],
     resolver: &mut F,
     emit_warnings_stderr: bool,
 ) -> Result<PreprocessOutput<'a>, AsmError>
 where
     F: FnMut(&str) -> Result<String, String>,
 {
-    if !needs_preprocessing(source) {
+    if defines.is_empty() && !needs_preprocessing(source) {
         return Ok(PreprocessOutput {
             text: Cow::Borrowed(source),
             line_map: None,
@@ -249,6 +303,21 @@ where
         warnings: Vec::new(),
         emit_warnings_stderr,
     };
+    for (k, v) in defines {
+        let trimmed = v.trim();
+        let was_quoted =
+            trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
+        let unq = unquote_opt(trimmed);
+        if !was_quoted {
+            if let Ok(num) = ExprParser::new(unq, &pp.symbols).parse_all() {
+                pp.str_symbols.remove(k);
+                pp.symbols.insert(k.clone(), num);
+                continue;
+            }
+        }
+        pp.symbols.remove(k);
+        pp.str_symbols.insert(k.clone(), unq.to_owned());
+    }
     pp.process_lines(&lines)?;
     Ok(PreprocessOutput {
         text: Cow::Owned(pp.out),
@@ -2785,7 +2854,7 @@ lbl_\@:
     s_endpgm
 "#;
         let mut no_inc = |p: &str| Err(p.to_owned());
-        let res = preprocess_internal(src_warn, &mut no_inc, false).unwrap();
+        let res = preprocess_internal(src_warn, &[], &mut no_inc, false).unwrap();
         assert_eq!(res.warnings.len(), 1);
         assert_eq!(res.warnings[0].line, 4);
         assert_eq!(res.warnings[0].message, "deprecated mode 42");

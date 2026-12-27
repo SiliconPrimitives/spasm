@@ -87,7 +87,7 @@ fn kfd_rdna4_full_isa_silicon_smoke() {
 
     let kernarg = out_buf.gpu_va().to_le_bytes();
     queue
-        .dispatch_sync(&kernel, [32, 1, 1], [32, 1, 1], Some(&kernarg), 5_000)
+        .dispatch_sync(&kernel, [1, 1, 1], [32, 1, 1], Some(&kernarg), 5_000)
         .expect("dispatch full-ISA kernel on SPASM1");
 
     let mut raw = vec![0u8; 32 * 8 * 4];

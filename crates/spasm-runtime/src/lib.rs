@@ -29,6 +29,7 @@ pub enum RuntimeError {
     InvalidArg(&'static str),
     OutOfMemory(&'static str),
     Timeout(&'static str),
+    Unsupported(&'static str),
     Isa(spasm_isa::IsaError),
 }
 
@@ -41,6 +42,7 @@ impl fmt::Display for RuntimeError {
             Self::InvalidArg(msg) => write!(f, "invalid argument: {msg}"),
             Self::OutOfMemory(msg) => write!(f, "out of memory: {msg}"),
             Self::Timeout(msg) => write!(f, "timeout: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
             Self::Isa(e) => write!(f, "ISA error: {e}"),
         }
     }
@@ -202,27 +204,47 @@ impl VaAllocator {
     }
 }
 
-/// Memory placement for GPU buffers.
+/// Semantic memory placement for GPU buffers (portable across vendors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum MemKind {
-    /// CPU-mapped coherent uncached GTT (system RAM accessible by GPU; ideal for rings/staging).
-    HostCoherent = 0,
-    /// CPU-mapped public VRAM (Resizable BAR; on APUs spills automatically to GPU-cached GTT).
-    VramPublic = 1,
-    /// Device-local VRAM (no CPU mapping; on APUs spills automatically to GPU-cached GTT).
-    VramLocal = 2,
-    /// CPU-mapped GPU L2-cached GTT (shared system RAM at full APU bandwidth).
-    GttCached = 3,
+    /// Fast device-local VRAM (on APUs/UMA, spills automatically to GPU-cached unified RAM).
+    Device = 0,
+    /// CPU-mappable VRAM (Resizable BAR) or GPU-cached unified RAM on APUs.
+    DeviceVisible = 1,
+    /// Pinned coherent uncached system RAM (staging, rings, sync).
+    HostCoherent = 2,
+    /// CPU+GPU cached shared RAM (APU GPU-L2-cached GTT / USM shared).
+    HostCached = 3,
 }
 
 impl MemKind {
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
-            0 => Some(Self::HostCoherent),
-            1 => Some(Self::VramPublic),
-            2 => Some(Self::VramLocal),
-            3 => Some(Self::GttCached),
+            0 => Some(Self::Device),
+            1 => Some(Self::DeviceVisible),
+            2 => Some(Self::HostCoherent),
+            3 => Some(Self::HostCached),
+            _ => None,
+        }
+    }
+}
+
+/// Queue engine class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum QueueKind {
+    /// Compute queue (shader dispatches).
+    Compute = 0,
+    /// Dedicated DMA/copy queue (hardware SDMA / copy engine).
+    Copy = 1,
+}
+
+impl QueueKind {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Compute),
+            1 => Some(Self::Copy),
             _ => None,
         }
     }
@@ -335,6 +357,10 @@ impl Device {
         &self.info
     }
 
+    pub fn arch(&self) -> Option<Arch> {
+        self.info.arch()
+    }
+
     pub fn alloc_buffer(self: &Arc<Self>, size: usize) -> Result<GpuBuffer, RuntimeError> {
         self.alloc_buffer_ex(size, MemKind::HostCoherent)
     }
@@ -352,6 +378,23 @@ impl Device {
             | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
             | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
         let (flags, cpu_map, apu_gtt_fallback) = match kind {
+            MemKind::Device => (
+                KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
+                false,
+                self.info.is_apu,
+            ),
+            MemKind::DeviceVisible => (
+                KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+                    | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
+                true,
+                self.info.is_apu,
+            ),
             MemKind::HostCoherent => (
                 KFD_IOC_ALLOC_MEM_FLAGS_GTT
                     | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
@@ -362,24 +405,7 @@ impl Device {
                 true,
                 false,
             ),
-            MemKind::VramPublic => (
-                KFD_IOC_ALLOC_MEM_FLAGS_VRAM
-                    | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
-                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-                    | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
-                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
-                true,
-                self.info.is_apu,
-            ),
-            MemKind::VramLocal => (
-                KFD_IOC_ALLOC_MEM_FLAGS_VRAM
-                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-                    | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
-                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE,
-                false,
-                self.info.is_apu,
-            ),
-            MemKind::GttCached => (gtt_cached_flags, true, false),
+            MemKind::HostCached => (gtt_cached_flags, true, false),
         };
         match self.alloc_raw(size, flags, cpu_map, false) {
             Ok(buf) => Ok(buf),
@@ -548,7 +574,11 @@ impl Device {
     }
 
     pub fn create_queue(self: &Arc<Self>) -> Result<Queue, RuntimeError> {
-        Queue::new(Arc::clone(self))
+        Queue::new(Arc::clone(self), QueueKind::Compute)
+    }
+
+    pub fn create_queue_kind(self: &Arc<Self>, kind: QueueKind) -> Result<Queue, RuntimeError> {
+        Queue::new(Arc::clone(self), kind)
     }
 
     pub fn create_sdma_queue(self: &Arc<Self>) -> Result<SdmaQueue, RuntimeError> {
@@ -805,21 +835,27 @@ impl Kernel {
     }
 }
 
-/// User-mode compute queue over `/dev/kfd` (PM4 or HSA AQL).
+/// User-mode GPU queue over `/dev/kfd` (PM4 compute, HSA AQL compute, or SDMA copy).
 pub enum Queue {
     Aql(AqlQueue),
     Pm4(pm4::Pm4Queue),
+    Copy(SdmaQueue),
 }
 
 impl Queue {
-    fn new(dev: Arc<Device>) -> Result<Self, RuntimeError> {
-        let force_aql = std::env::var("SPASM_QUEUE")
-            .map(|v| v.eq_ignore_ascii_case("aql"))
-            .unwrap_or(false);
-        if force_aql {
-            Ok(Self::Aql(AqlQueue::new(dev)?))
-        } else {
-            Ok(Self::Pm4(pm4::Pm4Queue::new(dev)?))
+    fn new(dev: Arc<Device>, kind: QueueKind) -> Result<Self, RuntimeError> {
+        match kind {
+            QueueKind::Compute => {
+                let force_aql = std::env::var("SPASM_QUEUE")
+                    .map(|v| v.eq_ignore_ascii_case("aql"))
+                    .unwrap_or(false);
+                if force_aql {
+                    Ok(Self::Aql(AqlQueue::new(dev)?))
+                } else {
+                    Ok(Self::Pm4(pm4::Pm4Queue::new(dev)?))
+                }
+            }
+            QueueKind::Copy => Ok(Self::Copy(SdmaQueue::new(dev)?)),
         }
     }
 
@@ -827,6 +863,7 @@ impl Queue {
         match self {
             Self::Aql(q) => q.flush(),
             Self::Pm4(q) => q.flush(),
+            Self::Copy(q) => q.flush(),
         }
     }
 
@@ -834,6 +871,10 @@ impl Queue {
         match self {
             Self::Aql(q) => q.barrier_sync(timeout_ms),
             Self::Pm4(q) => q.barrier_sync(timeout_ms),
+            Self::Copy(q) => {
+                q.sync(timeout_ms)?;
+                Ok(0)
+            }
         }
     }
 
@@ -841,6 +882,7 @@ impl Queue {
         match self {
             Self::Aql(q) => q.sync(timeout_ms),
             Self::Pm4(q) => q.sync(timeout_ms),
+            Self::Copy(q) => q.sync(timeout_ms),
         }
     }
 
@@ -848,6 +890,7 @@ impl Queue {
         match self {
             Self::Aql(q) => q.record_event(ev),
             Self::Pm4(q) => q.record_event(ev),
+            Self::Copy(q) => q.record_event(ev),
         }
     }
 
@@ -855,6 +898,16 @@ impl Queue {
         match self {
             Self::Aql(q) => q.wait_event(ev),
             Self::Pm4(q) => q.wait_event(ev),
+            Self::Copy(q) => q.wait_event(ev),
+        }
+    }
+
+    pub fn copy(&mut self, dst_va: u64, src_va: u64, size: usize) -> Result<(), RuntimeError> {
+        match self {
+            Self::Copy(q) => q.copy(dst_va, src_va, size),
+            Self::Aql(_) | Self::Pm4(_) => {
+                Err(RuntimeError::Unsupported("queue copy requires SPASM_QUEUE_COPY"))
+            }
         }
     }
 
@@ -862,19 +915,19 @@ impl Queue {
     pub fn dispatch_async(
         &mut self,
         kernel: &Kernel,
-        grid: [u32; 3],
+        groups: [u32; 3],
         workgroup: [u16; 3],
         dynamic_lds_bytes: u32,
         kernarg: Option<&[u8]>,
     ) -> Result<(), RuntimeError> {
-        self.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, true, false)
+        self.dispatch_async_ex(kernel, groups, workgroup, dynamic_lds_bytes, kernarg, true, false)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_async_ex(
         &mut self,
         kernel: &Kernel,
-        grid: [u32; 3],
+        groups: [u32; 3],
         workgroup: [u16; 3],
         dynamic_lds_bytes: u32,
         kernarg: Option<&[u8]>,
@@ -882,8 +935,9 @@ impl Queue {
         defer_doorbell: bool,
     ) -> Result<(), RuntimeError> {
         match self {
-            Self::Aql(q) => q.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, barrier, defer_doorbell),
-            Self::Pm4(q) => q.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, barrier, defer_doorbell),
+            Self::Aql(q) => q.dispatch_async_ex(kernel, groups, workgroup, dynamic_lds_bytes, kernarg, barrier, defer_doorbell),
+            Self::Pm4(q) => q.dispatch_async_ex(kernel, groups, workgroup, dynamic_lds_bytes, kernarg, barrier, defer_doorbell),
+            Self::Copy(_) => Err(RuntimeError::Unsupported("dispatch requires SPASM_QUEUE_COMPUTE")),
         }
     }
 
@@ -891,34 +945,35 @@ impl Queue {
     pub fn dispatch_sync(
         &mut self,
         kernel: &Kernel,
-        grid: [u32; 3],
+        groups: [u32; 3],
         workgroup: [u16; 3],
         kernarg: Option<&[u8]>,
         timeout_ms: u32,
     ) -> Result<u64, RuntimeError> {
         match self {
-            Self::Aql(q) => q.dispatch_sync(kernel, grid, workgroup, kernarg, timeout_ms),
-            Self::Pm4(q) => q.dispatch_sync(kernel, grid, workgroup, kernarg, timeout_ms),
+            Self::Aql(q) => q.dispatch_sync(kernel, groups, workgroup, kernarg, timeout_ms),
+            Self::Pm4(q) => q.dispatch_sync(kernel, groups, workgroup, kernarg, timeout_ms),
+            Self::Copy(_) => Err(RuntimeError::Unsupported("dispatch requires SPASM_QUEUE_COMPUTE")),
         }
     }
 
     pub fn capture_begin(&mut self) -> Result<(), RuntimeError> {
         match self {
-            Self::Aql(_) => Err(RuntimeError::InvalidArg("capture requires PM4 queue")),
+            Self::Aql(_) | Self::Copy(_) => Err(RuntimeError::Unsupported("capture requires PM4 compute queue")),
             Self::Pm4(q) => q.capture_begin(),
         }
     }
 
     pub fn capture_end(&mut self) -> Result<Option<CmdBuf>, RuntimeError> {
         match self {
-            Self::Aql(_) => Ok(None),
+            Self::Aql(_) | Self::Copy(_) => Ok(None),
             Self::Pm4(q) => q.capture_end(),
         }
     }
 
     pub fn replay(&mut self, cmdbuf: &CmdBuf) -> Result<(), RuntimeError> {
         match self {
-            Self::Aql(_) => Err(RuntimeError::InvalidArg("replay requires PM4 queue")),
+            Self::Aql(_) | Self::Copy(_) => Err(RuntimeError::Unsupported("replay requires PM4 compute queue")),
             Self::Pm4(q) => q.replay(cmdbuf),
         }
     }
@@ -1201,12 +1256,12 @@ impl AqlQueue {
     pub fn dispatch_async(
         &mut self,
         kernel: &Kernel,
-        grid: [u32; 3],
+        groups: [u32; 3],
         workgroup: [u16; 3],
         dynamic_lds_bytes: u32,
         kernarg: Option<&[u8]>,
     ) -> Result<(), RuntimeError> {
-        self.dispatch_async_ex(kernel, grid, workgroup, dynamic_lds_bytes, kernarg, true, false)
+        self.dispatch_async_ex(kernel, groups, workgroup, dynamic_lds_bytes, kernarg, true, false)
     }
 
     /// Enqueue a kernel dispatch asynchronously with explicit barrier and doorbell batching control.
@@ -1214,7 +1269,7 @@ impl AqlQueue {
     pub fn dispatch_async_ex(
         &mut self,
         kernel: &Kernel,
-        grid: [u32; 3],
+        groups: [u32; 3],
         workgroup: [u16; 3],
         dynamic_lds_bytes: u32,
         kernarg: Option<&[u8]>,
@@ -1253,9 +1308,12 @@ impl AqlQueue {
         let idx = self.next_packet_id;
         let slot = (idx % AQL_RING_PACKETS) as usize;
 
-        let dims: u16 = if grid[2] > 1 || workgroup[2] > 1 {
+        let wg_x = workgroup[0].max(1);
+        let wg_y = workgroup[1].max(1);
+        let wg_z = workgroup[2].max(1);
+        let dims: u16 = if groups[2] > 1 || wg_z > 1 {
             3
-        } else if grid[1] > 1 || workgroup[1] > 1 {
+        } else if groups[1] > 1 || wg_y > 1 {
             2
         } else {
             1
@@ -1266,13 +1324,13 @@ impl AqlQueue {
         unsafe {
             let pkt = &mut *(self.ring_buf.host_ptr.add(slot * 64) as *mut HsaKernelDispatchPacket);
             pkt.setup = dims;
-            pkt.workgroup_size_x = workgroup[0];
-            pkt.workgroup_size_y = workgroup[1];
-            pkt.workgroup_size_z = workgroup[2];
+            pkt.workgroup_size_x = wg_x;
+            pkt.workgroup_size_y = wg_y;
+            pkt.workgroup_size_z = wg_z;
             pkt.reserved0 = 0;
-            pkt.grid_size_x = grid[0];
-            pkt.grid_size_y = grid[1];
-            pkt.grid_size_z = grid[2];
+            pkt.grid_size_x = groups[0].max(1).saturating_mul(wg_x as u32);
+            pkt.grid_size_y = groups[1].max(1).saturating_mul(wg_y as u32);
+            pkt.grid_size_z = groups[2].max(1).saturating_mul(wg_z as u32);
             pkt.private_segment_size = 0;
             pkt.group_segment_size = total_lds;
             pkt.kernel_object = kernel.descriptor_va();
@@ -1306,7 +1364,7 @@ impl AqlQueue {
     pub fn dispatch_sync(
         &mut self,
         kernel: &Kernel,
-        grid: [u32; 3],
+        groups: [u32; 3],
         workgroup: [u16; 3],
         kernarg: Option<&[u8]>,
         timeout_ms: u32,
@@ -1338,7 +1396,10 @@ impl AqlQueue {
         };
         let idx = self.next_packet_id;
         let slot = (idx % AQL_RING_PACKETS) as usize;
-        let dims: u16 = if grid[2] > 1 || workgroup[2] > 1 { 3 } else if grid[1] > 1 || workgroup[1] > 1 { 2 } else { 1 };
+        let wg_x = workgroup[0].max(1);
+        let wg_y = workgroup[1].max(1);
+        let wg_z = workgroup[2].max(1);
+        let dims: u16 = if groups[2] > 1 || wg_z > 1 { 3 } else if groups[1] > 1 || wg_y > 1 { 2 } else { 1 };
         let (sig, sig_va) = self.signal_mut();
         sig.kind = AMD_SIGNAL_KIND_USER;
         sig.value.store(1, Ordering::Relaxed);
@@ -1350,13 +1411,13 @@ impl AqlQueue {
         unsafe {
             let pkt = &mut *(self.ring_buf.host_ptr.add(slot * 64) as *mut HsaKernelDispatchPacket);
             pkt.setup = dims;
-            pkt.workgroup_size_x = workgroup[0];
-            pkt.workgroup_size_y = workgroup[1];
-            pkt.workgroup_size_z = workgroup[2];
+            pkt.workgroup_size_x = wg_x;
+            pkt.workgroup_size_y = wg_y;
+            pkt.workgroup_size_z = wg_z;
             pkt.reserved0 = 0;
-            pkt.grid_size_x = grid[0];
-            pkt.grid_size_y = grid[1];
-            pkt.grid_size_z = grid[2];
+            pkt.grid_size_x = groups[0].max(1).saturating_mul(wg_x as u32);
+            pkt.grid_size_y = groups[1].max(1).saturating_mul(wg_y as u32);
+            pkt.grid_size_z = groups[2].max(1).saturating_mul(wg_z as u32);
             pkt.private_segment_size = 0;
             pkt.group_segment_size = kernel.lds_bytes();
             pkt.kernel_object = kernel.descriptor_va();
@@ -1800,6 +1861,63 @@ impl SdmaQueue {
 
         self.ring_doorbell();
         Ok(())
+    }
+
+    /// Flush pending SDMA packets to hardware.
+    pub fn flush(&mut self) {
+        self.ring_doorbell();
+    }
+
+    /// Wait on a GPU timeline event before subsequent packets on this SDMA queue execute.
+    pub fn wait_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
+        let target = ev.target();
+        if target == 0 || ev.is_complete() {
+            return Ok(());
+        }
+        if ev.gpu_id() == self.dev.info.gpu_id {
+            if self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 64 {
+                self.flush_and_sync_internal(120_000)?;
+            }
+            self.emit_poll_mem_ge(ev.gpu_va(), target);
+            self.ring_doorbell();
+            Ok(())
+        } else {
+            ev.sync(120_000)
+        }
+    }
+
+    /// Signal `ev` once all previously enqueued packets on this SDMA queue have completed.
+    pub fn record_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
+        if self.next_seq == u32::MAX
+            || self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 32
+        {
+            self.flush_and_sync_internal(120_000)?;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.pending_seq = seq;
+        let fence_va = self.ctrl_buf.gpu_va() + 128;
+        self.emit_fence_packet(fence_va, seq);
+
+        let ev_seq = ev.next_target()?;
+        if ev.gpu_id() == self.dev.info.gpu_id {
+            self.emit_fence_packet(ev.gpu_va(), ev_seq);
+            self.ring_doorbell();
+            Ok(())
+        } else {
+            self.ring_doorbell();
+            self.sync(120_000)?;
+            ev.signal_host(ev_seq);
+            Ok(())
+        }
+    }
+
+    /// Enqueue a linear DMA copy asynchronously on this SDMA queue.
+    pub fn copy(&mut self, dst_va: u64, src_va: u64, size: usize) -> Result<(), RuntimeError> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.copy_async(dst_va, src_va, size, None, None)
     }
 
     /// Copy `size` bytes linearly between GPU-accessible VAs (`src_va` -> `dst_va`) synchronously.

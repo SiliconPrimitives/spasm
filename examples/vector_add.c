@@ -4,7 +4,6 @@
 #include <stdlib.h>
 
 #include <spasm/spasm.h>
-#include <spasm/rdna4.h>
 
 #define CHECK(expr)                                                            \
     do {                                                                       \
@@ -24,6 +23,26 @@ struct vecadd_kernarg {
     uint32_t pad;
 };
 
+static const char *VECADD_SRC =
+    ".arch gfx1201\n"
+    "s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_SYS\n"
+    "s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_SYS\n"
+    "s_wait_kmcnt       0\n"
+    "v_mad_u32_u24      v1, ttmp9, 64, v0\n"
+    "v_mov_b32          v2, s10\n"
+    "v_cmp_lt_u32       vcc_lo, v1, v2\n"
+    "s_and_saveexec_b32 s3, vcc_lo\n"
+    "s_cbranch_execz    done\n"
+    "v_lshlrev_b32      v2, 2, v1\n"
+    "global_load_b32    v3, v2, s[4:5] scope:SCOPE_SYS\n"
+    "global_load_b32    v4, v2, s[6:7] scope:SCOPE_SYS\n"
+    "s_wait_loadcnt     0\n"
+    "v_add_f32          v5, v3, v4\n"
+    "global_store_b32   v2, v5, s[8:9] scope:SCOPE_SYS\n"
+    "s_wait_storecnt    0\n"
+    "done:\n"
+    "s_endpgm\n";
+
 int main(void) {
     spasm_ctx *ctx = NULL;
     CHECK(spasm_ctx_create(&ctx));
@@ -32,8 +51,8 @@ int main(void) {
     uint32_t count = spasm_ctx_device_count(ctx);
     int32_t dev_idx = -1;
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t has_disp = 1;
-        CHECK(spasm_ctx_device_has_display(ctx, i, &has_disp));
+        uint64_t has_disp = 1;
+        CHECK(spasm_ctx_device_get_u64(ctx, i, SPASM_PROP_HAS_DISPLAY, &has_disp));
         if (!has_disp) {
             dev_idx = (int32_t)i;
             break;
@@ -45,15 +64,15 @@ int main(void) {
         return 1;
     }
 
-    uint32_t minor = 0;
-    CHECK(spasm_ctx_device_render_minor(ctx, (uint32_t)dev_idx, &minor));
-    printf("Running FP32 vector_add on headless secondary GPU (renderD%u)\n",
-           minor);
+    uint64_t minor = 0;
+    CHECK(spasm_ctx_device_get_u64(ctx, (uint32_t)dev_idx, SPASM_PROP_DRM_RENDER_MINOR, &minor));
+    printf("Running FP32 vector_add on headless secondary GPU (renderD%lu)\n",
+           (unsigned long)minor);
 
     spasm_device *dev = NULL;
     CHECK(spasm_device_open(ctx, (uint32_t)dev_idx, &dev));
     spasm_queue *queue = NULL;
-    CHECK(spasm_queue_create(dev, &queue));
+    CHECK(spasm_queue_create(dev, SPASM_QUEUE_COMPUTE, &queue));
 
     /* Non-multiple of workgroup size (64) to exercise bounds-check branch + EXEC masking. */
     const uint32_t N = 1000;
@@ -61,9 +80,9 @@ int main(void) {
     const size_t BYTES = ALLOC_ELEMS * sizeof(float);
 
     spasm_buffer *buf_a = NULL, *buf_b = NULL, *buf_c = NULL;
-    CHECK(spasm_buffer_alloc(dev, BYTES, &buf_a));
-    CHECK(spasm_buffer_alloc(dev, BYTES, &buf_b));
-    CHECK(spasm_buffer_alloc(dev, BYTES, &buf_c));
+    CHECK(spasm_buffer_alloc(dev, BYTES, SPASM_MEM_HOST_COHERENT, &buf_a));
+    CHECK(spasm_buffer_alloc(dev, BYTES, SPASM_MEM_HOST_COHERENT, &buf_b));
+    CHECK(spasm_buffer_alloc(dev, BYTES, SPASM_MEM_HOST_COHERENT, &buf_c));
 
     float *a = (float *)spasm_buffer_host_ptr(buf_a);
     float *b = (float *)spasm_buffer_host_ptr(buf_b);
@@ -74,49 +93,13 @@ int main(void) {
         c[i] = 999.0f; /* Sentinel: must remain untouched for i >= N */
     }
 
-    /*
-     * Build RDNA4 (gfx1201) FP32 vector_add kernel:
-     *   s[0:1] = kernarg_ptr, ttmp9 = workgroup_id_x, v0 = workitem_id_x (0..63)
-     */
-    spasm_builder *bld = NULL;
-    CHECK(spasm_builder_create(ctx, SPASM_ARCH_RDNA4_GFX1201, &bld));
-    uint32_t l_done = 0;
-    CHECK(spasm_builder_create_label(bld, &l_done));
-
-    CHECK(spasm_rdna4_s_load_b128(bld, 4, 0, 0, SPASM_RDNA4_SCOPE_SYS));
-    CHECK(spasm_rdna4_s_load_b128(bld, 8, 0, 16, SPASM_RDNA4_SCOPE_SYS));
-    CHECK(spasm_rdna4_s_wait_kmcnt(bld, 0));
-
-    /* v1 = workgroup_id_x * 64 + workitem_id_x */
-    CHECK(spasm_rdna4_v_mad_u32_u24(bld, 1, SPASM_RDNA4_SRC_TTMP9,
-                                    spasm_rdna4_i(64), spasm_rdna4_v(0)));
-    /* vcc_lo = (v1 < n) */
-    CHECK(spasm_rdna4_v_mov_b32(bld, 2, spasm_rdna4_s(10)));
-    CHECK(spasm_rdna4_v_cmp_lt_u32(bld, spasm_rdna4_v(1), 2));
-    CHECK(spasm_rdna4_s_and_saveexec_b32(bld, 3, SPASM_RDNA4_SRC_VCC_LO));
-    CHECK(spasm_rdna4_s_cbranch_execz(bld, l_done));
-
-    /* byte offset = v1 << 2 */
-    CHECK(spasm_rdna4_v_lshlrev_b32(bld, 2, spasm_rdna4_i(2), 1));
-    CHECK(spasm_rdna4_global_load_b32(bld, 3, 2, 4, 0, SPASM_RDNA4_SCOPE_SYS));
-    CHECK(spasm_rdna4_global_load_b32(bld, 4, 2, 6, 0, SPASM_RDNA4_SCOPE_SYS));
-    CHECK(spasm_rdna4_s_wait_loadcnt(bld, 0));
-
-    /* v5 = a[i] + b[i] */
-    CHECK(spasm_rdna4_v_add_f32(bld, 5, spasm_rdna4_v(3), 4));
-    CHECK(spasm_rdna4_global_store_b32(bld, 2, 5, 8, 0, SPASM_RDNA4_SCOPE_SYS));
-    CHECK(spasm_rdna4_s_wait_storecnt(bld, 0));
-
-    CHECK(spasm_builder_bind_label(bld, l_done));
-    CHECK(spasm_rdna4_s_endpgm(bld));
-
     spasm_bytecode *bc = NULL;
-    CHECK(spasm_builder_finalize(bld, &bc));
+    CHECK(spasm_assemble(ctx, NULL, VECADD_SRC, 0, NULL, NULL, &bc));
 
-    /* Disassemble our own generated RDNA4 machine code! */
+    /* Disassemble our assembled machine code! */
     spasm_text *disasm = NULL;
-    CHECK(spasm_bytecode_disassemble(ctx, spasm_bytecode_data(bc),
-                                     spasm_bytecode_size(bc), &disasm));
+    CHECK(spasm_disassemble(ctx, spasm_bytecode_data(bc),
+                            spasm_bytecode_size(bc), &disasm));
     printf("\n--- Disassembled RDNA4 (gfx1201) vector_add ---\n%s",
            spasm_text_cstr(disasm));
     printf("-----------------------------------------------\n");
@@ -132,10 +115,10 @@ int main(void) {
         .n = N,
         .pad = 0,
     };
-    CHECK(spasm_queue_dispatch_sync(queue, kernel, ALLOC_ELEMS, 1, 1, 64, 1, 1,
-                                    &args, sizeof(args), 2000));
+    CHECK(spasm_queue_dispatch(queue, kernel, ALLOC_ELEMS / 64, 1, 1, 64, 1, 1,
+                               0, &args, sizeof(args), SPASM_DISPATCH_NONE));
+    CHECK(spasm_queue_sync(queue, 2000));
 
-    /* Verify all 1000 active elements AND all 24 OOB guard elements! */
     uint32_t errors = 0;
     for (uint32_t i = 0; i < ALLOC_ELEMS; i++) {
         float expected = (i < N) ? (a[i] + b[i]) : 999.0f;
@@ -151,7 +134,6 @@ int main(void) {
     spasm_kernel_unload(kernel);
     spasm_text_destroy(disasm);
     spasm_bytecode_destroy(bc);
-    spasm_builder_destroy(bld);
     spasm_buffer_free(buf_c);
     spasm_buffer_free(buf_b);
     spasm_buffer_free(buf_a);

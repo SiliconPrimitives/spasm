@@ -15,6 +15,7 @@ pub struct GpuNodeInfo {
     pub cu_count: u32,
     pub wave_front_size: u32,
     pub lds_size_in_kb: u32,
+    pub l2_bytes: u64,
     pub cwsr_size: u32,
     pub ctl_stack_size: u32,
     pub vram_bytes: u64,
@@ -22,9 +23,15 @@ pub struct GpuNodeInfo {
     pub pci_domain: u32,
     pub pci_location_id: u32,
     pub has_display: bool,
+    pub name: String,
 }
 
 impl GpuNodeInfo {
+    /// Recognized ISA architecture for this GPU node (if supported).
+    pub fn arch(&self) -> Option<spasm_isa::Arch> {
+        spasm_isa::Arch::from_u32(self.gfx_target_version)
+    }
+
     /// Lowercase PCI bus ID formatted as `"domain:bus:device.function"` (e.g. `"0000:09:00.0"`).
     pub fn pci_bus_id(&self) -> String {
         let bus = (self.pci_location_id >> 8) & 0xFF;
@@ -202,10 +209,35 @@ pub fn discover_gpus() -> Result<Vec<GpuNodeInfo>, std::io::Error> {
 
         let has_display = render_node_has_connected_display(drm_render_minor);
 
+        let mut l2_bytes = 0u64;
+        if let Ok(caches) = fs::read_dir(node_path.join("caches")) {
+            for c in caches.flatten() {
+                let cprops = parse_kv_file(&c.path().join("properties"));
+                if get_prop(&cprops, "level") == 2 {
+                    l2_bytes = l2_bytes.saturating_add(get_prop(&cprops, "size").saturating_mul(1024));
+                }
+            }
+        }
+
+        let gfx_target_version = get_prop(&props, "gfx_target_version") as u32;
+        let name = fs::read_to_string(format!(
+            "/sys/class/drm/renderD{drm_render_minor}/device/product_name"
+        ))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if let Some(arch) = spasm_isa::Arch::from_u32(gfx_target_version) {
+                format!("AMD Radeon ({})", arch.model())
+            } else {
+                format!("AMD GPU (gfx{gfx_target_version})")
+            }
+        });
+
         gpus.push(GpuNodeInfo {
             node_id,
             gpu_id,
-            gfx_target_version: get_prop(&props, "gfx_target_version") as u32,
+            gfx_target_version,
             drm_render_minor,
             simd_count,
             max_waves_per_simd: get_prop(&props, "max_waves_per_simd") as u32,
@@ -213,6 +245,7 @@ pub fn discover_gpus() -> Result<Vec<GpuNodeInfo>, std::io::Error> {
             cu_count: simd_count / simd_per_cu,
             wave_front_size: get_prop(&props, "wave_front_size") as u32,
             lds_size_in_kb: get_prop(&props, "lds_size_in_kb") as u32,
+            l2_bytes,
             cwsr_size: get_prop(&props, "cwsr_size") as u32,
             ctl_stack_size: get_prop(&props, "ctl_stack_size") as u32,
             vram_bytes,
@@ -220,6 +253,7 @@ pub fn discover_gpus() -> Result<Vec<GpuNodeInfo>, std::io::Error> {
             pci_domain: get_prop(&props, "domain") as u32,
             pci_location_id: get_prop(&props, "location_id") as u32,
             has_display,
+            name,
         });
     }
 

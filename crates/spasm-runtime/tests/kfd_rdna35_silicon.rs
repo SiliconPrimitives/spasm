@@ -8,7 +8,7 @@
 //!   and 64-bit FLAT_GLOBAL loads/stores with `s_waitcnt` / `s_waitcnt_vscnt`.
 
 use spasm_isa::{assemble, Arch};
-use spasm_runtime::{Context, Device, MemKind};
+use spasm_runtime::{Context, Device, MemKind, QueueKind};
 use std::sync::{Arc, OnceLock};
 
 fn rdna35_device() -> Arc<Device> {
@@ -150,7 +150,7 @@ fn kfd_rdna35_full_isa_silicon_smoke() {
 
     let kernarg = out_buf.gpu_va().to_le_bytes();
     queue
-        .dispatch_sync(&kernel, [32, 1, 1], [32, 1, 1], Some(&kernarg), 5_000)
+        .dispatch_sync(&kernel, [1, 1, 1], [32, 1, 1], Some(&kernarg), 5_000)
         .expect("dispatch full-ISA kernel on RDNA 3.5 GPU");
 
     let mut raw = vec![0u8; 32 * 16 * 4];
@@ -189,7 +189,9 @@ fn kfd_rdna35_sdma_and_events_smoke() {
     let dev = rdna35_device();
 
     let mut queue = dev.create_queue().expect("create compute queue");
-    let mut sdma = dev.create_sdma_queue().expect("create SDMA queue on RDNA 3.5");
+    let mut copy_q = dev
+        .create_queue_kind(QueueKind::Copy)
+        .expect("create copy queue on RDNA 3.5");
     let ev_dma = dev.create_event().expect("create event 1");
     let ev_done = dev.create_event().expect("create event 2");
 
@@ -199,8 +201,8 @@ fn kfd_rdna35_sdma_and_events_smoke() {
         .alloc_buffer_ex(bytes, MemKind::HostCoherent)
         .expect("alloc src GTT");
     let dst_buf = dev
-        .alloc_buffer_ex(bytes, MemKind::VramPublic)
-        .expect("alloc dst VRAM public");
+        .alloc_buffer_ex(bytes, MemKind::DeviceVisible)
+        .expect("alloc dst DeviceVisible");
 
     let host_in: Vec<u32> = (0..n as u32).map(|i| i.wrapping_mul(2654435761) ^ 0xA5A5_5A5A).collect();
     let in_bytes: &[u8] =
@@ -208,13 +210,15 @@ fn kfd_rdna35_sdma_and_events_smoke() {
     src_buf.upload(0, in_bytes).expect("upload src");
     dst_buf.memset(0, 0, bytes).expect("zero dst");
 
-    // Async SDMA copy signaling ev_dma -> PM4 queue waits on ev_dma and records ev_done.
-    sdma.copy_async(dst_buf.gpu_va(), src_buf.gpu_va(), bytes, None, Some(&ev_dma))
-        .expect("async SDMA copy");
+    // Async copy queue copy + record ev_dma -> compute queue waits on ev_dma and records ev_done.
+    copy_q
+        .copy(dst_buf.gpu_va(), src_buf.gpu_va(), bytes)
+        .expect("async queue copy");
+    copy_q.record_event(&ev_dma).expect("copy_q record_event");
     queue.wait_event(&ev_dma).expect("queue wait_event");
     queue.record_event(&ev_done).expect("queue record_event");
     ev_done.sync(5_000).expect("sync ev_done");
-    sdma.sync(5_000).expect("sync sdma");
+    copy_q.sync(5_000).expect("sync copy_q");
 
     let mut out_bytes = vec![0u8; bytes];
     dst_buf.download(0, &mut out_bytes).expect("download dst");
@@ -235,8 +239,8 @@ fn kfd_rdna35_apu_shared_memory_smoke() {
 
     // Test GPU L2-cached GTT buffer: CPU upload -> GPU compute read/write -> CPU download.
     let buf = dev
-        .alloc_buffer_ex(4096, MemKind::GttCached)
-        .expect("alloc GttCached buffer on APU");
+        .alloc_buffer_ex(4096, MemKind::HostCached)
+        .expect("alloc HostCached buffer on APU");
     let host_in: Vec<u32> = (0u32..32).map(|i| i * 3 + 7).collect();
     let in_bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(host_in.as_ptr() as *const u8, 32 * 4) };
@@ -260,8 +264,8 @@ fn kfd_rdna35_apu_shared_memory_smoke() {
     let mut queue = dev.create_queue().unwrap();
     let ka = buf.gpu_va().to_le_bytes();
     queue
-        .dispatch_sync(&kernel, [32, 1, 1], [32, 1, 1], Some(&ka), 5_000)
-        .expect("dispatch on GttCached");
+        .dispatch_sync(&kernel, [1, 1, 1], [32, 1, 1], Some(&ka), 5_000)
+        .expect("dispatch on HostCached");
 
     let mut out = [0u32; 32];
     let out_bytes: &mut [u8] =

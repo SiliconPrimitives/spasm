@@ -1156,7 +1156,20 @@ pub fn assemble_with_includes<F>(
 where
     F: FnMut(&str) -> Result<String, String>,
 {
-    let pp = crate::preprocess::preprocess_with_map(source, &mut resolver)?;
+    assemble_with_options(source, default_arch, &[], &mut resolver)
+}
+
+/// Assemble `spasm` text source with external `defines` and a custom `.include` resolver callback.
+pub fn assemble_with_options<F>(
+    source: &str,
+    default_arch: Option<Arch>,
+    defines: &[(String, String)],
+    mut resolver: F,
+) -> Result<Vec<u8>, AsmError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let pp = crate::preprocess::preprocess_with_map_and_defines(source, defines, &mut resolver)?;
     assemble_expanded(&pp.text, default_arch).map_err(|mut err| {
         if err.line > 0 {
             if let Some(ref map) = pp.line_map {

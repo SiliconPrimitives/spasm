@@ -1,8 +1,8 @@
-//! `spasm` command-line assembler and disassembler (zero external dependencies).
+//! `spasm` command-line assembler, disassembler, and kernel packer (zero external dependencies).
 
 use spasm_isa::{
-    assemble_with_includes, disassemble_bytecode, lower_detailed, preprocess_with_includes,
-    rdna35, rdna4, Arch,
+    assemble_with_options, build_effective_defines, disassemble_bytecode, lower_detailed,
+    parse_defines, preprocess_with_options, rdna35, rdna4, Arch, Pack, PackCodec,
 };
 use std::env;
 use std::fs;
@@ -14,11 +14,12 @@ fn usage() -> ! {
         "spasm — Silicon Primitives Assembler\n\
          \n\
          Usage:\n\
-           spasm asm <input.spasm> -o <output.spmb> [-I <dir>...] [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n\
-           spasm asm -E <input.spasm> [-o <output.spasm>] [-I <dir>...]\n\
+           spasm asm <input.spasm> -o <output.spmb> [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
+           spasm asm -E <input.spasm> [-o <output.spasm>] [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
            spasm disasm <input.spmb>\n\
-           spasm check <input.spasm> [-I <dir>...] [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n\
-           spasm preprocess <input.spasm> [-o <output.spasm>] [-I <dir>...]\n"
+           spasm check <input.spasm> [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
+           spasm preprocess <input.spasm> [-o <output.spasm>] [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
+           spasm pack <kernels_dir> -o <output.sppk> [--raw] [--no-strip]\n"
     );
     process::exit(2);
 }
@@ -50,26 +51,40 @@ fn make_fs_resolver(input: &str, include_dirs: &[PathBuf]) -> impl FnMut(&str) -
 }
 
 fn parse_arch(s: &str) -> Arch {
-    match s.to_ascii_lowercase().as_str() {
-        "rdna35" | "rdna3.5" | "gfx115" | "gfx1150" => Arch::Rdna35Gfx1150,
-        "gfx1151" => Arch::Rdna35Gfx1151,
-        "gfx1152" => Arch::Rdna35Gfx1152,
-        "gfx1153" => Arch::Rdna35Gfx1153,
-        "gfx1200" => Arch::Rdna4Gfx1200,
-        "rdna4" | "gfx12" | "gfx1201" => Arch::Rdna4Gfx1201,
-        _ => {
-            eprintln!("error: unsupported arch '{s}' (expected gfx1150..gfx1153 or gfx1200..gfx1201)");
-            process::exit(1);
-        }
-    }
+    Arch::from_name(s).unwrap_or_else(|| {
+        eprintln!("error: unsupported arch '{s}' (expected gfx1150..gfx1153 or gfx1200..gfx1201)");
+        process::exit(1);
+    })
 }
 
-fn run_preprocess(input: &str, inc_dirs: &[PathBuf], output: Option<&str>) {
+fn combine_defines(arch: Option<Arch>, raw_defs: &[String]) -> Vec<(String, String)> {
+    let mut defs = build_effective_defines(arch, None).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(1);
+    });
+    for d in raw_defs {
+        let parsed = parse_defines(d).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(1);
+        });
+        defs.extend(parsed);
+    }
+    defs
+}
+
+fn run_preprocess(
+    input: &str,
+    inc_dirs: &[PathBuf],
+    arch: Option<Arch>,
+    raw_defs: &[String],
+    output: Option<&str>,
+) {
     let src = fs::read_to_string(input).unwrap_or_else(|e| {
         eprintln!("error: failed to read '{input}': {e}");
         process::exit(1);
     });
-    let expanded = preprocess_with_includes(&src, make_fs_resolver(input, inc_dirs))
+    let defs = combine_defines(arch, raw_defs);
+    let expanded = preprocess_with_options(&src, &defs, make_fs_resolver(input, inc_dirs))
         .unwrap_or_else(|e| {
             eprintln!("{}", e.format_with_root(input));
             process::exit(1);
@@ -96,6 +111,7 @@ fn main() {
             let mut output: Option<String> = None;
             let mut arch: Option<Arch> = None;
             let mut inc_dirs: Vec<PathBuf> = Vec::new();
+            let mut raw_defs: Vec<String> = Vec::new();
             let mut preprocess_only = false;
             let mut i = 2;
             while i < args.len() {
@@ -110,6 +126,13 @@ fn main() {
                     "-I" | "--include" => {
                         i += 1;
                         inc_dirs.push(PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage())));
+                    }
+                    "-D" | "--define" => {
+                        i += 1;
+                        raw_defs.push(args.get(i).cloned().unwrap_or_else(|| usage()));
+                    }
+                    s if s.starts_with("-D") && s.len() > 2 => {
+                        raw_defs.push(s[2..].to_owned());
                     }
                     "--arch" => {
                         i += 1;
@@ -127,7 +150,7 @@ fn main() {
             }
             let input = input.unwrap_or_else(|| usage());
             if preprocess_only {
-                run_preprocess(&input, &inc_dirs, output.as_deref());
+                run_preprocess(&input, &inc_dirs, arch, &raw_defs, output.as_deref());
                 return;
             }
             let out_path = output.unwrap_or_else(|| {
@@ -138,7 +161,8 @@ fn main() {
                 eprintln!("error: failed to read '{input}': {e}");
                 process::exit(1);
             });
-            let bc = assemble_with_includes(&src, arch, make_fs_resolver(&input, &inc_dirs))
+            let defs = combine_defines(arch, &raw_defs);
+            let bc = assemble_with_options(&src, arch, &defs, make_fs_resolver(&input, &inc_dirs))
                 .unwrap_or_else(|e| {
                     eprintln!("{}", e.format_with_root(&input));
                     process::exit(1);
@@ -153,6 +177,8 @@ fn main() {
             let input = &args[2];
             let mut output: Option<String> = None;
             let mut inc_dirs: Vec<PathBuf> = Vec::new();
+            let mut raw_defs: Vec<String> = Vec::new();
+            let mut arch: Option<Arch> = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -164,6 +190,17 @@ fn main() {
                         i += 1;
                         inc_dirs.push(PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage())));
                     }
+                    "-D" | "--define" => {
+                        i += 1;
+                        raw_defs.push(args.get(i).cloned().unwrap_or_else(|| usage()));
+                    }
+                    s if s.starts_with("-D") && s.len() > 2 => {
+                        raw_defs.push(s[2..].to_owned());
+                    }
+                    "--arch" => {
+                        i += 1;
+                        arch = Some(parse_arch(args.get(i).map(String::as_str).unwrap_or("")));
+                    }
                     other => {
                         eprintln!("error: unexpected argument '{other}'");
                         usage();
@@ -171,7 +208,7 @@ fn main() {
                 }
                 i += 1;
             }
-            run_preprocess(input, &inc_dirs, output.as_deref());
+            run_preprocess(input, &inc_dirs, arch, &raw_defs, output.as_deref());
         }
         "disasm" => {
             let input = &args[2];
@@ -189,12 +226,20 @@ fn main() {
             let input = &args[2];
             let mut arch: Option<Arch> = None;
             let mut inc_dirs: Vec<PathBuf> = Vec::new();
+            let mut raw_defs: Vec<String> = Vec::new();
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
                     "-I" | "--include" => {
                         i += 1;
                         inc_dirs.push(PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage())));
+                    }
+                    "-D" | "--define" => {
+                        i += 1;
+                        raw_defs.push(args.get(i).cloned().unwrap_or_else(|| usage()));
+                    }
+                    s if s.starts_with("-D") && s.len() > 2 => {
+                        raw_defs.push(s[2..].to_owned());
                     }
                     "--arch" => {
                         i += 1;
@@ -211,7 +256,8 @@ fn main() {
                 eprintln!("error: failed to read '{input}': {e}");
                 process::exit(1);
             });
-            let bc = assemble_with_includes(&src, arch, make_fs_resolver(input, &inc_dirs))
+            let defs = combine_defines(arch, &raw_defs);
+            let bc = assemble_with_options(&src, arch, &defs, make_fs_resolver(input, &inc_dirs))
                 .unwrap_or_else(|e| {
                     eprintln!("{}", e.format_with_root(input));
                     process::exit(1);
@@ -237,6 +283,49 @@ fn main() {
                 l.lds_bytes
             );
             print!("{text}");
+        }
+        "pack" => {
+            let dir = &args[2];
+            let mut output: Option<String> = None;
+            let mut codec = PackCodec::Lz4;
+            let mut strip = true;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" | "--output" => {
+                        i += 1;
+                        output = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                    }
+                    "--raw" => codec = PackCodec::Raw,
+                    "--no-strip" => strip = false,
+                    other => {
+                        eprintln!("error: unexpected argument '{other}'");
+                        usage();
+                    }
+                }
+                i += 1;
+            }
+            let out_path = output.unwrap_or_else(|| {
+                eprintln!("error: missing -o <output.sppk>");
+                usage();
+            });
+            let blob = Pack::pack_dir(Path::new(dir), codec, strip).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                process::exit(1);
+            });
+            let pack = Pack::from_bytes(blob.clone()).unwrap_or_else(|e| {
+                eprintln!("error: internal pack verification failed: {e}");
+                process::exit(1);
+            });
+            let n = pack.list_paths().map(|v| v.len()).unwrap_or(0);
+            fs::write(&out_path, &blob).unwrap_or_else(|e| {
+                eprintln!("error: failed to write '{out_path}': {e}");
+                process::exit(1);
+            });
+            eprintln!(
+                "packed {n} files from {dir} -> {out_path} ({} bytes, codec={codec:?})",
+                blob.len()
+            );
         }
         _ => usage(),
     }

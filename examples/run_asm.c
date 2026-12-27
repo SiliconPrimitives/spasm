@@ -57,15 +57,15 @@ int main(int argc, char **argv) {
     CHECK(spasm_ctx_create(&ctx));
 
     spasm_bytecode *bc = NULL;
-    CHECK(spasm_assemble(ctx, SPASM_ARCH_UNKNOWN, src, src_len, &bc));
+    CHECK(spasm_assemble(ctx, NULL, src, src_len, NULL, NULL, &bc));
     free(src);
     printf("Assembled %s -> %zu bytes bytecode.\n", src_path,
            spasm_bytecode_size(bc));
 
     int32_t dev_idx = -1;
     for (uint32_t i = 0; i < spasm_ctx_device_count(ctx); i++) {
-        uint32_t has_disp = 1;
-        CHECK(spasm_ctx_device_has_display(ctx, i, &has_disp));
+        uint64_t has_disp = 1;
+        CHECK(spasm_ctx_device_get_u64(ctx, i, SPASM_PROP_HAS_DISPLAY, &has_disp));
         if (!has_disp) {
             dev_idx = (int32_t)i;
             break;
@@ -81,7 +81,7 @@ int main(int argc, char **argv) {
     spasm_device *dev = NULL;
     CHECK(spasm_device_open(ctx, (uint32_t)dev_idx, &dev));
     spasm_queue *queue = NULL;
-    CHECK(spasm_queue_create(dev, &queue));
+    CHECK(spasm_queue_create(dev, SPASM_QUEUE_COMPUTE, &queue));
 
     spasm_kernel *kernel = NULL;
     CHECK(spasm_kernel_load(dev, spasm_bytecode_data(bc),
@@ -90,9 +90,9 @@ int main(int argc, char **argv) {
     const uint32_t N = 1000;
     const uint32_t ALLOC_ELEMS = 1024;
     spasm_buffer *buf_a = NULL, *buf_b = NULL, *buf_c = NULL;
-    CHECK(spasm_buffer_alloc(dev, ALLOC_ELEMS * sizeof(float), &buf_a));
-    CHECK(spasm_buffer_alloc(dev, ALLOC_ELEMS * sizeof(float), &buf_b));
-    CHECK(spasm_buffer_alloc(dev, ALLOC_ELEMS * sizeof(float), &buf_c));
+    CHECK(spasm_buffer_alloc(dev, ALLOC_ELEMS * sizeof(float), SPASM_MEM_HOST_COHERENT, &buf_a));
+    CHECK(spasm_buffer_alloc(dev, ALLOC_ELEMS * sizeof(float), SPASM_MEM_HOST_COHERENT, &buf_b));
+    CHECK(spasm_buffer_alloc(dev, ALLOC_ELEMS * sizeof(float), SPASM_MEM_HOST_COHERENT, &buf_c));
 
     float *a = (float *)spasm_buffer_host_ptr(buf_a);
     float *b = (float *)spasm_buffer_host_ptr(buf_b);
@@ -110,8 +110,9 @@ int main(int argc, char **argv) {
         .n = N,
         .pad = 0,
     };
-    CHECK(spasm_queue_dispatch_sync(queue, kernel, ALLOC_ELEMS, 1, 1, 64, 1, 1,
-                                    &args, sizeof(args), 2000));
+    CHECK(spasm_queue_dispatch(queue, kernel, ALLOC_ELEMS / 64, 1, 1, 64, 1, 1,
+                               0, &args, sizeof(args), SPASM_DISPATCH_NONE));
+    CHECK(spasm_queue_sync(queue, 2000));
 
     uint32_t errors = 0;
     for (uint32_t i = 0; i < ALLOC_ELEMS; i++) {
