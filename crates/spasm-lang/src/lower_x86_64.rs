@@ -43,7 +43,6 @@ const SLOT_GDIMY: u32 = 80;
 const SLOT_LANE_VEC: u32 = 144; // 64 bytes: [rbp - 144 .. rbp - 80]
 const SLOT_GATHER_OFF: u32 = 208; // 64 bytes: [rbp - 208 .. rbp - 144]
 const SLOT_GATHER_VAL: u32 = 272; // 64 bytes: [rbp - 272 .. rbp - 208]
-const FIRST_LOCAL_SLOT: u32 = 280;
 
 const ASM_GPRS: &[(&str, &str)] = &[
     ("r8", "r8d"),
@@ -65,6 +64,7 @@ struct X86Lower<'a> {
     prog: &'a CheckedProgram,
     body_out: String,
     // Stack slot watermark (positive offset from rbp, grows by 8)
+    lds_base_off: u32,
     perm_slot: u32,
     temp_slot: u32,
     max_slot: u32,
@@ -79,13 +79,17 @@ struct X86Lower<'a> {
 
 pub fn lower_to_x86_64(prog: &CheckedProgram, arch: Arch) -> Result<String, LangError> {
     let max_vreg = if arch == Arch::X86_64Avx512 { 32 } else { 16 };
+    // Reserve `prog.lds_bytes` on the stack at `[rbp - lds_base_off .. rbp - SLOT_GATHER_VAL)`
+    let lds_base_off = SLOT_GATHER_VAL + ((prog.lds_bytes + 15) & !15);
+    let first_slot = lds_base_off + 8;
     let mut ctx = X86Lower {
         arch,
         prog,
         body_out: String::with_capacity(4096),
-        perm_slot: FIRST_LOCAL_SLOT,
-        temp_slot: FIRST_LOCAL_SLOT,
-        max_slot: FIRST_LOCAL_SLOT,
+        lds_base_off,
+        perm_slot: first_slot,
+        temp_slot: first_slot,
+        max_slot: first_slot,
         perm_v: 4,
         temp_v: 4,
         max_vreg,
@@ -606,6 +610,7 @@ impl<'a> X86Lower<'a> {
 
     fn lower_stmt(&mut self, st: &Stmt) -> Result<(), LangError> {
         match &st.kind {
+            StmtKind::Shared(_) => {}
             StmtKind::Block(inner) => {
                 self.lower_block(inner)?;
             }
@@ -1534,6 +1539,103 @@ impl<'a> X86Lower<'a> {
                 let mov = self.vmov_int();
                 self.line(format!("{mov} {rd}, [rbp - {SLOT_LANE_VEC}]"));
                 Ok((Loc::VReg(d), Type::Vec(ScalarType::U32)))
+            }
+            "wave_id" => {
+                let d = self.alloc_temp_slot();
+                self.line(format!("mov dword ptr [rbp - {d}], 0"));
+                Ok((Loc::Slot(d), Type::Scalar(ScalarType::U32)))
+            }
+            "barrier" => {
+                // Single wave per workgroup on CPU -> barrier is a zero-cost no-op!
+                Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
+            }
+            "sload" => {
+                let ExprKind::Ident(ref bname) = args[0].kind else { unreachable!() };
+                let sh = self
+                    .prog
+                    .shared_bufs
+                    .iter()
+                    .find(|b| b.name == *bname)
+                    .unwrap();
+                let buf_rbp_off = self.lds_base_off - sh.byte_offset;
+                let elem = sh.elem_ty;
+                let (Loc::Slot(is), _) =
+                    self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?
+                else {
+                    unreachable!()
+                };
+                let d = self.alloc_temp_slot();
+                self.line(format!("mov ecx, [rbp - {is}]"));
+                self.line(format!("mov eax, [rbp - {buf_rbp_off} + rcx*4]"));
+                self.line(format!("mov [rbp - {d}], eax"));
+                Ok((Loc::Slot(d), Type::Scalar(elem)))
+            }
+            "sstore" => {
+                let ExprKind::Ident(ref bname) = args[0].kind else { unreachable!() };
+                let sh = self
+                    .prog
+                    .shared_bufs
+                    .iter()
+                    .find(|b| b.name == *bname)
+                    .unwrap();
+                let buf_rbp_off = self.lds_base_off - sh.byte_offset;
+                let elem = sh.elem_ty;
+                let (Loc::Slot(is), _) =
+                    self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?
+                else {
+                    unreachable!()
+                };
+                let (Loc::Slot(vs), _) = self.lower_expr(&args[2], Some(Type::Scalar(elem)))? else {
+                    unreachable!()
+                };
+                self.line(format!("mov ecx, [rbp - {is}]"));
+                self.line(format!("mov eax, [rbp - {vs}]"));
+                self.line(format!("mov [rbp - {buf_rbp_off} + rcx*4], eax"));
+                Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
+            }
+            "svload" => {
+                let ExprKind::Ident(ref bname) = args[0].kind else { unreachable!() };
+                let sh = self
+                    .prog
+                    .shared_bufs
+                    .iter()
+                    .find(|b| b.name == *bname)
+                    .unwrap();
+                let buf_rbp_off = self.lds_base_off - sh.byte_offset;
+                let elem = sh.elem_ty;
+                let (Loc::Slot(is), _) =
+                    self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?
+                else {
+                    unreachable!()
+                };
+                let d = self.alloc_temp_v()?;
+                let rd = self.vreg(d);
+                self.line(format!("mov ecx, [rbp - {is}]"));
+                self.line(format!("vmovups {rd}, [rbp - {buf_rbp_off} + rcx*4]"));
+                Ok((Loc::VReg(d), Type::Vec(elem)))
+            }
+            "svstore" => {
+                let ExprKind::Ident(ref bname) = args[0].kind else { unreachable!() };
+                let sh = self
+                    .prog
+                    .shared_bufs
+                    .iter()
+                    .find(|b| b.name == *bname)
+                    .unwrap();
+                let buf_rbp_off = self.lds_base_off - sh.byte_offset;
+                let elem = sh.elem_ty;
+                let (Loc::Slot(is), _) =
+                    self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?
+                else {
+                    unreachable!()
+                };
+                let (Loc::VReg(vv), _) = self.lower_expr(&args[2], Some(Type::Vec(elem)))? else {
+                    unreachable!()
+                };
+                let rv = self.vreg(vv);
+                self.line(format!("mov ecx, [rbp - {is}]"));
+                self.line(format!("vmovups [rbp - {buf_rbp_off} + rcx*4], {rv}"));
+                Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
             }
             "splat" => {
                 let (sloc, sty) = self.lower_expr(&args[0], None)?;

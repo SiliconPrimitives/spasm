@@ -22,16 +22,20 @@ pub enum TokKind {
     KwTrue,
     KwFalse,
     KwReturn,
+    KwShared,
     // At-directives
     AtAsm,
     AtTarget,
     AtFallback,
     AtUnroll,
+    AtWaves,
     // Punctuation
     LParen,
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Comma,
     Colon,
     Semi,
@@ -225,6 +229,7 @@ impl<'a> Lexer<'a> {
                 "target" => TokKind::AtTarget,
                 "fallback" => TokKind::AtFallback,
                 "unroll" => TokKind::AtUnroll,
+                "waves" => TokKind::AtWaves,
                 _ => return Err((span, format!("unknown directive '@{word}'"))),
             };
             return Ok(Token { kind, span });
@@ -255,6 +260,7 @@ impl<'a> Lexer<'a> {
                 "true" => TokKind::KwTrue,
                 "false" => TokKind::KwFalse,
                 "return" => TokKind::KwReturn,
+                "shared" => TokKind::KwShared,
                 _ => TokKind::Ident(word.to_owned()),
             };
             return Ok(Token { kind, span });
@@ -364,6 +370,8 @@ impl<'a> Lexer<'a> {
             (b')', _) => TokKind::RParen,
             (b'{', _) => TokKind::LBrace,
             (b'}', _) => TokKind::RBrace,
+            (b'[', _) => TokKind::LBracket,
+            (b']', _) => TokKind::RBracket,
             (b',', _) => TokKind::Comma,
             (b':', _) => TokKind::Colon,
             (b';', _) => TokKind::Semi,

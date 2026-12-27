@@ -832,3 +832,201 @@ fn spcl_f16_bf16_and_transcendentals_dual_target() {
         );
     }
 }
+
+#[test]
+fn spcl_multiwave_shared_lds_and_barrier_dual_target() {
+    // 1) @waves(8) multi-wave LDS LayerNorm:
+    //    - On RDNA GPU: 8 Wave32s (wg_x = 256) in parallel, 32-byte LDS reduction + s_barrier!
+    //    - On x86-64 CPU: NUM_WAVES == 1 (if const NUM_WAVES > 1 folded out, barrier is a no-op!)
+    let layernorm_spcl = r#"
+        @waves(8)
+        kernel layer_norm_wg256(
+            x: ptr<f32>,
+            out: ptr<f32>,
+            d: u32,
+            eps: f32,
+        ) {
+            shared partial: [f32; 8];
+
+            let row = gid.x;
+            let row_off = mul_wide(row, d);
+            let rx = x + row_off;
+            let ro = out + row_off;
+            let start = wave_id() * W;
+            let stride = NUM_WAVES * W;
+
+            // Pass 1: mean
+            let mut acc = splat(0.0);
+            for i in start..d step stride {
+                let m = (i + lane_id()) < d;
+                acc = acc + vload_masked(rx + i, m, 0.0);
+            }
+            let mut sum = reduce_sum(acc);
+            if const NUM_WAVES > 1 {
+                sstore(partial, wave_id(), sum);
+                barrier();
+                sum = 0.0;
+                @unroll for w in 0..NUM_WAVES {
+                    sum = sum + sload(partial, w);
+                }
+                barrier();
+            }
+            let mean = sum / (d as f32);
+            let vmean = splat(mean);
+
+            // Pass 2: variance
+            let mut var_acc = splat(0.0);
+            for i in start..d step stride {
+                let m = (i + lane_id()) < d;
+                let diff = vload_masked(rx + i, m, mean) - vmean;
+                var_acc = fma(diff, diff, var_acc);
+            }
+            let mut vsum = reduce_sum(var_acc);
+            if const NUM_WAVES > 1 {
+                sstore(partial, wave_id(), vsum);
+                barrier();
+                vsum = 0.0;
+                @unroll for w in 0..NUM_WAVES {
+                    vsum = vsum + sload(partial, w);
+                }
+                barrier();
+            }
+            let inv_std = rsqrt(vsum / (d as f32) + eps);
+            let vscale = splat(inv_std);
+
+            // Pass 3: normalize
+            for i in start..d step stride {
+                let m = (i + lane_id()) < d;
+                let y = (vload_masked(rx + i, m, 0.0) - vmean) * vscale;
+                vstore_masked(ro + i, y, m);
+            }
+        }
+    "#;
+
+    // 2) Vector shared memory (`svstore` / `svload`) + `barrier()` cross-wave ring exchange
+    let sv_ring_spcl = r#"
+        @waves(4)
+        kernel sv_ring(
+            inp: ptr<f32>,
+            out: ptr<f32>,
+        ) {
+            shared tile: [f32; 128];
+            let my_off = wave_id() * W;
+            let v = vload(inp + my_off);
+            svstore(tile, my_off, v);
+            barrier();
+            let mut peer_w = wave_id() + 1;
+            if peer_w >= NUM_WAVES {
+                peer_w = 0;
+            }
+            let r = svload(tile, peer_w * W);
+            vstore(out + my_off, r);
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+
+    // Test 1: LayerNorm on rows=11, D=1037 (non-multiple of 256, 32, 16, 8!)
+    let rows = 11usize;
+    let d = 1037usize;
+    let eps = 1e-5f32;
+    let x: Vec<f32> = (0..rows * d)
+        .map(|i| (((i * 41 + 7) % 89) as f32 - 44.0) * 0.06)
+        .collect();
+    let mut expected = vec![0.0f32; rows * d];
+    for r in 0..rows {
+        let row = &x[r * d..(r + 1) * d];
+        let mean = row.iter().map(|&v| v as f64).sum::<f64>() / d as f64;
+        let var = row.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / d as f64;
+        let inv = (1.0 / (var + eps as f64).sqrt()) as f32;
+        for c in 0..d {
+            expected[r * d + c] = ((row[c] as f64 - mean) as f32) * inv;
+        }
+    }
+
+    let run_ln = |dev: &Arc<Device>, arch: Arch| -> Vec<f32> {
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(layernorm_spcl, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let bx = dev.alloc_buffer(rows * d * 4).unwrap();
+        let bo = dev.alloc_buffer(rows * d * 4).unwrap();
+        write_f32s(&bx, &x);
+        let mut ka = [0u8; 24];
+        ka[0..8].copy_from_slice(&bx.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bo.gpu_va().to_le_bytes());
+        ka[16..20].copy_from_slice(&(d as u32).to_le_bytes());
+        ka[20..24].copy_from_slice(&eps.to_le_bytes());
+        let wg_x = if arch.is_cpu() { wg_x_for_arch(arch) } else { 256 };
+        let lds = if arch.is_cpu() { 0 } else { 32 };
+        q.dispatch_async(&kern, [rows as u32, 1, 1], [wg_x, 1, 1], lds, Some(&ka))
+            .unwrap();
+        q.sync(5000).unwrap();
+        read_f32s(&bo, rows * d)
+    };
+
+    let cpu_ln = run_ln(&cpu, cpu_arch);
+    for i in 0..rows * d {
+        assert!((cpu_ln[i] - expected[i]).abs() < 1e-4, "CPU LN mismatch at {i}");
+    }
+    if cpu_arch.can_execute(Arch::X86_64Avx2) {
+        let avx2_ln = run_ln(&cpu, Arch::X86_64Avx2);
+        for i in 0..rows * d {
+            assert!((avx2_ln[i] - expected[i]).abs() < 1e-4, "AVX2 LN mismatch at {i}");
+        }
+    }
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        let gpu_ln = run_ln(gpu_dev, gpu_arch);
+        let mut max_diff = 0.0f32;
+        for i in 0..rows * d {
+            let diff = (cpu_ln[i] - gpu_ln[i]).abs();
+            max_diff = max_diff.max(diff);
+            assert!(
+                (gpu_ln[i] - expected[i]).abs() < 1e-4,
+                "GPU 8-wave LDS LN mismatch at {i}: got={}, exp={}",
+                gpu_ln[i],
+                expected[i]
+            );
+        }
+
+        // Test 2: svstore/svload cross-wave ring exchange on 4 waves (128 threads, 512B LDS)
+        let mut q = gpu_dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(sv_ring_spcl, gpu_arch, &[]).unwrap();
+        let kern = gpu_dev.load_kernel(&bc).unwrap();
+        let inp: Vec<f32> = (0..128).map(|i| (i as f32) + 1.0).collect();
+        let bi = gpu_dev.alloc_buffer(128 * 4).unwrap();
+        let bo = gpu_dev.alloc_buffer(128 * 4).unwrap();
+        write_f32s(&bi, &inp);
+        let mut ka = [0u8; 16];
+        ka[0..8].copy_from_slice(&bi.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bo.gpu_va().to_le_bytes());
+        q.dispatch_async(&kern, [1, 1, 1], [128, 1, 1], 512, Some(&ka)).unwrap();
+        q.sync(5000).unwrap();
+        let got = read_f32s(&bo, 128);
+        for w in 0..4usize {
+            let peer = (w + 1) % 4;
+            for l in 0..32usize {
+                assert_eq!(got[w * 32 + l], inp[peer * 32 + l], "sv_ring mismatch wave {w} lane {l}");
+            }
+        }
+
+        // Also test sv_ring on CPU (NUM_WAVES=1 -> identity copy through stack shared tile!)
+        let mut cq = cpu.create_queue().unwrap();
+        let cbc = compile_to_bytecode(sv_ring_spcl, cpu_arch, &[]).unwrap();
+        let ckern = cpu.load_kernel(&cbc).unwrap();
+        let cbi = cpu.alloc_buffer(64 * 4).unwrap();
+        let cbo = cpu.alloc_buffer(64 * 4).unwrap();
+        write_f32s(&cbi, &inp[..64]);
+        let mut cka = [0u8; 16];
+        cka[0..8].copy_from_slice(&cbi.gpu_va().to_le_bytes());
+        cka[8..16].copy_from_slice(&cbo.gpu_va().to_le_bytes());
+        cq.dispatch_sync(&ckern, [1, 1, 1], [wg_x_for_arch(cpu_arch), 1, 1], Some(&cka), 5000).unwrap();
+        let cgot = read_f32s(&cbo, wg_x_for_arch(cpu_arch) as usize);
+        assert_eq!(&cgot[..], &inp[..cgot.len()]);
+
+        eprintln!(
+            "[spcl_multiwave_shared_lds] PASS: 8-wave LDS LayerNorm ({gpu_arch:?}, max|CPU-GPU|={max_diff:.2e}) + 4-wave svload/svstore ring exchange"
+        );
+    }
+}

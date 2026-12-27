@@ -89,6 +89,8 @@ let base = gid.x * 64;
 | Built-in | Type / Signature | Semantics |
 |---|---|---|
 | `W` | `const u32` | Target lane width (`32`, `16`, `8`, or `4`) |
+| `NUM_WAVES` | `const u32` | Waves per workgroup (`N` from `@waves(N)` on GPU; always `1` on CPU) |
+| `wave_id()` | `u32` | Uniform wave index `0..NUM_WAVES-1` (`0` on CPU) |
 | `gid.x`, `gid.y`, `gid.z` | `u32` | Workgroup coordinates (automatically sets `.wg_dims` on RDNA) |
 | `gdim.x`, `gdim.y` | `u32` | Grid dimensions (CPU targets; on RDNA pass via kernarg) |
 | `lane_id()` | `vec<u32>` | Per-lane index `[0, 1, ..., W - 1]` |
@@ -110,6 +112,10 @@ let base = gid.x * 64;
 | `exp2(x)`, `exp(x)`, `log2(x)`, `tanh(x)`, `sin(x)`, `cos(x)` | `f32` or `vec<f32>` | Transcendental math (hardware VOP1 on RDNA; branchless minimax SIMD on x86-64) |
 | `select(m, a, b)` | `(mask, vec<T>, vec<T>) -> vec<T>` | Per-lane ternary (`m ? a : b`) |
 | `reduce_sum(v)`, `reduce_max(v)`, `reduce_min(v)` | `(vec<f32>) -> f32` | Horizontal cross-lane reduction to uniform `f32` |
+| `shared buf: [T; N];` | declaration | Workgroup shared array (`f32`/`u32`/`i32`): hardware LDS (`.lds`) on RDNA, L1 stack on CPU |
+| `sload(buf, idx)` / `sstore(buf, idx, val)` | scalar shared | Uniform per-wave load/store in `shared` (`sstore` is lane-0 masked on RDNA) |
+| `svload(buf, idx)` / `svstore(buf, idx, v)` | vector shared | Contiguous `W`-lane load/store at `buf[idx + lane_id()]` |
+| `barrier()` | workgroup sync | `s_barrier` (RDNA 3.5) / `s_barrier_signal/wait -1` (RDNA 4) after DS wait; no-op on CPU |
 
 ---
 

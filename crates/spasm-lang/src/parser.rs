@@ -69,15 +69,28 @@ impl Parser {
         while self.cur().kind != TokKind::Eof {
             match self.cur().kind {
                 TokKind::KwConst => consts.push(self.parse_const_decl()?),
+                TokKind::AtWaves => {
+                    if kernel.is_some() {
+                        return Err(self.err("only one `kernel` definition per `.spcl` file is supported"));
+                    }
+                    self.bump();
+                    self.expect(&TokKind::LParen, "'('")?;
+                    let w = self.parse_expr()?;
+                    self.expect(&TokKind::RParen, "')'")?;
+                    if self.cur().kind != TokKind::KwKernel {
+                        return Err(self.err("expected `kernel` after `@waves(...)`"));
+                    }
+                    kernel = Some(self.parse_kernel_decl(Some(w))?);
+                }
                 TokKind::KwKernel => {
                     if kernel.is_some() {
                         return Err(self.err("only one `kernel` definition per `.spcl` file is supported"));
                     }
-                    kernel = Some(self.parse_kernel_decl()?);
+                    kernel = Some(self.parse_kernel_decl(None)?);
                 }
                 _ => {
                     return Err(self.err(format!(
-                        "expected `const` or `kernel` at top level, found {:?}",
+                        "expected `const`, `@waves`, or `kernel` at top level, found {:?}",
                         self.cur().kind
                     )))
                 }
@@ -132,7 +145,7 @@ impl Parser {
         }
     }
 
-    fn parse_kernel_decl(&mut self) -> Result<KernelDecl, LangError> {
+    fn parse_kernel_decl(&mut self, waves: Option<Expr>) -> Result<KernelDecl, LangError> {
         let sp = self.bump().span; // kernel
         let (name, _) = self.expect_ident()?;
         self.expect(&TokKind::LParen, "'('")?;
@@ -156,6 +169,7 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(KernelDecl {
             name,
+            waves,
             params,
             body,
             span: sp,
@@ -356,6 +370,26 @@ impl Parser {
                 let body = self.parse_block()?;
                 Ok(Stmt {
                     kind: StmtKind::While { cond, body },
+                    span: sp,
+                })
+            }
+            TokKind::KwShared => {
+                self.bump();
+                let (name, _) = self.expect_ident()?;
+                self.expect(&TokKind::Colon, "':'")?;
+                self.expect(&TokKind::LBracket, "'['")?;
+                let elem_ty = self.parse_scalar_type()?;
+                self.expect(&TokKind::Semi, "';'")?;
+                let count_expr = self.parse_expr()?;
+                self.expect(&TokKind::RBracket, "']'")?;
+                self.expect(&TokKind::Semi, "';'")?;
+                Ok(Stmt {
+                    kind: StmtKind::Shared(SharedDecl {
+                        name,
+                        elem_ty,
+                        count_expr,
+                        span: sp,
+                    }),
                     span: sp,
                 })
             }

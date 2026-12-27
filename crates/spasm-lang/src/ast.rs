@@ -145,8 +145,17 @@ pub enum ConstVal {
 }
 
 #[derive(Debug, Clone)]
+pub struct SharedDecl {
+    pub name: String,
+    pub elem_ty: ScalarType,
+    pub count_expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct KernelDecl {
     pub name: String,
+    pub waves: Option<Expr>,
     pub params: Vec<Param>,
     pub body: Vec<Stmt>,
     pub span: Span,
@@ -210,6 +219,7 @@ pub enum StmtKind {
     Expr(Expr),
     Asm(AsmBlock),
     Block(Vec<Stmt>),
+    Shared(SharedDecl),
     Return,
 }
 

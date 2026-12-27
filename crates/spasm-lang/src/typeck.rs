@@ -38,12 +38,24 @@ pub struct ParamLayout {
 }
 
 #[derive(Debug, Clone)]
+pub struct SharedLayout {
+    pub name: String,
+    pub elem_ty: ScalarType,
+    pub count: u32,
+    pub byte_offset: u32,
+    pub byte_size: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct CheckedProgram {
     pub kernel_name: String,
     pub params: Vec<ParamLayout>,
     pub kernarg_size: u32,
     pub consts: HashMap<String, (ScalarType, ConstVal)>,
     pub wg_dims: u8,
+    pub num_waves: u32,
+    pub shared_bufs: Vec<SharedLayout>,
+    pub lds_bytes: u32,
     pub body: Vec<Stmt>,
     pub var_types: HashMap<String, Type>,
 }
@@ -73,6 +85,26 @@ pub fn check_program(
         };
         consts.insert(c.name.clone(), (c.ty, val));
     }
+
+    // Resolve `@waves(N)`: N on GPU (1..=32), always 1 on CPU (single-wave-per-WG in thread pool).
+    let req_waves: u32 = if let Some(ref wexpr) = prog.kernel.waves {
+        let w = eval_const_int_map(&consts, wexpr)?;
+        if !(1..=32).contains(&w) {
+            return Err(LangError::new(
+                wexpr.span.line,
+                wexpr.span.col,
+                format!("`@waves({w})` must be between 1 and 32"),
+            ));
+        }
+        w as u32
+    } else {
+        1
+    };
+    let num_waves = if target.arch.is_cpu() { 1 } else { req_waves };
+    consts.insert(
+        "NUM_WAVES".to_owned(),
+        (ScalarType::U32, ConstVal::Int(num_waves as i64)),
+    );
 
     // Compute C-struct kernarg layout
     let mut params = Vec::new();
@@ -107,11 +139,16 @@ pub fn check_program(
         var_types,
         wg_dims: 1,
         target,
+        shared_bufs: Vec::new(),
+        shared_map: HashMap::new(),
+        lds_bytes: 0,
     };
 
     let body = ctx.check_block(&prog.kernel.body)?;
     let wg_dims = ctx.wg_dims;
     let var_types = ctx.var_types;
+    let shared_bufs = ctx.shared_bufs;
+    let lds_bytes = (ctx.lds_bytes + 15) & !15;
 
     Ok(CheckedProgram {
         kernel_name: prog.kernel.name.clone(),
@@ -119,6 +156,9 @@ pub fn check_program(
         kernarg_size,
         consts,
         wg_dims,
+        num_waves,
+        shared_bufs,
+        lds_bytes,
         body,
         var_types,
     })
@@ -167,6 +207,52 @@ struct CheckCtx<'a> {
     var_types: HashMap<String, Type>,
     wg_dims: u8,
     target: TargetProps,
+    shared_bufs: Vec<SharedLayout>,
+    shared_map: HashMap<String, ScalarType>,
+    lds_bytes: u32,
+}
+
+fn eval_const_int_map(
+    consts: &HashMap<String, (ScalarType, ConstVal)>,
+    e: &Expr,
+) -> Result<i64, LangError> {
+    match &e.kind {
+        ExprKind::IntLit(v) => Ok(*v),
+        ExprKind::Ident(n) => match consts.get(n) {
+            Some((_, ConstVal::Int(v))) => Ok(*v),
+            _ => Err(LangError::new(
+                e.span.line,
+                e.span.col,
+                format!("'{n}' is not a compile-time integer constant"),
+            )),
+        },
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => Ok(-eval_const_int_map(consts, expr)?),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let a = eval_const_int_map(consts, lhs)?;
+            let b = eval_const_int_map(consts, rhs)?;
+            match op {
+                BinOp::Add => Ok(a + b),
+                BinOp::Sub => Ok(a - b),
+                BinOp::Mul => Ok(a * b),
+                BinOp::Div if b != 0 => Ok(a / b),
+                BinOp::Shl => Ok(a << b),
+                BinOp::Shr => Ok(a >> b),
+                _ => Err(LangError::new(
+                    e.span.line,
+                    e.span.col,
+                    "unsupported operator in compile-time integer expression",
+                )),
+            }
+        }
+        _ => Err(LangError::new(
+            e.span.line,
+            e.span.col,
+            "expected compile-time integer expression",
+        )),
+    }
 }
 
 impl<'a> CheckCtx<'a> {
@@ -231,43 +317,7 @@ impl<'a> CheckCtx<'a> {
     }
 
     fn eval_const_int(&self, e: &Expr) -> Result<i64, LangError> {
-        match &e.kind {
-            ExprKind::IntLit(v) => Ok(*v),
-            ExprKind::Ident(n) => match self.consts.get(n) {
-                Some((_, ConstVal::Int(v))) => Ok(*v),
-                _ => Err(LangError::new(
-                    e.span.line,
-                    e.span.col,
-                    format!("'{n}' is not a compile-time integer constant"),
-                )),
-            },
-            ExprKind::Unary {
-                op: UnOp::Neg,
-                expr,
-            } => Ok(-self.eval_const_int(expr)?),
-            ExprKind::Binary { op, lhs, rhs } => {
-                let a = self.eval_const_int(lhs)?;
-                let b = self.eval_const_int(rhs)?;
-                match op {
-                    BinOp::Add => Ok(a + b),
-                    BinOp::Sub => Ok(a - b),
-                    BinOp::Mul => Ok(a * b),
-                    BinOp::Div if b != 0 => Ok(a / b),
-                    BinOp::Shl => Ok(a << b),
-                    BinOp::Shr => Ok(a >> b),
-                    _ => Err(LangError::new(
-                        e.span.line,
-                        e.span.col,
-                        "unsupported operator in compile-time integer expression",
-                    )),
-                }
-            }
-            _ => Err(LangError::new(
-                e.span.line,
-                e.span.col,
-                "expected compile-time integer expression",
-            )),
-        }
+        eval_const_int_map(self.consts, e)
     }
 
     fn check_block(&mut self, stmts: &[Stmt]) -> Result<Vec<Stmt>, LangError> {
@@ -589,6 +639,49 @@ impl<'a> CheckCtx<'a> {
                     span: sp,
                 })
             }
+            StmtKind::Shared(sd) => {
+                if !matches!(sd.elem_ty, ScalarType::F32 | ScalarType::U32 | ScalarType::I32) {
+                    return Err(LangError::new(
+                        sd.span.line,
+                        sd.span.col,
+                        format!("`shared` currently supports 32-bit element types (f32/u32/i32), got '{}'", sd.elem_ty),
+                    ));
+                }
+                let cnt = self.eval_const_int(&sd.count_expr)?;
+                if !(1..=16384).contains(&cnt) {
+                    return Err(LangError::new(
+                        sd.count_expr.span.line,
+                        sd.count_expr.span.col,
+                        format!("`shared` array length {cnt} must be in 1..=16384"),
+                    ));
+                }
+                if self.shared_map.contains_key(&sd.name) {
+                    return Err(LangError::new(
+                        sd.span.line,
+                        sd.span.col,
+                        format!("duplicate `shared` declaration '{}'", sd.name),
+                    ));
+                }
+                let byte_offset = (self.lds_bytes + 15) & !15;
+                let byte_size = (cnt as u32) * sd.elem_ty.size_bytes();
+                if byte_offset + byte_size > 65536 {
+                    return Err(LangError::new(
+                        sd.span.line,
+                        sd.span.col,
+                        "total `shared` memory exceeds 64 KiB LDS limit",
+                    ));
+                }
+                self.lds_bytes = byte_offset + byte_size;
+                self.shared_map.insert(sd.name.clone(), sd.elem_ty);
+                self.shared_bufs.push(SharedLayout {
+                    name: sd.name.clone(),
+                    elem_ty: sd.elem_ty,
+                    count: cnt as u32,
+                    byte_offset,
+                    byte_size,
+                });
+                Ok(st.clone())
+            }
             StmtKind::Block(inner) => {
                 let checked = self.check_block(inner)?;
                 Ok(Stmt {
@@ -747,6 +840,78 @@ impl<'a> CheckCtx<'a> {
             "lane_id" => {
                 expect_n(0)?;
                 Ok(Type::Vec(ScalarType::U32))
+            }
+            "wave_id" => {
+                expect_n(0)?;
+                Ok(Type::Scalar(ScalarType::U32))
+            }
+            "barrier" => {
+                expect_n(0)?;
+                Ok(Type::Scalar(ScalarType::U32))
+            }
+            "sload" => {
+                expect_n(2)?;
+                let ExprKind::Ident(ref bname) = args[0].kind else {
+                    return Err(LangError::new(sp.line, sp.col, "`sload` 1st argument must be a `shared` array name"));
+                };
+                let Some(&elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(sp.line, sp.col, format!("unknown `shared` array '{bname}'")));
+                };
+                let idx_ty = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                if !matches!(idx_ty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`sload` index must be u32/i32, got '{idx_ty}'")));
+                }
+                Ok(Type::Scalar(elem))
+            }
+            "sstore" => {
+                expect_n(3)?;
+                let ExprKind::Ident(ref bname) = args[0].kind else {
+                    return Err(LangError::new(sp.line, sp.col, "`sstore` 1st argument must be a `shared` array name"));
+                };
+                let Some(&elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(sp.line, sp.col, format!("unknown `shared` array '{bname}'")));
+                };
+                let idx_ty = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                if !matches!(idx_ty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`sstore` index must be u32/i32, got '{idx_ty}'")));
+                }
+                let val_ty = self.check_expr(&args[2], Some(Type::Scalar(elem)))?;
+                if val_ty != Type::Scalar(elem) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`sstore` value mismatch: expected '{elem}', got '{val_ty}'")));
+                }
+                Ok(Type::Scalar(ScalarType::U32))
+            }
+            "svload" => {
+                expect_n(2)?;
+                let ExprKind::Ident(ref bname) = args[0].kind else {
+                    return Err(LangError::new(sp.line, sp.col, "`svload` 1st argument must be a `shared` array name"));
+                };
+                let Some(&elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(sp.line, sp.col, format!("unknown `shared` array '{bname}'")));
+                };
+                let idx_ty = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                if !matches!(idx_ty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`svload` index must be u32/i32, got '{idx_ty}'")));
+                }
+                Ok(Type::Vec(elem))
+            }
+            "svstore" => {
+                expect_n(3)?;
+                let ExprKind::Ident(ref bname) = args[0].kind else {
+                    return Err(LangError::new(sp.line, sp.col, "`svstore` 1st argument must be a `shared` array name"));
+                };
+                let Some(&elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(sp.line, sp.col, format!("unknown `shared` array '{bname}'")));
+                };
+                let idx_ty = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                if !matches!(idx_ty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`svstore` index must be u32/i32, got '{idx_ty}'")));
+                }
+                let val_ty = self.check_expr(&args[2], Some(Type::Vec(elem)))?;
+                if val_ty != Type::Vec(elem) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`svstore` value mismatch: expected 'vec<{elem}>', got '{val_ty}'")));
+                }
+                Ok(Type::Scalar(ScalarType::U32))
             }
             "splat" => {
                 expect_n(1)?;
@@ -1053,6 +1218,12 @@ fn subst_ident_stmts(stmts: &[Stmt], var: &str, val: i64) -> Vec<Stmt> {
                     .fallback
                     .as_ref()
                     .map(|fb| subst_ident_stmts(fb, var, val)),
+            }),
+            StmtKind::Shared(sd) => StmtKind::Shared(SharedDecl {
+                name: sd.name.clone(),
+                elem_ty: sd.elem_ty,
+                count_expr: subst_ident_expr(&sd.count_expr, var, val),
+                span: sd.span,
             }),
             StmtKind::Block(inner) => StmtKind::Block(subst_ident_stmts(inner, var, val)),
             StmtKind::Return => StmtKind::Return,
