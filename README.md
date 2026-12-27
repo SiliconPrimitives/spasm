@@ -4,14 +4,14 @@
   <img alt="spasm" src="images/spasm-logo-light.svg">
 </picture>
 
-Silicon Primitives Assembler: a zero-dependency Rust RDNA 3.5 (`gfx1150`–`gfx1153`) and RDNA4 (`gfx1200` / `gfx1201`) GPU assembler, disassembler, Linux `/dev/kfd` user-mode compute runtime, and C ABI.
+Silicon Primitives Assembler: a zero-dependency Rust GPU & CPU assembler, disassembler, compute runtime, and C ABI supporting AMD RDNA 3.5 (`gfx1150`–`gfx1153`), RDNA4 (`gfx1200` / `gfx1201`), and host x86-64 (`x86_64`, `x86_64_avx2`, `x86_64_avx512`).
 
 No ROCm, HIP, LLVM, Vulkan, or external Rust crate dependencies are required at build or runtime.
 
 ## Workspace Layout
 
-- `crates/spasm-isa` - RDNA 3.5 (`gfx1150`–`gfx1153`) and RDNA4 (`gfx1200`/`gfx1201`) instruction tables, macro preprocessor (`.include`, `.macro`, `.for`, `.rfor`, `.if`/`.setstr`, external `-D KEY=VAL` defines), text assembler, disassembler, `SPPACK` (`SPPK` v1) LZ4-compressed kernel archive with hierarchical target overlays, flat bytecode format, and machine-code lowering.
-- `crates/spasm-runtime` - Linux `/dev/kfd` topology discovery, semantic GPU memory management (`Device`, `DeviceVisible`, `HostCoherent`, `HostCached`), kernel descriptor generation, and user-mode PM4 / AQL compute queues + hardware SDMA copy queues with GPU timeline events.
+- `crates/spasm-isa` - RDNA 3.5 (`gfx1150`–`gfx1153`), RDNA4 (`gfx1200`/`gfx1201`), and x86-64 (scalar + AVX2/FMA/F16C + AVX-512F/BW/DQ/VL/VNNI/BF16) encoders/assemblers/disassemblers, macro preprocessor (`.include`, `.macro`, `.for`, `.rfor`, `.if`/`.setstr`, external `-D KEY=VAL` defines), `SPPACK` (`SPPK` v1) LZ4-compressed kernel archive with hierarchical target overlays, flat bytecode format, and machine-code lowering.
+- `crates/spasm-runtime` - Linux `/dev/kfd` GPU topology discovery & PM4/AQL/SDMA runtime, plus host x86-64 W^X JIT loader and zero-dependency multi-core workgroup thread pool (`CpuQueue`), unified semantic memory management (`Device`, `DeviceVisible`, `HostCoherent`, `HostCached`), command-buffer replay, and timeline events.
 - `crates/spasm-capi` - Slim, zero-exposed-struct C11 ABI library (`libspasm.so` and `libspasm.a`) with 100% opaque handles defined in `include/spasm/spasm.h`.
 - `crates/spasm-cli` - Command-line assembler, preprocessor, disassembler, verifier, and `SPPACK` archiver (`spasm`).
 - `examples/` - Standalone C and `.spasm` examples (`proof_of_life`, `vector_add`, `gemv_f16`, `run_asm`, `bench_async`).
@@ -56,7 +56,7 @@ cargo test -p spasm-isa
 
 Supported assembly directives:
 
-- `.arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201`
+- `.arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201|x86_64|x86_64_avx2|x86_64_avx512`
 - `.lds <bytes>`
 - `.kernarg <bytes>` (alias: `.kernarg_size`)
 - `.wg_dims 1|2|3`

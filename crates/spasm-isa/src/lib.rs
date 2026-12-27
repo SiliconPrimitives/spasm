@@ -6,6 +6,7 @@ pub mod pack;
 pub mod preprocess;
 pub mod rdna35;
 pub mod rdna4;
+pub mod x86_64;
 
 pub use asm::{assemble, assemble_with_includes, assemble_with_options, AsmError, SourceLoc};
 pub use pack::{build_effective_defines, Pack, PackCodec, PackError};
@@ -18,7 +19,7 @@ pub use rdna4::{
 };
 use std::fmt;
 
-/// Target GPU architectures supported by `spasm-isa`.
+/// Target architectures supported by `spasm-isa` (AMD RDNA GPUs and x86-64 CPUs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Arch {
@@ -28,6 +29,9 @@ pub enum Arch {
     Rdna35Gfx1153 = 110503,
     Rdna4Gfx1200 = 120000,
     Rdna4Gfx1201 = 120001,
+    X86_64Baseline = 0x0086_0000,
+    X86_64Avx2 = 0x0086_0002,
+    X86_64Avx512 = 0x0086_0005,
 }
 
 impl Arch {
@@ -39,6 +43,9 @@ impl Arch {
             110503 => Some(Self::Rdna35Gfx1153),
             120000 => Some(Self::Rdna4Gfx1200),
             120001 => Some(Self::Rdna4Gfx1201),
+            0x0086_0000 => Some(Self::X86_64Baseline),
+            0x0086_0002 => Some(Self::X86_64Avx2),
+            0x0086_0005 => Some(Self::X86_64Avx512),
             _ => None,
         }
     }
@@ -51,6 +58,9 @@ impl Arch {
             "gfx1153" => Some(Self::Rdna35Gfx1153),
             "gfx1200" => Some(Self::Rdna4Gfx1200),
             "rdna4" | "gfx12" | "gfx1201" => Some(Self::Rdna4Gfx1201),
+            "x86_64" | "x86-64" | "amd64" => Some(Self::X86_64Baseline),
+            "x86_64_avx2" | "x86-64-avx2" | "avx2" => Some(Self::X86_64Avx2),
+            "x86_64_avx512" | "x86-64-avx512" | "avx512" => Some(Self::X86_64Avx512),
             _ => None,
         }
     }
@@ -63,6 +73,7 @@ impl Arch {
             | Self::Rdna35Gfx1153
             | Self::Rdna4Gfx1200
             | Self::Rdna4Gfx1201 => "amd",
+            Self::X86_64Baseline | Self::X86_64Avx2 | Self::X86_64Avx512 => "cpu",
         }
     }
 
@@ -74,6 +85,7 @@ impl Arch {
             | Self::Rdna35Gfx1153
             | Self::Rdna4Gfx1200
             | Self::Rdna4Gfx1201 => "rdna",
+            Self::X86_64Baseline | Self::X86_64Avx2 | Self::X86_64Avx512 => "x86_64",
         }
     }
 
@@ -84,6 +96,9 @@ impl Arch {
             | Self::Rdna35Gfx1152
             | Self::Rdna35Gfx1153 => "rdna35",
             Self::Rdna4Gfx1200 | Self::Rdna4Gfx1201 => "rdna4",
+            Self::X86_64Baseline => "x86_64",
+            Self::X86_64Avx2 => "avx2",
+            Self::X86_64Avx512 => "avx512",
         }
     }
 
@@ -95,6 +110,9 @@ impl Arch {
             Self::Rdna35Gfx1153 => "gfx1153",
             Self::Rdna4Gfx1200 => "gfx1200",
             Self::Rdna4Gfx1201 => "gfx1201",
+            Self::X86_64Baseline => "x86_64",
+            Self::X86_64Avx2 => "x86_64_avx2",
+            Self::X86_64Avx512 => "x86_64_avx512",
         }
     }
 
@@ -106,6 +124,9 @@ impl Arch {
             Self::Rdna35Gfx1153 => &["amd/rdna/rdna35/gfx1153", "amd/rdna/rdna35", "amd/rdna", "common"],
             Self::Rdna4Gfx1200 => &["amd/rdna/rdna4/gfx1200", "amd/rdna/rdna4", "amd/rdna", "common"],
             Self::Rdna4Gfx1201 => &["amd/rdna/rdna4/gfx1201", "amd/rdna/rdna4", "amd/rdna", "common"],
+            Self::X86_64Baseline => &["cpu/x86_64", "cpu", "common"],
+            Self::X86_64Avx2 => &["cpu/x86_64/avx2", "cpu/x86_64", "cpu", "common"],
+            Self::X86_64Avx512 => &["cpu/x86_64/avx512", "cpu/x86_64/avx2", "cpu/x86_64", "cpu", "common"],
         }
     }
 
@@ -134,6 +155,29 @@ impl Arch {
 
     pub fn is_rdna4(self) -> bool {
         matches!(self, Self::Rdna4Gfx1200 | Self::Rdna4Gfx1201)
+    }
+
+    pub fn is_x86_64(self) -> bool {
+        matches!(
+            self,
+            Self::X86_64Baseline | Self::X86_64Avx2 | Self::X86_64Avx512
+        )
+    }
+
+    pub fn is_cpu(self) -> bool {
+        self.is_x86_64()
+    }
+
+    /// True if a device running `self` can execute bytecode compiled for `kernel_arch`.
+    pub fn can_execute(self, kernel_arch: Arch) -> bool {
+        match (self, kernel_arch) {
+            (a, b) if a.is_rdna35() && b.is_rdna35() => true,
+            (a, b) if a.is_rdna4() && b.is_rdna4() => true,
+            (Self::X86_64Avx512, b) if b.is_x86_64() => true,
+            (Self::X86_64Avx2, Self::X86_64Baseline | Self::X86_64Avx2) => true,
+            (Self::X86_64Baseline, Self::X86_64Baseline) => true,
+            _ => false,
+        }
     }
 }
 
@@ -271,6 +315,16 @@ pub enum Op {
         sdst: u8,
         label: u32,
     },
+    /// Pre-encoded x86-64 instruction bytes (1..=15 bytes).
+    X86_64Raw {
+        bytes: [u8; 15],
+        len: u8,
+    },
+    /// Symbolic rel32 x86-64 branch/call (`jmp`, `jcc`, `call`).
+    X86_64Branch {
+        kind: u8,
+        label: u32,
+    },
 }
 
 const BYTECODE_MAGIC: [u8; 4] = *b"SPMB";
@@ -295,6 +349,8 @@ const TAG_RDNA4_RAW: u8 = 0x20;
 const TAG_RDNA4_BRANCH_RAW: u8 = 0x21;
 const TAG_RDNA35_RAW: u8 = 0x30;
 const TAG_RDNA35_BRANCH_RAW: u8 = 0x31;
+const TAG_X86_64_RAW: u8 = 0x40;
+const TAG_X86_64_BRANCH: u8 = 0x41;
 
 /// Programmatic kernel builder emitting a flat instruction stream into bytecode.
 #[derive(Debug, Clone)]
@@ -394,6 +450,15 @@ impl Builder {
         if !self.arch.is_rdna35() {
             return Err(IsaError::InvalidInstruction(
                 "instruction requires an RDNA 3.5 target",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_x86_64(&self) -> Result<(), IsaError> {
+        if !self.arch.is_x86_64() {
+            return Err(IsaError::InvalidInstruction(
+                "instruction requires an x86-64 target",
             ));
         }
         Ok(())
@@ -696,6 +761,31 @@ impl Builder {
         Ok(())
     }
 
+    pub fn emit_x86_64_raw(&mut self, bytes: &[u8]) -> Result<(), IsaError> {
+        self.require_x86_64()?;
+        if bytes.is_empty() || bytes.len() > 15 {
+            return Err(IsaError::InvalidInstruction(
+                "raw x86-64 instruction must be 1..=15 bytes",
+            ));
+        }
+        let mut buf = [0u8; 15];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        self.ops.push(Op::X86_64Raw {
+            bytes: buf,
+            len: bytes.len() as u8,
+        });
+        Ok(())
+    }
+
+    pub fn emit_x86_64_branch(&mut self, kind: u8, label: u32) -> Result<(), IsaError> {
+        self.require_x86_64()?;
+        if label >= self.next_label {
+            return Err(IsaError::InvalidInstruction("unknown branch target label"));
+        }
+        self.ops.push(Op::X86_64Branch { kind, label });
+        Ok(())
+    }
+
     /// Serialize the instruction stream into flat `spasm` bytecode.
     pub fn finalize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(24 + self.ops.len() * 10);
@@ -913,6 +1003,16 @@ impl Builder {
                     out.push(u8::from(is_sopk));
                     out.push(opcode);
                     out.push(sdst);
+                    out.extend_from_slice(&label.to_le_bytes());
+                }
+                Op::X86_64Raw { bytes, len } => {
+                    out.push(TAG_X86_64_RAW);
+                    out.push(len);
+                    out.extend_from_slice(&bytes[..(len as usize).min(15)]);
+                }
+                Op::X86_64Branch { kind, label } => {
+                    out.push(TAG_X86_64_BRANCH);
+                    out.push(kind);
                     out.extend_from_slice(&label.to_le_bytes());
                 }
             }
@@ -1449,6 +1549,22 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
                     label,
                 });
             }
+            TAG_X86_64_RAW => {
+                let len = read_u8(bytes, &mut pos)?;
+                if len == 0 || len > 15 {
+                    return Err(IsaError::InvalidBytecode("invalid raw x86-64 instruction length"));
+                }
+                let mut buf = [0u8; 15];
+                for b in buf.iter_mut().take(len as usize) {
+                    *b = read_u8(bytes, &mut pos)?;
+                }
+                ops.push(Op::X86_64Raw { bytes: buf, len });
+            }
+            TAG_X86_64_BRANCH => {
+                let kind = read_u8(bytes, &mut pos)?;
+                let label = read_u32(bytes, &mut pos)?;
+                ops.push(Op::X86_64Branch { kind, label });
+            }
             _ => return Err(IsaError::InvalidBytecode("unknown instruction tag")),
         }
     }
@@ -1466,15 +1582,29 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
     })
 }
 
-/// Lowered machine code + kernel descriptor resource metadata (architecture-agnostic).
+/// Lowered machine code + resource metadata (architecture-agnostic).
 #[derive(Debug, Clone)]
 pub struct LoweredKernel {
     pub arch: Arch,
+    /// Fixed-width 32-bit machine words (populated for RDNA targets).
     pub words: Vec<u32>,
+    /// Variable-length machine bytes (populated for byte-oriented targets such as x86-64).
+    pub code: Vec<u8>,
     pub vgpr_count: u32,
     pub lds_bytes: u32,
     pub kernarg_size: u32,
     pub kernel_flags: u16,
+}
+
+impl LoweredKernel {
+    /// Total lowered machine code size in bytes.
+    pub fn code_len_bytes(&self) -> usize {
+        if self.arch.is_x86_64() {
+            self.code.len()
+        } else {
+            self.words.len() * 4
+        }
+    }
 }
 
 /// Peek the target `Arch` stored in the `spasm` bytecode header without decoding all ops.
@@ -1489,14 +1619,26 @@ pub fn bytecode_arch(bytes: &[u8]) -> Result<Arch, IsaError> {
     Arch::from_u32(arch_raw).ok_or(IsaError::UnsupportedArch(arch_raw))
 }
 
-/// Lower `spasm` bytecode for its target architecture (RDNA 3.5 or RDNA4).
+/// Lower `spasm` bytecode for its target architecture (RDNA 3.5, RDNA4, or x86-64).
 pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredKernel, IsaError> {
     let arch = bytecode_arch(bytecode)?;
-    if arch.is_rdna35() {
+    if arch.is_x86_64() {
+        let l = x86_64::lower_detailed(bytecode)?;
+        Ok(LoweredKernel {
+            arch,
+            words: Vec::new(),
+            code: l.code,
+            vgpr_count: 0,
+            lds_bytes: l.lds_bytes,
+            kernarg_size: l.kernarg_size,
+            kernel_flags: l.kernel_flags,
+        })
+    } else if arch.is_rdna35() {
         let l = rdna35::lower_detailed(bytecode)?;
         Ok(LoweredKernel {
             arch,
             words: l.words,
+            code: Vec::new(),
             vgpr_count: l.vgpr_count,
             lds_bytes: l.lds_bytes,
             kernarg_size: l.kernarg_size,
@@ -1507,6 +1649,7 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredKernel, IsaError> {
         Ok(LoweredKernel {
             arch,
             words: l.words,
+            code: Vec::new(),
             vgpr_count: l.vgpr_count,
             lds_bytes: l.lds_bytes,
             kernarg_size: l.kernarg_size,
@@ -1537,10 +1680,12 @@ pub fn lower_to_words(bytecode: &[u8]) -> Result<(Vec<u32>, u32, u32, u32), IsaE
     Ok((l.words, l.vgpr_count, l.lds_bytes, l.kernarg_size))
 }
 
-/// Disassemble `spasm` bytecode by lowering it to native machine words and decoding via the table.
+/// Disassemble `spasm` bytecode by lowering it to native machine code and decoding it.
 pub fn disassemble_bytecode(bytecode: &[u8]) -> Result<String, IsaError> {
     let l = lower_detailed(bytecode)?;
-    if l.arch.is_rdna35() {
+    if l.arch.is_x86_64() {
+        x86_64::disassemble_to_string(&l.code)
+    } else if l.arch.is_rdna35() {
         rdna35::disassemble_to_string(&l.words, false)
     } else {
         rdna4::disassemble_to_string(&l.words, false)

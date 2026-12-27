@@ -254,6 +254,11 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredRdna4, IsaError> {
                     "RDNA 3.5 instruction op cannot be lowered for RDNA4 target",
                 ));
             }
+            Op::X86_64Raw { .. } | Op::X86_64Branch { .. } => {
+                return Err(IsaError::InvalidInstruction(
+                    "x86-64 instruction op cannot be lowered for RDNA4 target",
+                ));
+            }
         }
     }
 

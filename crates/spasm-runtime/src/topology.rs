@@ -27,13 +27,22 @@ pub struct GpuNodeInfo {
 }
 
 impl GpuNodeInfo {
-    /// Recognized ISA architecture for this GPU node (if supported).
+    /// Recognized ISA architecture for this device node (if supported).
     pub fn arch(&self) -> Option<spasm_isa::Arch> {
         spasm_isa::Arch::from_u32(self.gfx_target_version)
     }
 
-    /// Lowercase PCI bus ID formatted as `"domain:bus:device.function"` (e.g. `"0000:09:00.0"`).
+    /// True if this device is a host CPU rather than a KFD GPU.
+    pub fn is_cpu(&self) -> bool {
+        self.arch().is_some_and(spasm_isa::Arch::is_cpu)
+    }
+
+    /// Lowercase PCI bus ID formatted as `"domain:bus:device.function"` (e.g. `"0000:09:00.0"`),
+    /// or `"cpu0"` for host CPU devices.
     pub fn pci_bus_id(&self) -> String {
+        if self.is_cpu() {
+            return "cpu0".to_owned();
+        }
         let bus = (self.pci_location_id >> 8) & 0xFF;
         let dev = (self.pci_location_id >> 3) & 0x1F;
         let func = self.pci_location_id & 0x07;

@@ -2406,10 +2406,31 @@ where
                         self.arch_gen = Some(11);
                         self.symbols.insert("__GFX11__".to_owned(), 1);
                         self.symbols.remove("__GFX12__");
+                        self.symbols.remove("__X86_64__");
+                        self.symbols.remove("__AVX2__");
+                        self.symbols.remove("__AVX512__");
                     } else if arch_tok.starts_with("gfx12") {
                         self.arch_gen = Some(12);
                         self.symbols.insert("__GFX12__".to_owned(), 1);
                         self.symbols.remove("__GFX11__");
+                        self.symbols.remove("__X86_64__");
+                        self.symbols.remove("__AVX2__");
+                        self.symbols.remove("__AVX512__");
+                    } else if arch_tok.starts_with("x86") || arch_tok == "amd64" || arch_tok == "avx2" || arch_tok == "avx512" {
+                        self.arch_gen = None;
+                        self.symbols.remove("__GFX11__");
+                        self.symbols.remove("__GFX12__");
+                        self.symbols.insert("__X86_64__".to_owned(), 1);
+                        if arch_tok.contains("avx512") {
+                            self.symbols.insert("__AVX2__".to_owned(), 1);
+                            self.symbols.insert("__AVX512__".to_owned(), 1);
+                        } else if arch_tok.contains("avx2") {
+                            self.symbols.insert("__AVX2__".to_owned(), 1);
+                            self.symbols.remove("__AVX512__");
+                        } else {
+                            self.symbols.remove("__AVX2__");
+                            self.symbols.remove("__AVX512__");
+                        }
                     }
                 }
                 self.emit_line(src_line, &final_dir);

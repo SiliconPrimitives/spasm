@@ -70,7 +70,9 @@ fn make_fs_resolver(
 
 fn parse_arch(s: &str) -> Arch {
     Arch::from_name(s).unwrap_or_else(|| {
-        eprintln!("error: unsupported arch '{s}' (expected gfx1150..gfx1153 or gfx1200..gfx1201)");
+        eprintln!(
+            "error: unsupported arch '{s}' (expected gfx1150..gfx1153, gfx1200..gfx1201, x86_64, x86_64_avx2, or x86_64_avx512)"
+        );
         process::exit(1);
     })
 }
@@ -284,7 +286,9 @@ fn main() {
                 eprintln!("error: {e}");
                 process::exit(1);
             });
-            let text = if l.arch.is_rdna35() {
+            let text = if l.arch.is_x86_64() {
+                spasm_isa::x86_64::disassemble_to_string(&l.code)
+            } else if l.arch.is_rdna35() {
                 rdna35::disassemble_to_string(&l.words, false)
             } else {
                 rdna4::disassemble_to_string(&l.words, false)
@@ -293,13 +297,22 @@ fn main() {
                 eprintln!("error: {e}");
                 process::exit(1);
             });
-            println!(
-                "; OK: {} bytes bytecode -> {} bytes machine code ({} VGPRs, {} bytes LDS)",
-                bc.len(),
-                l.words.len() * 4,
-                l.vgpr_count,
-                l.lds_bytes
-            );
+            if l.arch.is_x86_64() {
+                println!(
+                    "; OK: {} bytes bytecode -> {} bytes machine code ({})",
+                    bc.len(),
+                    l.code.len(),
+                    l.arch.model()
+                );
+            } else {
+                println!(
+                    "; OK: {} bytes bytecode -> {} bytes machine code ({} VGPRs, {} bytes LDS)",
+                    bc.len(),
+                    l.words.len() * 4,
+                    l.vgpr_count,
+                    l.lds_bytes
+                );
+            }
             print!("{text}");
         }
         "pack" => {

@@ -119,15 +119,7 @@ fn strip_comment(line: &str) -> &str {
 }
 
 fn parse_arch_name(name: &str) -> Option<Arch> {
-    match name.to_ascii_lowercase().as_str() {
-        "rdna35" | "rdna3.5" | "gfx115" | "gfx1150" => Some(Arch::Rdna35Gfx1150),
-        "gfx1151" => Some(Arch::Rdna35Gfx1151),
-        "gfx1152" => Some(Arch::Rdna35Gfx1152),
-        "gfx1153" => Some(Arch::Rdna35Gfx1153),
-        "gfx1200" => Some(Arch::Rdna4Gfx1200),
-        "rdna4" | "gfx12" | "gfx1201" => Some(Arch::Rdna4Gfx1201),
-        _ => None,
-    }
+    Arch::from_name(name)
 }
 
 pub(crate) fn parse_i64(s: &str) -> Result<i64, String> {
@@ -1211,6 +1203,11 @@ fn assemble_expanded(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>
             continue;
         };
 
+        if arch.is_x86_64() {
+            crate::x86_64::asm::assemble_line_x86_64(&mut builder, &label_map, raw)
+                .map_err(|msg| AsmError::new(line_no, msg))?;
+            continue;
+        }
         if arch.is_rdna35() {
             asm_rdna35::assemble_line_rdna35(&mut builder, &label_map, raw)
                 .map_err(|msg| AsmError::new(line_no, msg))?;

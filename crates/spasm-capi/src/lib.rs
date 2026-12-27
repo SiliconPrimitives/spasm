@@ -428,14 +428,25 @@ pub unsafe extern "C" fn spasm_ctx_device_get_u64(
             },
             PROP_SHARED_MEM_BYTES => (info.lds_size_in_kb as u64) * 1024,
             PROP_L2_BYTES => info.l2_bytes,
-            PROP_SUBGROUP_MIN => info.wave_front_size.max(32) as u64,
+            PROP_SUBGROUP_MIN => if info.is_cpu() {
+                info.wave_front_size.max(4) as u64
+            } else {
+                info.wave_front_size.max(32) as u64
+            },
             PROP_SUBGROUP_MAX => match info.arch() {
                 Some(a) if a.is_rdna35() || a.is_rdna4() => 64,
+                Some(a) if a.is_cpu() => info.wave_front_size.max(4) as u64,
                 _ => info.wave_front_size.max(32) as u64,
             },
             PROP_IS_UNIFIED_MEM => if info.is_apu { 1 } else { 0 },
             PROP_HAS_DISPLAY => if info.has_display { 1 } else { 0 },
-            PROP_DRM_RENDER_MINOR => info.drm_render_minor as u64,
+            PROP_DRM_RENDER_MINOR => {
+                if info.is_cpu() {
+                    set_last_error("DRM render minor is not applicable to CPU devices");
+                    return SPASM_ERR_UNSUPPORTED;
+                }
+                info.drm_render_minor as u64
+            }
             _ => {
                 set_last_error(format!("unsupported u64 property 0x{:04x}", prop.0));
                 return SPASM_ERR_UNSUPPORTED;
