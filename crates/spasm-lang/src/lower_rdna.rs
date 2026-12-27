@@ -79,6 +79,9 @@ struct RdnaLower<'a> {
     any_pending_vstores: bool,
     pending_store_roots: HashSet<String>,
     pending_store_unknown: bool,
+    // Read-only uniform scalar K$ load tracking
+    has_issued_store: bool,
+    loop_depth: u32,
 }
 
 pub fn lower_to_rdna(prog: &CheckedProgram, arch: Arch) -> Result<String, LangError> {
@@ -102,6 +105,8 @@ pub fn lower_to_rdna(prog: &CheckedProgram, arch: Arch) -> Result<String, LangEr
         any_pending_vstores: false,
         pending_store_roots: HashSet::new(),
         pending_store_unknown: false,
+        has_issued_store: false,
+        loop_depth: 0,
     };
     ctx.emit_program()?;
     Ok(ctx.out)
@@ -299,6 +304,7 @@ impl<'a> RdnaLower<'a> {
 
     fn mark_pending_vstore(&mut self, ptr_expr: &Expr) {
         self.any_pending_vstores = true;
+        self.has_issued_store = true;
         if let Some(root) = ptr_root_name(ptr_expr) {
             self.pending_store_roots.insert(root.to_owned());
         } else {
@@ -337,6 +343,142 @@ impl<'a> RdnaLower<'a> {
             },
             _ => None,
         }
+    }
+
+    /// Return `Some(shift)` if `e` (or `splat(e)`) is a compile-time power-of-2 integer in `2..=2^30`.
+    fn try_pow2_shift(&self, e: &Expr) -> Option<u32> {
+        let inner = match &e.kind {
+            ExprKind::Call { name, args } if name == "splat" && args.len() == 1 => &args[0],
+            _ => e,
+        };
+        let v = match &inner.kind {
+            ExprKind::IntLit(v) => *v,
+            ExprKind::Ident(n) => match self.prog.consts.get(n) {
+                Some((ConstType::Scalar(ty), ConstVal::Int(v))) if !ty.is_64bit() => *v,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if v >= 2 && v <= (1i64 << 30) && (v as u32).is_power_of_two() {
+            Some((v as u32).trailing_zeros())
+        } else {
+            None
+        }
+    }
+
+    /// Return `Some(inner)` if `e` is `splat(inner)`.
+    fn try_unwrap_splat(e: &Expr) -> Option<&Expr> {
+        match &e.kind {
+            ExprKind::Call { name, args } if name == "splat" && args.len() == 1 => Some(&args[0]),
+            _ => None,
+        }
+    }
+
+    /// Emit fused uniform branch: jump to `target` if `cond` evaluates to `branch_on` (`false` or `true`).
+    fn emit_cond_branch(&mut self, cond: &Expr, branch_on: bool, target: &str) -> Result<(), LangError> {
+        match &cond.kind {
+            ExprKind::Unary {
+                op: UnOp::Not,
+                expr,
+            } => {
+                return self.emit_cond_branch(expr, !branch_on, target);
+            }
+            ExprKind::Binary {
+                op: BinOp::LogAnd,
+                lhs,
+                rhs,
+            } if !branch_on => {
+                self.emit_cond_branch(lhs, false, target)?;
+                self.reset_temps();
+                self.emit_cond_branch(rhs, false, target)?;
+                return Ok(());
+            }
+            ExprKind::Binary {
+                op: BinOp::LogOr,
+                lhs,
+                rhs,
+            } if branch_on => {
+                self.emit_cond_branch(lhs, true, target)?;
+                self.reset_temps();
+                self.emit_cond_branch(rhs, true, target)?;
+                return Ok(());
+            }
+            ExprKind::Call { name, args } if name == "is_null" && args.len() == 1 => {
+                let (ploc, _) = self.lower_expr(&args[0], None)?;
+                let p = ploc.s64();
+                self.line(format!("s_or_b32 s2, s{p}, s{}", p + 1));
+                self.line("s_cmp_eq_u32 s2, 0");
+                let br = if branch_on { "s_cbranch_scc1" } else { "s_cbranch_scc0" };
+                self.line(format!("{br} {target}"));
+                return Ok(());
+            }
+            ExprKind::Binary { op, lhs, rhs }
+                if matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                ) =>
+            {
+                let (lloc, lty) = self.lower_expr(lhs, None)?;
+                if let Type::Scalar(st) = lty {
+                    if (st.is_int() || st == ScalarType::Bool) && !st.is_64bit() {
+                        let rhs_tok = if let Some(imm) = self.try_inline_int_lit(rhs) {
+                            imm.to_string()
+                        } else {
+                            let (rloc, _) = self.lower_expr(rhs, Some(lty))?;
+                            format!("s{}", rloc.s32())
+                        };
+                        let cc = match op {
+                            BinOp::Eq => "eq",
+                            BinOp::Ne => "lg",
+                            BinOp::Lt => "lt",
+                            BinOp::Le => "le",
+                            BinOp::Gt => "gt",
+                            BinOp::Ge => "ge",
+                            _ => unreachable!(),
+                        };
+                        let suf = if st.is_signed() { "i32" } else { "u32" };
+                        self.line(format!("s_cmp_{cc}_{suf} s{}, {rhs_tok}", lloc.s32()));
+                        let br = if branch_on { "s_cbranch_scc1" } else { "s_cbranch_scc0" };
+                        self.line(format!("{br} {target}"));
+                        return Ok(());
+                    } else if st.is_64bit() && matches!(op, BinOp::Eq | BinOp::Ne) {
+                        let (rloc, _) = self.lower_expr(rhs, Some(lty))?;
+                        let l = lloc.s64();
+                        let r = rloc.s64();
+                        let cop = if *op == BinOp::Eq { "s_cmp_eq_u64" } else { "s_cmp_lg_u64" };
+                        self.line(format!("{cop} s[{}:{}], s[{}:{}]", l, l + 1, r, r + 1));
+                        let br = if branch_on { "s_cbranch_scc1" } else { "s_cbranch_scc0" };
+                        self.line(format!("{br} {target}"));
+                        return Ok(());
+                    } else if st == ScalarType::F32 {
+                        let (rloc, _) = self.lower_expr(rhs, Some(lty))?;
+                        let cc = match op {
+                            BinOp::Eq => "eq",
+                            BinOp::Ne => "neq",
+                            BinOp::Lt => "lt",
+                            BinOp::Le => "le",
+                            BinOp::Gt => "gt",
+                            BinOp::Ge => "ge",
+                            _ => unreachable!(),
+                        };
+                        self.line(format!("v_mov_b32 v1, s{}", lloc.s32()));
+                        self.line(format!("v_mov_b32 v2, s{}", rloc.s32()));
+                        self.line(format!("v_cmp_{cc}_f32_e64 s2, v1, v2"));
+                        self.line("s_and_b32 s2, s2, 1");
+                        self.line("s_cmp_eq_u32 s2, 0");
+                        let br = if branch_on { "s_cbranch_scc0" } else { "s_cbranch_scc1" };
+                        self.line(format!("{br} {target}"));
+                        return Ok(());
+                    }
+                }
+            }
+            _ => {}
+        }
+        let (cloc, _) = self.lower_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?;
+        self.line(format!("s_cmp_eq_u32 s{}, 0", cloc.s32()));
+        let br = if branch_on { "s_cbranch_scc0" } else { "s_cbranch_scc1" };
+        self.line(format!("{br} {target}"));
+        Ok(())
     }
 
     /// If `e` is a small integer constant (`-16..=64`), return its RDNA inline literal string.
@@ -562,7 +704,10 @@ impl<'a> RdnaLower<'a> {
                 let rem = n_dwords - dw;
                 let r = base_s + dw;
                 let off = (dw as u32) * 4;
-                if rem >= 8 && (r % 4 == 0) {
+                if rem >= 16 && (r % 4 == 0) {
+                    self.line(format!("s_load_b512 s[{}:{}], s[0:1], 0x{off:x}", r, r + 15));
+                    dw += 16;
+                } else if rem >= 8 && (r % 4 == 0) {
                     self.line(format!("s_load_b256 s[{}:{}], s[0:1], 0x{off:x}", r, r + 7));
                     dw += 8;
                 } else if rem >= 4 && (r % 4 == 0) {
@@ -689,18 +834,18 @@ impl<'a> RdnaLower<'a> {
                 then_body,
                 else_body,
             } => {
-                let (cloc, _) = self.lower_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?;
                 self.wait_all_pending_vloads();
                 let lbl_else = self.new_label("else");
                 let lbl_end = self.new_label("endif");
-                self.line(format!("s_cmp_eq_u32 s{}, 0", cloc.s32()));
                 if else_body.is_empty() {
-                    self.line(format!("s_cbranch_scc1 {lbl_end}"));
+                    self.emit_cond_branch(cond, false, &lbl_end)?;
+                    self.wait_all_pending_vloads();
                     self.lower_block(then_body)?;
                     self.wait_all_pending_vloads();
                     self.raw(format!("{lbl_end}:"));
                 } else {
-                    self.line(format!("s_cbranch_scc1 {lbl_else}"));
+                    self.emit_cond_branch(cond, false, &lbl_else)?;
+                    self.wait_all_pending_vloads();
                     self.lower_block(then_body)?;
                     self.wait_all_pending_vloads();
                     self.line(format!("s_branch {lbl_end}"));
@@ -748,6 +893,7 @@ impl<'a> RdnaLower<'a> {
 
                 self.scopes.push(HashMap::new());
                 self.bind(var, var_loc, sty);
+                self.loop_depth += 1;
 
                 if unroll_n > 1 {
                     let nstep_loc = self.alloc_perm(sty)?;
@@ -826,6 +972,7 @@ impl<'a> RdnaLower<'a> {
                     self.line(format!("s_branch {lbl_loop}"));
                     self.raw(format!("{lbl_done}:"));
                 }
+                self.loop_depth -= 1;
                 self.scopes.pop();
             }
             StmtKind::While { cond, body } => {
@@ -834,11 +981,11 @@ impl<'a> RdnaLower<'a> {
                 let lbl_done = self.new_label("endwhile");
                 self.raw(format!("{lbl_loop}:"));
                 self.reset_temps();
-                let (cloc, _) = self.lower_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?;
+                self.emit_cond_branch(cond, false, &lbl_done)?;
                 self.wait_all_pending_vloads();
-                self.line(format!("s_cmp_eq_u32 s{}, 0", cloc.s32()));
-                self.line(format!("s_cbranch_scc1 {lbl_done}"));
+                self.loop_depth += 1;
                 self.lower_block(body)?;
+                self.loop_depth -= 1;
                 self.wait_all_pending_vloads();
                 self.line(format!("s_branch {lbl_loop}"));
                 self.raw(format!("{lbl_done}:"));
@@ -849,6 +996,7 @@ impl<'a> RdnaLower<'a> {
             StmtKind::Asm(ab) => {
                 self.wait_all_pending_vloads();
                 self.wait_pending_vstores();
+                self.has_issued_store = true;
                 if let Some(raw_asm) = select_asm_target(self.arch, &ab.targets) {
                     let mut subs: HashMap<String, String> = HashMap::new();
                     for name in ab.inputs.iter().chain(ab.inouts.iter()) {
@@ -1240,7 +1388,58 @@ impl<'a> RdnaLower<'a> {
         if op == BinOp::Add && matches!(rhs.kind, ExprKind::IntLit(0)) {
             return self.lower_expr_into(lhs, None, dst_v_hint);
         }
-        let (lloc, lty) = self.lower_expr(lhs, None)?;
+        // Strength-reduce vector/scalar integer `x * splat(2^k)` / `x * 2^k` to 1-cycle shift!
+        if op == BinOp::Mul {
+            if let Some(sh) = self.try_pow2_shift(rhs) {
+                let (lloc, lty) = self.lower_expr(lhs, None)?;
+                match lty {
+                    Type::Vec(e) if e.is_int() && !e.is_64bit() => {
+                        self.wait_if_pending_v(lloc.v32());
+                        let d = match dst_v_hint {
+                            Some(v) => v,
+                            None => self.alloc_temp_v32()?,
+                        };
+                        self.wait_if_pending_v(d);
+                        self.line(format!("v_lshlrev_b32 v{d}, {sh}, v{}", lloc.v32()));
+                        return Ok((Loc::Vgpr32(d), lty));
+                    }
+                    Type::Scalar(e) if e.is_int() && !e.is_64bit() => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("s_lshl_b32 s{d}, s{}, {sh}", lloc.s32()));
+                        return Ok((Loc::Sgpr32(d), lty));
+                    }
+                    _ => {}
+                }
+            } else if let Some(sh) = self.try_pow2_shift(lhs) {
+                let (rloc, rty) = self.lower_expr(rhs, None)?;
+                match rty {
+                    Type::Vec(e) if e.is_int() && !e.is_64bit() => {
+                        self.wait_if_pending_v(rloc.v32());
+                        let d = match dst_v_hint {
+                            Some(v) => v,
+                            None => self.alloc_temp_v32()?,
+                        };
+                        self.wait_if_pending_v(d);
+                        self.line(format!("v_lshlrev_b32 v{d}, {sh}, v{}", rloc.v32()));
+                        return Ok((Loc::Vgpr32(d), rty));
+                    }
+                    Type::Scalar(e) if e.is_int() && !e.is_64bit() => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("s_lshl_b32 s{d}, s{}, {sh}", rloc.s32()));
+                        return Ok((Loc::Sgpr32(d), rty));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Unwrap `splat(scalar) <op> vec` directly into SGPR src0 on RDNA VOP2/VOP3/VOPC!
+        let lhs_unwrapped_splat =
+            Self::try_unwrap_splat(lhs).filter(|_| Self::try_unwrap_splat(rhs).is_none());
+        let (lloc, lty) = if let Some(inner) = lhs_unwrapped_splat {
+            self.lower_expr(inner, None)?
+        } else {
+            self.lower_expr(lhs, None)?
+        };
 
         // Pointer + integer element offset
         if let (BinOp::Add, Type::Ptr(elem)) = (op, lty) {
@@ -1344,7 +1543,22 @@ impl<'a> RdnaLower<'a> {
             }
         }
 
-        let (rloc, rty) = self.lower_expr(rhs, Some(lty))?;
+        // Unwrap `vec <op> splat(scalar)` directly into SGPR src0 on RDNA VOP2/VOP3/VOPC!
+        let (rloc, rty) = if lty.is_vec() {
+            if let Some(inner) = Self::try_unwrap_splat(rhs) {
+                let elem_hint = match lty {
+                    Type::Vec(e) => Some(Type::Scalar(e)),
+                    _ => None,
+                };
+                self.lower_expr(inner, elem_hint)?
+            } else {
+                self.lower_expr(rhs, Some(lty))?
+            }
+        } else if lhs_unwrapped_splat.is_some() {
+            self.lower_expr(rhs, None)?
+        } else {
+            self.lower_expr(rhs, Some(lty))?
+        };
 
         // Mask logical ops
         if lty == Type::Mask && rty == Type::Mask {
@@ -1418,11 +1632,24 @@ impl<'a> RdnaLower<'a> {
                 None => self.alloc_temp_v32()?,
             };
             self.wait_if_pending_v(d);
-            // Direct SGPR src0 fast path for mixed scalar+vector integer ops
+            // Direct SGPR src0 fast path for mixed scalar+vector integer & F32 ops
             if let (Loc::Sgpr32(s), Loc::Vgpr32(v)) | (Loc::Vgpr32(v), Loc::Sgpr32(s)) = (lloc, rloc)
             {
                 let lhs_is_s = matches!(lloc, Loc::Sgpr32(_));
                 match (op, elem) {
+                    (BinOp::Add, ScalarType::F32) => {
+                        self.line(format!("v_add_f32 v{d}, s{s}, v{v}"));
+                        return Ok((Loc::Vgpr32(d), Type::Vec(elem)));
+                    }
+                    (BinOp::Mul, ScalarType::F32) => {
+                        self.line(format!("v_mul_f32 v{d}, s{s}, v{v}"));
+                        return Ok((Loc::Vgpr32(d), Type::Vec(elem)));
+                    }
+                    (BinOp::Sub, ScalarType::F32) => {
+                        let sub_op = if lhs_is_s { "v_sub_f32" } else { "v_subrev_f32" };
+                        self.line(format!("{sub_op} v{d}, s{s}, v{v}"));
+                        return Ok((Loc::Vgpr32(d), Type::Vec(elem)));
+                    }
                     (BinOp::Add, e) if e != ScalarType::F32 => {
                         self.line(format!("v_add_nc_u32 v{d}, s{s}, v{v}"));
                         return Ok((Loc::Vgpr32(d), Type::Vec(elem)));
@@ -1887,6 +2114,31 @@ impl<'a> RdnaLower<'a> {
                 let (ploc, pty) = self.lower_expr(&args[0], None)?;
                 let Type::Ptr(elem) = pty else { unreachable!() };
                 let p = ploc.s64();
+                // Read-only prologue uniform 32/64-bit loads can use the scalar K$ (`s_load_b32`/`b64`)
+                // for single-cycle shared-CU hits (e.g. `get_rows`/`set_rows` index table lookups).
+                if self.loop_depth == 0
+                    && !self.has_issued_store
+                    && matches!(
+                        elem,
+                        ScalarType::U32
+                            | ScalarType::I32
+                            | ScalarType::F32
+                            | ScalarType::U64
+                            | ScalarType::I64
+                    )
+                {
+                    if elem.is_64bit() {
+                        let d = self.alloc_temp_s64()?;
+                        self.line(format!("s_load_b64 s[{}:{}], s[{}:{}], 0x0", d, d + 1, p, p + 1));
+                        self.emit_wait_km();
+                        return Ok((Loc::Sgpr64(d), Type::Scalar(elem)));
+                    } else {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("s_load_b32 s{d}, s[{}:{}], 0x0", p, p + 1));
+                        self.emit_wait_km();
+                        return Ok((Loc::Sgpr32(d), Type::Scalar(elem)));
+                    }
+                }
                 self.line("v_mov_b32 v1, 0");
                 let load_op = match elem {
                     ScalarType::U8 | ScalarType::Bool => "global_load_u8",
