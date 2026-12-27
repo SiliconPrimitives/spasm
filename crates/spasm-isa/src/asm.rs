@@ -23,28 +23,84 @@ use crate::{Arch, Builder, IsaError};
 use std::collections::HashMap;
 use std::fmt;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLoc {
+    pub file: Option<String>,
+    pub line: usize,
+    pub context: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AsmError {
     pub line: usize,
+    pub file: Option<String>,
     pub message: String,
+    pub trace: Vec<SourceLoc>,
 }
 
 impl AsmError {
     pub(crate) fn new(line: usize, msg: impl Into<String>) -> Self {
         Self {
             line,
+            file: None,
             message: msg.into(),
+            trace: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_origin(
+        file: Option<String>,
+        line: usize,
+        msg: impl Into<String>,
+        trace: Vec<SourceLoc>,
+    ) -> Self {
+        Self {
+            line,
+            file,
+            message: msg.into(),
+            trace,
+        }
+    }
+
+    /// Format this error substituting `root_file` for any top-level (`file: None`) locations.
+    pub fn format_with_root(&self, root_file: &str) -> String {
+        let mut out = String::new();
+        match (&self.file, self.line) {
+            (Some(f), l) if l > 0 => out.push_str(&format!("{f}:{l}: {}", self.message)),
+            (Some(f), _) => out.push_str(&format!("{f}: {}", self.message)),
+            (None, l) if l > 0 => out.push_str(&format!("{root_file}:{l}: {}", self.message)),
+            (None, _) => out.push_str(&format!("{root_file}: {}", self.message)),
+        }
+        for frame in self.trace.iter().rev() {
+            let fname = frame.file.as_deref().unwrap_or(root_file);
+            match &frame.context {
+                Some(ctx) => out.push_str(&format!("\n  from {fname}:{} ({ctx})", frame.line)),
+                None => out.push_str(&format!("\n  from {fname}:{}", frame.line)),
+            }
+        }
+        out
     }
 }
 
 impl fmt::Display for AsmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.line > 0 {
-            write!(f, "line {}: {}", self.line, self.message)
-        } else {
-            write!(f, "{}", self.message)
+        match (&self.file, self.line) {
+            (Some(file), l) if l > 0 => write!(f, "{file}:{l}: {}", self.message)?,
+            (Some(file), _) => write!(f, "{file}: {}", self.message)?,
+            (None, l) if l > 0 => write!(f, "line {l}: {}", self.message)?,
+            (None, _) => write!(f, "{}", self.message)?,
         }
+        for frame in self.trace.iter().rev() {
+            match (&frame.file, &frame.context) {
+                (Some(file), Some(ctx)) => {
+                    write!(f, "\n  from {file}:{} ({ctx})", frame.line)?
+                }
+                (Some(file), None) => write!(f, "\n  from {file}:{}", frame.line)?,
+                (None, Some(ctx)) => write!(f, "\n  from line {} ({ctx})", frame.line)?,
+                (None, None) => write!(f, "\n  from line {}", frame.line)?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1100,8 +1156,19 @@ pub fn assemble_with_includes<F>(
 where
     F: FnMut(&str) -> Result<String, String>,
 {
-    let expanded = crate::preprocess::preprocess_cow(source, &mut resolver)?;
-    assemble_expanded(&expanded, default_arch)
+    let pp = crate::preprocess::preprocess_with_map(source, &mut resolver)?;
+    assemble_expanded(&pp.text, default_arch).map_err(|mut err| {
+        if err.line > 0 {
+            if let Some(ref map) = pp.line_map {
+                if let Some(orig) = map.get(err.line - 1) {
+                    err.file = orig.file.clone();
+                    err.line = orig.line;
+                    err.trace = orig.trace.clone();
+                }
+            }
+        }
+        err
+    })
 }
 
 fn assemble_expanded(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>, AsmError> {
@@ -1119,7 +1186,7 @@ fn assemble_expanded(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>
     let mut wave64 = false;
     let mut wgp_mode = false;
     let mut parsed_lines: Vec<ParsedLine<'_>> = Vec::new();
-    let mut label_names: Vec<&str> = Vec::new();
+    let mut label_names: Vec<(usize, &str)> = Vec::new();
 
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = idx + 1;
@@ -1135,7 +1202,7 @@ fn assemble_expanded(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>
             let prefix = s[..colon].trim();
             if !after_is_colon && !prefix.contains(char::is_whitespace) && is_valid_label(prefix) {
                 line_label = Some(prefix);
-                label_names.push(prefix);
+                label_names.push((line_no, prefix));
                 s = s[colon + 1..].trim();
             }
         }
@@ -1227,9 +1294,9 @@ fn assemble_expanded(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>
 
     // Pre-create all labels so forward branches resolve cleanly.
     let mut label_map: HashMap<&str, u32> = HashMap::new();
-    for name in label_names {
+    for (lbl_line, name) in label_names {
         if label_map.contains_key(name) {
-            return Err(AsmError::new(0, format!("duplicate label '{name}'")));
+            return Err(AsmError::new(lbl_line, format!("duplicate label '{name}'")));
         }
         let id = builder.create_label();
         label_map.insert(name, id);

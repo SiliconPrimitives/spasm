@@ -15,9 +15,10 @@ fn usage() -> ! {
          \n\
          Usage:\n\
            spasm asm <input.spasm> -o <output.spmb> [-I <dir>...] [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n\
+           spasm asm -E <input.spasm> [-o <output.spasm>] [-I <dir>...]\n\
            spasm disasm <input.spmb>\n\
            spasm check <input.spasm> [-I <dir>...] [--arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201]\n\
-           spasm preprocess <input.spasm> [-I <dir>...]\n"
+           spasm preprocess <input.spasm> [-o <output.spasm>] [-I <dir>...]\n"
     );
     process::exit(2);
 }
@@ -63,6 +64,26 @@ fn parse_arch(s: &str) -> Arch {
     }
 }
 
+fn run_preprocess(input: &str, inc_dirs: &[PathBuf], output: Option<&str>) {
+    let src = fs::read_to_string(input).unwrap_or_else(|e| {
+        eprintln!("error: failed to read '{input}': {e}");
+        process::exit(1);
+    });
+    let expanded = preprocess_with_includes(&src, make_fs_resolver(input, inc_dirs))
+        .unwrap_or_else(|e| {
+            eprintln!("{}", e.format_with_root(input));
+            process::exit(1);
+        });
+    if let Some(out_path) = output {
+        fs::write(out_path, &expanded).unwrap_or_else(|e| {
+            eprintln!("error: failed to write '{out_path}': {e}");
+            process::exit(1);
+        });
+    } else {
+        print!("{expanded}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -71,13 +92,17 @@ fn main() {
 
     match args[1].as_str() {
         "asm" => {
-            let input = &args[2];
+            let mut input: Option<String> = None;
             let mut output: Option<String> = None;
             let mut arch: Option<Arch> = None;
             let mut inc_dirs: Vec<PathBuf> = Vec::new();
-            let mut i = 3;
+            let mut preprocess_only = false;
+            let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
+                    "-E" | "--preprocess" => {
+                        preprocess_only = true;
+                    }
                     "-o" | "--output" => {
                         i += 1;
                         output = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
@@ -90,6 +115,9 @@ fn main() {
                         i += 1;
                         arch = Some(parse_arch(args.get(i).map(String::as_str).unwrap_or("")));
                     }
+                    other if !other.starts_with('-') && input.is_none() => {
+                        input = Some(other.to_owned());
+                    }
                     other => {
                         eprintln!("error: unexpected argument '{other}'");
                         usage();
@@ -97,17 +125,22 @@ fn main() {
                 }
                 i += 1;
             }
+            let input = input.unwrap_or_else(|| usage());
+            if preprocess_only {
+                run_preprocess(&input, &inc_dirs, output.as_deref());
+                return;
+            }
             let out_path = output.unwrap_or_else(|| {
                 eprintln!("error: missing -o <output.spmb>");
                 usage();
             });
-            let src = fs::read_to_string(input).unwrap_or_else(|e| {
+            let src = fs::read_to_string(&input).unwrap_or_else(|e| {
                 eprintln!("error: failed to read '{input}': {e}");
                 process::exit(1);
             });
-            let bc = assemble_with_includes(&src, arch, make_fs_resolver(input, &inc_dirs))
+            let bc = assemble_with_includes(&src, arch, make_fs_resolver(&input, &inc_dirs))
                 .unwrap_or_else(|e| {
-                    eprintln!("{input}:{e}");
+                    eprintln!("{}", e.format_with_root(&input));
                     process::exit(1);
                 });
             fs::write(&out_path, &bc).unwrap_or_else(|e| {
@@ -118,10 +151,15 @@ fn main() {
         }
         "preprocess" => {
             let input = &args[2];
+            let mut output: Option<String> = None;
             let mut inc_dirs: Vec<PathBuf> = Vec::new();
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
+                    "-o" | "--output" => {
+                        i += 1;
+                        output = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                    }
                     "-I" | "--include" => {
                         i += 1;
                         inc_dirs.push(PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage())));
@@ -133,16 +171,7 @@ fn main() {
                 }
                 i += 1;
             }
-            let src = fs::read_to_string(input).unwrap_or_else(|e| {
-                eprintln!("error: failed to read '{input}': {e}");
-                process::exit(1);
-            });
-            let expanded = preprocess_with_includes(&src, make_fs_resolver(input, &inc_dirs))
-                .unwrap_or_else(|e| {
-                    eprintln!("{input}:{e}");
-                    process::exit(1);
-                });
-            print!("{expanded}");
+            run_preprocess(input, &inc_dirs, output.as_deref());
         }
         "disasm" => {
             let input = &args[2];
@@ -184,7 +213,7 @@ fn main() {
             });
             let bc = assemble_with_includes(&src, arch, make_fs_resolver(input, &inc_dirs))
                 .unwrap_or_else(|e| {
-                    eprintln!("{input}:{e}");
+                    eprintln!("{}", e.format_with_root(input));
                     process::exit(1);
                 });
             let l = lower_detailed(&bc).unwrap_or_else(|e| {
