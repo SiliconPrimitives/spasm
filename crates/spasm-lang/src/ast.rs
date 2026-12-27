@@ -18,6 +18,8 @@ pub enum ScalarType {
     I32,
     U64,
     I64,
+    F16,
+    BF16,
     F32,
     Bool,
 }
@@ -26,9 +28,22 @@ impl ScalarType {
     pub const fn size_bytes(self) -> u32 {
         match self {
             Self::U8 | Self::I8 | Self::Bool => 1,
-            Self::U16 | Self::I16 => 2,
+            Self::U16 | Self::I16 | Self::F16 | Self::BF16 => 2,
             Self::U32 | Self::I32 | Self::F32 => 4,
             Self::U64 | Self::I64 => 8,
+        }
+    }
+
+    pub const fn is_half(self) -> bool {
+        matches!(self, Self::F16 | Self::BF16)
+    }
+
+    /// Compute register value type when loading/storing through `ptr<self>`.
+    /// Storage-only half formats (`f16`, `bf16`) automatically widen to/narrow from `f32`.
+    pub const fn value_type(self) -> Self {
+        match self {
+            Self::F16 | Self::BF16 => Self::F32,
+            other => other,
         }
     }
 
@@ -59,6 +74,8 @@ impl fmt::Display for ScalarType {
             Self::I32 => "i32",
             Self::U64 => "u64",
             Self::I64 => "i64",
+            Self::F16 => "f16",
+            Self::BF16 => "bf16",
             Self::F32 => "f32",
             Self::Bool => "bool",
         };
@@ -260,7 +277,7 @@ pub enum ExprKind {
     },
     Cast {
         expr: Box<Expr>,
-        ty: ScalarType,
+        ty: Type,
     },
     Call {
         name: String,

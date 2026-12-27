@@ -173,6 +173,8 @@ impl Parser {
             "i32" => Ok(ScalarType::I32),
             "u64" => Ok(ScalarType::U64),
             "i64" => Ok(ScalarType::I64),
+            "f16" => Ok(ScalarType::F16),
+            "bf16" => Ok(ScalarType::BF16),
             "f32" => Ok(ScalarType::F32),
             "bool" => Ok(ScalarType::Bool),
             _ => Err(LangError::new(sp.line, sp.col, format!("unknown scalar type '{name}'"))),
@@ -303,7 +305,7 @@ impl Parser {
                 let start = self.parse_expr()?;
                 self.expect(&TokKind::DotDot, "'..'")?;
                 let end = self.parse_expr()?;
-                let step = if self.cur().kind == TokKind::KwStep {
+                let step = if matches!(&self.cur().kind, TokKind::Ident(s) if s == "step") {
                     self.bump();
                     Some(self.parse_expr()?)
                 } else {
@@ -329,7 +331,7 @@ impl Parser {
                 let start = self.parse_expr()?;
                 self.expect(&TokKind::DotDot, "'..'")?;
                 let end = self.parse_expr()?;
-                let step = if self.cur().kind == TokKind::KwStep {
+                let step = if matches!(&self.cur().kind, TokKind::Ident(s) if s == "step") {
                     self.bump();
                     Some(self.parse_expr()?)
                 } else {
@@ -603,7 +605,7 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         while self.cur().kind == TokKind::KwAs {
             let sp = self.bump().span;
-            let ty = self.parse_scalar_type()?;
+            let ty = self.parse_type()?;
             expr = Expr {
                 kind: ExprKind::Cast {
                     expr: Box::new(expr),

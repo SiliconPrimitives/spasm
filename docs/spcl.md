@@ -17,6 +17,7 @@ Every kernel describes the work of **one workgroup** (one Wave32 on RDNA, one SI
 
 - **Uniform vs. per-lane values are distinguished in the type system:**
   - Scalars (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `f32`, `bool`) and pointers (`ptr<T>`) are **uniform** across the workgroup.
+  - Storage-only half formats (`ptr<f16>`, `ptr<bf16>`) scale pointer arithmetic by `2` bytes and automatically widen to `f32`/`vec<f32>` on load and narrow (IEEE RNE) on store.
   - `vec<T>` holds `W` lanes of `T`.
   - `mask` holds `W` per-lane booleans.
 - **Control flow (`if`, `for`, `while`) is strictly uniform** (`bool`). Using a `mask` in `if` is a compile-time type error — use `select(m, a, b)`, `vload_masked`, or `vstore_masked` instead.
@@ -105,7 +106,8 @@ let base = gid.x * 64;
 | `vscatter_masked(p, byte_offs, v, m)` | `(ptr<T>, vec<u32>, vec<T>, mask)` | Fault-safe per-lane byte-offset scatter |
 | `fma(a, b, c)` | `a * b + c` | Fused multiply-add (`f32` or `vec<f32>`) |
 | `min(a, b)`, `max(a, b)` | `(T, T) -> T` | Scalar or vector min/max |
-| `sqrt(x)`, `rsqrt(x)`, `rcp(x)` | `f32` or `vec<f32>` | Square root, reciprocal sqrt, reciprocal (full FP32 precision) |
+| `sqrt(x)`, `rsqrt(x)`, `rcp(x)`, `abs(x)` | `f32` or `vec<f32>` | Square root, reciprocal sqrt, reciprocal, absolute value |
+| `exp2(x)`, `exp(x)`, `log2(x)`, `tanh(x)`, `sin(x)`, `cos(x)` | `f32` or `vec<f32>` | Transcendental math (hardware VOP1 on RDNA; branchless minimax SIMD on x86-64) |
 | `select(m, a, b)` | `(mask, vec<T>, vec<T>) -> vec<T>` | Per-lane ternary (`m ? a : b`) |
 | `reduce_sum(v)`, `reduce_max(v)`, `reduce_min(v)` | `(vec<f32>) -> f32` | Horizontal cross-lane reduction to uniform `f32` |
 

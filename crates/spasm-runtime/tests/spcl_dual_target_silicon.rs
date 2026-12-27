@@ -632,3 +632,203 @@ fn spcl_unroll_and_strided_gather_scatter_dual_target() {
         );
     }
 }
+
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        return sign;
+    }
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+}
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x03ff) as u32;
+    if exp == 0 {
+        return f32::from_bits(sign);
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+fn f32_to_bf16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let lsb = (b >> 16) & 1;
+    ((b.wrapping_add(0x7fff).wrapping_add(lsb)) >> 16) as u16
+}
+
+fn bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+#[test]
+fn spcl_f16_bf16_and_transcendentals_dual_target() {
+    // Tests:
+    // 1) `ptr<f16>` + `ptr<bf16>` masked load/store with non-multiple-of-W size (N = 139) + sentinels
+    // 2) Contextual `step` parameter name
+    // 3) All 7 transcendentals (`abs`, `exp2`, `exp`, `log2`, `tanh`, `sin`, `cos`) on BOTH CPU & GPU!
+    let half_and_math_spcl = r#"
+        kernel half_and_math(
+            in_f16: ptr<f16>,
+            out_f16: ptr<f16>,
+            out_bf16: ptr<bf16>,
+            out_math: ptr<f32>,
+            n: u32,
+            step: f32,
+        ) {
+            let base = gid.x * 64;
+            let vstep = splat(step);
+            @unroll for k in 0..64 step W {
+                let idx = base + k;
+                let m = (idx + lane_id()) < n;
+                let x = vload_masked(in_f16 + idx, m, 0.0);
+                // Exercise all transcendentals:
+                // y = silu(x) + 0.1 * tanh(x) + 0.1 * sin(x) + 0.1 * cos(x) + 0.05 * log2(exp2(abs(x)) + 1.0)
+                let sig = rcp(splat(1.0) + exp(-x));
+                let silu = x * sig;
+                let t = tanh(x);
+                let s = sin(x);
+                let c = cos(x);
+                let l = log2(exp2(abs(x)) + splat(1.0));
+                let y = silu + vstep * (t + s + c + l);
+                vstore_masked(out_f16 + idx, y, m);
+                vstore_masked(out_bf16 + idx, y, m);
+                vstore_masked(out_math + idx, y, m);
+            }
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+
+    let n = 139usize;
+    let pad = 64usize;
+    let step = 0.125f32;
+    let in_f32: Vec<f32> = (0..n).map(|i| ((i as f32) - 70.0) * 0.08).collect();
+    let in_f16: Vec<u16> = in_f32.iter().map(|&v| f32_to_f16_bits(v)).collect();
+    let expected: Vec<f32> = in_f16
+        .iter()
+        .map(|&h| {
+            let x = f16_bits_to_f32(h);
+            let silu = x / (1.0 + (-x).exp());
+            let y = silu + step * (x.tanh() + x.sin() + x.cos() + (x.abs().exp2() + 1.0).log2());
+            y
+        })
+        .collect();
+
+    let run = |dev: &Arc<Device>, arch: Arch| -> (Vec<u16>, Vec<u16>, Vec<f32>) {
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(half_and_math_spcl, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+
+        let b_in = dev.alloc_buffer((n + pad) * 2).unwrap();
+        let b_f16 = dev.alloc_buffer((n + pad) * 2).unwrap();
+        let b_bf16 = dev.alloc_buffer((n + pad) * 2).unwrap();
+        let b_f32 = dev.alloc_buffer((n + pad) * 4).unwrap();
+
+        let in_bytes: Vec<u8> = in_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        b_in.upload(0, &in_bytes).unwrap();
+        let sent16: Vec<u8> = vec![0xbeefu16; n + pad]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        b_f16.upload(0, &sent16).unwrap();
+        b_bf16.upload(0, &sent16).unwrap();
+        write_f32s(&b_f32, &vec![-888.0f32; n + pad]);
+
+        let mut ka = [0u8; 40];
+        ka[0..8].copy_from_slice(&b_in.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&b_f16.gpu_va().to_le_bytes());
+        ka[16..24].copy_from_slice(&b_bf16.gpu_va().to_le_bytes());
+        ka[24..32].copy_from_slice(&b_f32.gpu_va().to_le_bytes());
+        ka[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+        ka[36..40].copy_from_slice(&step.to_le_bytes());
+
+        q.dispatch_sync(
+            &kern,
+            [n.div_ceil(64) as u32, 1, 1],
+            [wg_x_for_arch(arch), 1, 1],
+            Some(&ka),
+            5000,
+        )
+        .unwrap();
+
+        let mut raw_f16 = vec![0u8; (n + pad) * 2];
+        let mut raw_bf16 = vec![0u8; (n + pad) * 2];
+        b_f16.download(0, &mut raw_f16).unwrap();
+        b_bf16.download(0, &mut raw_bf16).unwrap();
+        let out_f16: Vec<u16> = raw_f16
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let out_bf16: Vec<u16> = raw_bf16
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let out_f32 = read_f32s(&b_f32, n + pad);
+        (out_f16, out_bf16, out_f32)
+    };
+
+    let verify = |tag: &str, (of16, obf16, of32): &(Vec<u16>, Vec<u16>, Vec<f32>)| {
+        for i in 0..n {
+            let exp = expected[i];
+            assert!(
+                (of32[i] - exp).abs() < 1e-4,
+                "{tag}: f32 math mismatch at {i}: got={}, exp={exp}",
+                of32[i]
+            );
+            let got_f16 = f16_bits_to_f32(of16[i]);
+            assert!(
+                (got_f16 - exp).abs() < 5e-3,
+                "{tag}: f16 mismatch at {i}: got={got_f16}, exp={exp}"
+            );
+            let got_bf16 = bf16_bits_to_f32(obf16[i]);
+            let exp_bf16 = bf16_bits_to_f32(f32_to_bf16_bits(exp));
+            assert!(
+                (got_bf16 - exp_bf16).abs() < 2e-2,
+                "{tag}: bf16 mismatch at {i}: got={got_bf16}, exp={exp_bf16}"
+            );
+        }
+        for i in n..n + pad {
+            assert_eq!(of16[i], 0xbeef, "{tag}: f16 sentinel clobbered at {i}");
+            assert_eq!(obf16[i], 0xbeef, "{tag}: bf16 sentinel clobbered at {i}");
+            assert_eq!(of32[i], -888.0, "{tag}: f32 sentinel clobbered at {i}");
+        }
+    };
+
+    let cpu_res = run(&cpu, cpu_arch);
+    verify(cpu_arch.model(), &cpu_res);
+
+    if cpu_arch.can_execute(Arch::X86_64Avx2) {
+        let avx2_res = run(&cpu, Arch::X86_64Avx2);
+        verify("x86_64_avx2", &avx2_res);
+    }
+
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        let gpu_res = run(gpu_dev, gpu_arch);
+        verify(gpu_arch.model(), &gpu_res);
+        let max_diff = cpu_res
+            .2
+            .iter()
+            .take(n)
+            .zip(gpu_res.2.iter().take(n))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "CPU vs GPU transcendental diff {max_diff}");
+        eprintln!(
+            "[spcl_f16_bf16_and_transcendentals] PASS on CPU ({} + AVX2) + GPU ({}), max|CPU-GPU|={max_diff:.2e}",
+            cpu_arch.model(),
+            gpu_arch.model()
+        );
+    }
+}

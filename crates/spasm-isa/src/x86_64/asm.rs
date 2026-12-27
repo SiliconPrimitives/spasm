@@ -1220,6 +1220,22 @@ fn encode_vec_inst(
                 decs[0].k_mask, decs[0].zeroing, false, None, false,
             );
         }
+        "vpmovdw" => {
+            // EVEX.512/256/128.F3.0F38.W0 33 /r: downcast u32 lanes -> u16 lanes
+            expect_arity(mnem, ops, 2)?;
+            let Operand::Vec(s) = ops[1] else {
+                return Err("'vpmovdw' source must be vector reg".into());
+            };
+            let rm = match ops[0] {
+                Operand::Vec(d) => Rm::Reg(d.idx),
+                Operand::Mem(m) => Rm::Mem(m),
+                _ => return Err("invalid destination for 'vpmovdw'".into()),
+            };
+            return emit_simd(
+                enc, 2, 2, s.width, 0, 0, 0x33, s.idx, 0, rm,
+                decs[0].k_mask, decs[0].zeroing, false, None, true,
+            );
+        }
         _ => {}
     }
 

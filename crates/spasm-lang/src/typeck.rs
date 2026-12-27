@@ -651,9 +651,11 @@ impl<'a> CheckCtx<'a> {
             }
             ExprKind::Cast { expr, ty } => {
                 let src = self.check_expr(expr, None)?;
-                match src {
-                    Type::Scalar(_) => Ok(Type::Scalar(*ty)),
-                    Type::Vec(_) => Ok(Type::Vec(*ty)),
+                match (src, *ty) {
+                    (Type::Scalar(_), Type::Scalar(dst)) if !dst.is_half() => Ok(Type::Scalar(dst)),
+                    (Type::Vec(_), Type::Scalar(dst)) if !dst.is_half() => Ok(Type::Vec(dst)),
+                    (Type::Vec(_), Type::Vec(dst)) if !dst.is_half() => Ok(Type::Vec(dst)),
+                    (Type::Ptr(_), Type::Ptr(dst)) => Ok(Type::Ptr(dst)),
                     _ => Err(LangError::new(
                         sp.line,
                         sp.col,
@@ -793,7 +795,7 @@ impl<'a> CheckCtx<'a> {
                 let Type::Ptr(elem) = p else {
                     return Err(LangError::new(sp.line, sp.col, format!("`load` expects `ptr<T>`, got '{p}'")));
                 };
-                Ok(Type::Scalar(elem))
+                Ok(Type::Scalar(elem.value_type()))
             }
             "store" => {
                 expect_n(2)?;
@@ -801,12 +803,13 @@ impl<'a> CheckCtx<'a> {
                 let Type::Ptr(elem) = p else {
                     return Err(LangError::new(sp.line, sp.col, format!("`store` 1st argument must be `ptr<T>`, got '{p}'")));
                 };
-                let v = self.check_expr(&args[1], Some(Type::Scalar(elem)))?;
-                if v != Type::Scalar(elem) {
+                let val_ty = elem.value_type();
+                let v = self.check_expr(&args[1], Some(Type::Scalar(val_ty)))?;
+                if v != Type::Scalar(val_ty) {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("`store` value type mismatch: expected '{elem}', got '{v}'"),
+                        format!("`store` value type mismatch: expected '{val_ty}', got '{v}'"),
                     ));
                 }
                 Ok(Type::Scalar(ScalarType::U32))
@@ -817,7 +820,7 @@ impl<'a> CheckCtx<'a> {
                 let Type::Ptr(elem) = p else {
                     return Err(LangError::new(sp.line, sp.col, format!("`vload` expects `ptr<T>`, got '{p}'")));
                 };
-                Ok(Type::Vec(elem))
+                Ok(Type::Vec(elem.value_type()))
             }
             "vload_masked" => {
                 expect_n(3)?;
@@ -825,15 +828,16 @@ impl<'a> CheckCtx<'a> {
                 let Type::Ptr(elem) = p else {
                     return Err(LangError::new(sp.line, sp.col, format!("`vload_masked` 1st arg must be `ptr<T>`, got '{p}'")));
                 };
+                let val_ty = elem.value_type();
                 let m = self.check_expr(&args[1], Some(Type::Mask))?;
                 if m != Type::Mask {
                     return Err(LangError::new(sp.line, sp.col, format!("`vload_masked` 2nd arg must be `mask`, got '{m}'")));
                 }
-                let fb = self.check_expr(&args[2], Some(Type::Scalar(elem)))?;
-                if fb != Type::Scalar(elem) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vload_masked` fallback must be '{elem}', got '{fb}'")));
+                let fb = self.check_expr(&args[2], Some(Type::Scalar(val_ty)))?;
+                if fb != Type::Scalar(val_ty) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vload_masked` fallback must be '{val_ty}', got '{fb}'")));
                 }
-                Ok(Type::Vec(elem))
+                Ok(Type::Vec(val_ty))
             }
             "vstore" => {
                 expect_n(2)?;
@@ -841,9 +845,10 @@ impl<'a> CheckCtx<'a> {
                 let Type::Ptr(elem) = p else {
                     return Err(LangError::new(sp.line, sp.col, format!("`vstore` 1st arg must be `ptr<T>`, got '{p}'")));
                 };
-                let v = self.check_expr(&args[1], Some(Type::Vec(elem)))?;
-                if v != Type::Vec(elem) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vstore` value must be `vec<{elem}>`, got '{v}'")));
+                let val_ty = elem.value_type();
+                let v = self.check_expr(&args[1], Some(Type::Vec(val_ty)))?;
+                if v != Type::Vec(val_ty) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vstore` value must be `vec<{val_ty}>`, got '{v}'")));
                 }
                 Ok(Type::Scalar(ScalarType::U32))
             }
@@ -853,9 +858,10 @@ impl<'a> CheckCtx<'a> {
                 let Type::Ptr(elem) = p else {
                     return Err(LangError::new(sp.line, sp.col, format!("`vstore_masked` 1st arg must be `ptr<T>`, got '{p}'")));
                 };
-                let v = self.check_expr(&args[1], Some(Type::Vec(elem)))?;
-                if v != Type::Vec(elem) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vstore_masked` value must be `vec<{elem}>`, got '{v}'")));
+                let val_ty = elem.value_type();
+                let v = self.check_expr(&args[1], Some(Type::Vec(val_ty)))?;
+                if v != Type::Vec(val_ty) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vstore_masked` value must be `vec<{val_ty}>`, got '{v}'")));
                 }
                 let m = self.check_expr(&args[2], Some(Type::Mask))?;
                 if m != Type::Mask {
@@ -869,6 +875,7 @@ impl<'a> CheckCtx<'a> {
                 let Type::Ptr(elem) = p else {
                     return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` 1st arg must be `ptr<T>`, got '{p}'")));
                 };
+                let val_ty = elem.value_type();
                 let off = self.check_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
                 if off != Type::Vec(ScalarType::U32) {
                     return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` 2nd arg (byte offsets) must be `vec<u32>`, got '{off}'")));
@@ -877,11 +884,11 @@ impl<'a> CheckCtx<'a> {
                 if m != Type::Mask {
                     return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` 3rd arg must be `mask`, got '{m}'")));
                 }
-                let fb = self.check_expr(&args[3], Some(Type::Scalar(elem)))?;
-                if fb != Type::Scalar(elem) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` fallback must be '{elem}', got '{fb}'")));
+                let fb = self.check_expr(&args[3], Some(Type::Scalar(val_ty)))?;
+                if fb != Type::Scalar(val_ty) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` fallback must be '{val_ty}', got '{fb}'")));
                 }
-                Ok(Type::Vec(elem))
+                Ok(Type::Vec(val_ty))
             }
             "vscatter_masked" => {
                 expect_n(4)?;
@@ -889,13 +896,14 @@ impl<'a> CheckCtx<'a> {
                 let Type::Ptr(elem) = p else {
                     return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` 1st arg must be `ptr<T>`, got '{p}'")));
                 };
+                let val_ty = elem.value_type();
                 let off = self.check_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
                 if off != Type::Vec(ScalarType::U32) {
                     return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` 2nd arg (byte offsets) must be `vec<u32>`, got '{off}'")));
                 }
-                let v = self.check_expr(&args[2], Some(Type::Vec(elem)))?;
-                if v != Type::Vec(elem) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` value must be `vec<{elem}>`, got '{v}'")));
+                let v = self.check_expr(&args[2], Some(Type::Vec(val_ty)))?;
+                if v != Type::Vec(val_ty) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` value must be `vec<{val_ty}>`, got '{v}'")));
                 }
                 let m = self.check_expr(&args[3], Some(Type::Mask))?;
                 if m != Type::Mask {
@@ -922,7 +930,7 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok(a)
             }
-            "sqrt" | "rsqrt" | "rcp" => {
+            "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos" => {
                 expect_n(1)?;
                 let a = self.check_expr(&args[0], None)?;
                 if !matches!(a, Type::Scalar(ScalarType::F32) | Type::Vec(ScalarType::F32)) {
