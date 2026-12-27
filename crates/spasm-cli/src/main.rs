@@ -24,7 +24,11 @@ fn usage() -> ! {
     process::exit(2);
 }
 
-fn make_fs_resolver(input: &str, include_dirs: &[PathBuf]) -> impl FnMut(&str) -> Result<String, String> {
+fn make_fs_resolver(
+    input: &str,
+    include_dirs: &[PathBuf],
+    arch: Option<Arch>,
+) -> impl FnMut(&str) -> Result<String, String> {
     let base_dir = Path::new(input)
         .parent()
         .map(Path::to_path_buf)
@@ -32,7 +36,21 @@ fn make_fs_resolver(input: &str, include_dirs: &[PathBuf]) -> impl FnMut(&str) -
     let dirs: Vec<PathBuf> = std::iter::once(base_dir)
         .chain(include_dirs.iter().cloned())
         .collect();
+    let chain: &'static [&'static str] = arch.map_or(&[], Arch::target_chain);
     move |rel: &str| {
+        // 1) Try target overlay chain across include dirs (e.g. `arch/ops.inc` -> `amd/rdna/rdna35/arch/ops.inc`)
+        if !chain.is_empty() {
+            for dir in &dirs {
+                for prefix in chain {
+                    let candidate = dir.join(prefix).join(rel);
+                    if candidate.is_file() {
+                        return fs::read_to_string(&candidate)
+                            .map_err(|e| format!("failed to read '{}': {e}", candidate.display()));
+                    }
+                }
+            }
+        }
+        // 2) Literal path lookup in base_dir and include dirs
         for dir in &dirs {
             let candidate = dir.join(rel);
             if candidate.is_file() {
@@ -84,7 +102,7 @@ fn run_preprocess(
         process::exit(1);
     });
     let defs = combine_defines(arch, raw_defs);
-    let expanded = preprocess_with_options(&src, &defs, make_fs_resolver(input, inc_dirs))
+    let expanded = preprocess_with_options(&src, &defs, make_fs_resolver(input, inc_dirs, arch))
         .unwrap_or_else(|e| {
             eprintln!("{}", e.format_with_root(input));
             process::exit(1);
@@ -162,7 +180,7 @@ fn main() {
                 process::exit(1);
             });
             let defs = combine_defines(arch, &raw_defs);
-            let bc = assemble_with_options(&src, arch, &defs, make_fs_resolver(&input, &inc_dirs))
+            let bc = assemble_with_options(&src, arch, &defs, make_fs_resolver(&input, &inc_dirs, arch))
                 .unwrap_or_else(|e| {
                     eprintln!("{}", e.format_with_root(&input));
                     process::exit(1);
@@ -257,7 +275,7 @@ fn main() {
                 process::exit(1);
             });
             let defs = combine_defines(arch, &raw_defs);
-            let bc = assemble_with_options(&src, arch, &defs, make_fs_resolver(input, &inc_dirs))
+            let bc = assemble_with_options(&src, arch, &defs, make_fs_resolver(input, &inc_dirs, arch))
                 .unwrap_or_else(|e| {
                     eprintln!("{}", e.format_with_root(input));
                     process::exit(1);
