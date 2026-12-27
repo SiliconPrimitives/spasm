@@ -64,11 +64,13 @@ impl Parser {
 
     fn parse_program(&mut self) -> Result<Program, LangError> {
         let mut consts = Vec::new();
+        let mut fns = Vec::new();
         let mut kernel: Option<KernelDecl> = None;
 
         while self.cur().kind != TokKind::Eof {
             match self.cur().kind {
                 TokKind::KwConst => consts.push(self.parse_const_decl()?),
+                TokKind::KwFn => fns.push(self.parse_fn_decl()?),
                 TokKind::AtWaves => {
                     if kernel.is_some() {
                         return Err(self.err("only one `kernel` definition per `.spcl` file is supported"));
@@ -90,7 +92,7 @@ impl Parser {
                 }
                 _ => {
                     return Err(self.err(format!(
-                        "expected `const`, `@waves`, or `kernel` at top level, found {:?}",
+                        "expected `const`, `fn`, `@waves`, or `kernel` at top level, found {:?}",
                         self.cur().kind
                     )))
                 }
@@ -98,7 +100,44 @@ impl Parser {
         }
 
         let kernel = kernel.ok_or_else(|| self.err("expected a `kernel <name>(...) { ... }` definition"))?;
-        Ok(Program { consts, kernel })
+        Ok(Program { consts, fns, kernel })
+    }
+
+    fn parse_fn_decl(&mut self) -> Result<FnDecl, LangError> {
+        let sp = self.bump().span; // fn
+        let (name, _) = self.expect_ident()?;
+        self.expect(&TokKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        while self.cur().kind != TokKind::RParen && self.cur().kind != TokKind::Eof {
+            let (pname, psp) = self.expect_ident()?;
+            self.expect(&TokKind::Colon, "':'")?;
+            let ty = self.parse_type()?;
+            params.push(Param {
+                name: pname,
+                ty,
+                span: psp,
+            });
+            if self.cur().kind == TokKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokKind::RParen, "')'")?;
+        let ret_ty = if self.cur().kind == TokKind::Arrow {
+            self.bump();
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        Ok(FnDecl {
+            name,
+            params,
+            ret_ty,
+            body,
+            span: sp,
+        })
     }
 
     fn parse_const_decl(&mut self) -> Result<ConstDecl, LangError> {
@@ -196,6 +235,13 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<Type, LangError> {
+        if self.cur().kind == TokKind::KwShared {
+            self.bump();
+            self.expect(&TokKind::Lt, "'<'")?;
+            let inner = self.parse_scalar_type()?;
+            self.expect(&TokKind::Gt, "'>'")?;
+            return Ok(Type::Shared(inner));
+        }
         let (name, sp) = self.expect_ident()?;
         match name.as_str() {
             "ptr" => {
@@ -395,9 +441,14 @@ impl Parser {
             }
             TokKind::KwReturn => {
                 self.bump();
+                let val = if self.cur().kind == TokKind::Semi {
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                };
                 self.expect(&TokKind::Semi, "';'")?;
                 Ok(Stmt {
-                    kind: StmtKind::Return,
+                    kind: StmtKind::Return(val),
                     span: sp,
                 })
             }

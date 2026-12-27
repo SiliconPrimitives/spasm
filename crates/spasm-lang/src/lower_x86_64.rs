@@ -780,7 +780,7 @@ impl<'a> X86Lower<'a> {
                     ));
                 }
             }
-            StmtKind::Return => {
+            StmtKind::Return(_) => {
                 self.line("jmp .L_epilogue");
             }
             StmtKind::IfConst { .. } => unreachable!(),

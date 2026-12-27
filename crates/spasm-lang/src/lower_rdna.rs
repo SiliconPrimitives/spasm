@@ -153,6 +153,7 @@ impl<'a> RdnaLower<'a> {
                 self.perm_v = r + 1;
                 Loc::Vgpr32(r)
             }
+            Type::Shared(_) => unreachable!("shared<T> parameters are aliased during type checking"),
         };
         if self.temp_s < self.perm_s {
             self.temp_s = self.perm_s;
@@ -809,7 +810,7 @@ impl<'a> RdnaLower<'a> {
                     ));
                 }
             }
-            StmtKind::Return => {
+            StmtKind::Return(_) => {
                 self.wait_all_pending_vloads();
                 self.wait_pending_vstores();
                 self.line("s_endpgm");

@@ -379,4 +379,124 @@ mod tests {
         let err = compile_to_spasm(bad, Arch::Rdna35Gfx1150, &[]).unwrap_err();
         assert!(err.message.contains("compile-time constant"), "got: {}", err.message);
     }
+
+    #[test]
+    fn inline_fn_with_shared_ptr_nested_and_void_all_targets() {
+        let src = r#"
+            fn row_ptr(base: ptr<f32>, row: u32, stride: u32) -> ptr<f32> {
+                return base + mul_wide(row, stride);
+            }
+
+            fn square(x: vec<f32>) -> vec<f32> {
+                return x * x;
+            }
+
+            fn gelu(x: vec<f32>) -> vec<f32> {
+                let k0 = splat(0.7978845608);
+                let k1 = splat(0.044715);
+                let half = splat(0.5);
+                let one = splat(1.0);
+                let inner = k0 * fma(k1, x * square(x), x);
+                return half * x * (one + tanh(inner));
+            }
+
+            fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
+                let wsum = reduce_sum(acc);
+                if const NUM_WAVES == 1 {
+                    return wsum;
+                }
+                sstore(buf, wave_id(), wsum);
+                barrier();
+                let mut total = 0.0;
+                @unroll for w in 0..NUM_WAVES {
+                    total = total + sload(buf, w);
+                }
+                barrier();
+                return total;
+            }
+
+            fn store_row_scale(dst: ptr<f32>, idx: u32, val: f32) {
+                store(dst + idx, val);
+            }
+
+            @waves(4)
+            kernel fn_combo(x: ptr<f32>, out: ptr<f32>, sums: ptr<f32>, n: u32) {
+                shared partial: [f32; 4];
+                let row = gid.x;
+                let rx = row_ptr(x, row, n);
+                let ro = row_ptr(out, row, n);
+                let wid = wave_id();
+                let mut acc = splat(0.0);
+                let stride = NUM_WAVES * W;
+                let start = wid * W;
+                for i in start..n step stride {
+                    let m = (i + lane_id()) < n;
+                    let v = gelu(vload_masked(rx + i, m, 0.0));
+                    vstore_masked(ro + i, v, m);
+                    acc = acc + select(m, v, splat(0.0));
+                }
+                let s = wg_reduce_sum(acc, partial);
+                if wid == 0 {
+                    store_row_scale(sums, row, s);
+                }
+            }
+        "#;
+        for arch in [
+            Arch::Rdna35Gfx1150,
+            Arch::Rdna4Gfx1201,
+            Arch::X86_64Avx512,
+            Arch::X86_64Avx2,
+        ] {
+            let bc = compile_to_bytecode(src, arch, &[])
+                .unwrap_or_else(|e| panic!("failed for {}: {e}", arch.model()));
+            assert!(!bc.is_empty());
+        }
+    }
+
+    #[test]
+    fn inline_fn_error_checks() {
+        let recursive = r#"
+            fn a(x: u32) -> u32 { return b(x); }
+            fn b(x: u32) -> u32 { return a(x); }
+            kernel k(n: u32) { let _v = a(n); }
+        "#;
+        let err = compile_to_spasm(recursive, Arch::Rdna35Gfx1150, &[]).unwrap_err();
+        assert!(err.message.contains("recursive"), "got: {}", err.message);
+
+        let void_in_expr = r#"
+            fn noop(x: u32) { let _y = x; }
+            kernel k(n: u32) { let _v = noop(n); }
+        "#;
+        let err = compile_to_spasm(void_in_expr, Arch::X86_64Avx512, &[]).unwrap_err();
+        assert!(err.message.contains("void"), "got: {}", err.message);
+
+        let wrong_shared = r#"
+            fn take_f32(b: shared<f32>) -> f32 { return sload(b, 0); }
+            kernel k(out: ptr<f32>) {
+                shared ints: [u32; 4];
+                store(out, take_f32(ints));
+            }
+        "#;
+        let err = compile_to_spasm(wrong_shared, Arch::Rdna35Gfx1150, &[]).unwrap_err();
+        assert!(err.message.contains("shared<f32>"), "got: {}", err.message);
+
+        let shadow_builtin = r#"
+            fn fma(a: f32) -> f32 { return a; }
+            kernel k(n: u32) { return; }
+        "#;
+        let err = compile_to_spasm(shadow_builtin, Arch::Rdna35Gfx1150, &[]).unwrap_err();
+        assert!(err.message.contains("shadows built-in"), "got: {}", err.message);
+
+        let early_runtime_ret = r#"
+            fn bad_ret(x: u32) -> u32 {
+                if x == 0 {
+                    return 1;
+                }
+                return x;
+            }
+            kernel k(out: ptr<u32>, n: u32) { store(out, bad_ret(n)); }
+        "#;
+        let err = compile_to_spasm(early_runtime_ret, Arch::Rdna35Gfx1150, &[]).unwrap_err();
+        assert!(err.message.contains("early `return`"), "got: {}", err.message);
+    }
 }

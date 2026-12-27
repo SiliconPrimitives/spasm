@@ -1,9 +1,9 @@
-//! Type checker, compile-time constant folding, and C-ABI kernarg layout for `.spcl`.
+//! Type checker, compile-time constant folding, inline `fn` expansion, and C-ABI kernarg layout for `.spcl`.
 
 use crate::ast::*;
 use crate::LangError;
 use spasm_isa::Arch;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Target-specific compile-time parameters visible to `.spcl` type checking & lowering.
 #[derive(Debug, Clone, Copy)]
@@ -60,6 +60,47 @@ pub struct CheckedProgram {
     pub var_types: HashMap<String, Type>,
 }
 
+fn is_builtin_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "lane_id"
+            | "wave_id"
+            | "barrier"
+            | "sload"
+            | "sstore"
+            | "svload"
+            | "svstore"
+            | "splat"
+            | "mul_wide"
+            | "byte_offset"
+            | "load"
+            | "store"
+            | "vload"
+            | "vload_masked"
+            | "vstore"
+            | "vstore_masked"
+            | "vgather_masked"
+            | "vscatter_masked"
+            | "fma"
+            | "min"
+            | "max"
+            | "sqrt"
+            | "rsqrt"
+            | "rcp"
+            | "abs"
+            | "exp2"
+            | "exp"
+            | "log2"
+            | "tanh"
+            | "sin"
+            | "cos"
+            | "select"
+            | "reduce_sum"
+            | "reduce_max"
+            | "reduce_min"
+    )
+}
+
 pub fn check_program(
     prog: &Program,
     target: TargetProps,
@@ -84,6 +125,55 @@ pub fn check_program(
             validate_const_val(c.default_val, c.ty, c.span)?
         };
         consts.insert(c.name.clone(), (c.ty, val));
+    }
+
+    // Register & validate inline helper functions
+    let mut fns: HashMap<String, &FnDecl> = HashMap::new();
+    for f in &prog.fns {
+        if is_builtin_fn(&f.name) {
+            return Err(LangError::new(
+                f.span.line,
+                f.span.col,
+                format!("inline function '{}' shadows built-in function", f.name),
+            ));
+        }
+        if fns.contains_key(&f.name) {
+            return Err(LangError::new(
+                f.span.line,
+                f.span.col,
+                format!("duplicate inline function '{}'", f.name),
+            ));
+        }
+        if let Some(Type::Shared(_)) = f.ret_ty {
+            return Err(LangError::new(
+                f.span.line,
+                f.span.col,
+                format!("inline function '{}' cannot return `shared<T>`", f.name),
+            ));
+        }
+        let mut seen_params = HashSet::new();
+        for p in &f.params {
+            if !seen_params.insert(p.name.as_str()) {
+                return Err(LangError::new(
+                    p.span.line,
+                    p.span.col,
+                    format!("duplicate parameter '{}' in function '{}'", p.name, f.name),
+                ));
+            }
+            if let Type::Shared(elem) = p.ty {
+                if !matches!(elem, ScalarType::F32 | ScalarType::U32 | ScalarType::I32) {
+                    return Err(LangError::new(
+                        p.span.line,
+                        p.span.col,
+                        format!(
+                            "`shared<{elem}>` parameter '{}' must use f32/u32/i32",
+                            p.name
+                        ),
+                    ));
+                }
+            }
+        }
+        fns.insert(f.name.clone(), f);
     }
 
     // Resolve `@waves(N)`: N on GPU (1..=32), always 1 on CPU (single-wave-per-WG in thread pool).
@@ -117,7 +207,10 @@ pub fn check_program(
             return Err(LangError::new(
                 p.span.line,
                 p.span.col,
-                format!("kernel parameter '{}' cannot have vector/mask type '{}'", p.name, p.ty),
+                format!(
+                    "kernel parameter '{}' cannot have vector/mask/shared type '{}'",
+                    p.name, p.ty
+                ),
             ));
         };
         off = (off + align - 1) & !(align - 1);
@@ -135,6 +228,11 @@ pub fn check_program(
 
     let mut ctx = CheckCtx {
         consts: &consts,
+        fns: &fns,
+        inline_stack: Vec::new(),
+        inline_counter: 0,
+        pending_pre_stmts: Vec::new(),
+        in_fn_ret: None,
         scopes,
         var_types,
         wg_dims: 1,
@@ -203,6 +301,12 @@ fn validate_const_val(v: ConstVal, ty: ScalarType, sp: Span) -> Result<ConstVal,
 
 struct CheckCtx<'a> {
     consts: &'a HashMap<String, (ScalarType, ConstVal)>,
+    fns: &'a HashMap<String, &'a FnDecl>,
+    inline_stack: Vec<String>,
+    inline_counter: u32,
+    pending_pre_stmts: Vec<Stmt>,
+    /// `None` inside `kernel`, `Some(None)` inside void `fn`, `Some(Some(ty))` inside typed `fn`.
+    in_fn_ret: Option<Option<Type>>,
     scopes: Vec<HashMap<String, (Type, bool)>>,
     var_types: HashMap<String, Type>,
     wg_dims: u8,
@@ -255,6 +359,78 @@ fn eval_const_int_map(
     }
 }
 
+fn zero_expr_for_type(ty: Type, sp: Span) -> Option<Expr> {
+    let kind = match ty {
+        Type::Scalar(ScalarType::F32) => ExprKind::FloatLit(0.0),
+        Type::Scalar(ScalarType::Bool) => ExprKind::BoolLit(false),
+        Type::Scalar(_) => ExprKind::IntLit(0),
+        Type::Vec(s) => {
+            let inner = zero_expr_for_type(Type::Scalar(s), sp)?;
+            ExprKind::Call {
+                name: "splat".to_owned(),
+                args: vec![inner],
+            }
+        }
+        Type::Mask => ExprKind::Binary {
+            op: BinOp::Lt,
+            lhs: Box::new(Expr {
+                kind: ExprKind::Call {
+                    name: "lane_id".to_owned(),
+                    args: Vec::new(),
+                },
+                span: sp,
+            }),
+            rhs: Box::new(Expr {
+                kind: ExprKind::IntLit(0),
+                span: sp,
+            }),
+        },
+        Type::Ptr(_) | Type::Shared(_) => return None,
+    };
+    Some(Expr { kind, span: sp })
+}
+
+fn stmts_contain_return(stmts: &[Stmt]) -> Option<Span> {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Return(_) => return Some(st.span),
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            }
+            | StmtKind::IfConst {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(sp) = stmts_contain_return(then_body) {
+                    return Some(sp);
+                }
+                if let Some(sp) = stmts_contain_return(else_body) {
+                    return Some(sp);
+                }
+            }
+            StmtKind::For { body, .. }
+            | StmtKind::While { body, .. }
+            | StmtKind::Block(body) => {
+                if let Some(sp) = stmts_contain_return(body) {
+                    return Some(sp);
+                }
+            }
+            StmtKind::Asm(ab) => {
+                if let Some(fb) = &ab.fallback {
+                    if let Some(sp) = stmts_contain_return(fb) {
+                        return Some(sp);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl<'a> CheckCtx<'a> {
     fn lookup_var(&self, name: &str) -> Option<(Type, bool)> {
         for sc in self.scopes.iter().rev() {
@@ -266,8 +442,17 @@ impl<'a> CheckCtx<'a> {
     }
 
     fn declare(&mut self, name: &str, ty: Type, mutable: bool) {
-        self.scopes.last_mut().unwrap().insert(name.to_owned(), (ty, mutable));
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_owned(), (ty, mutable));
         self.var_types.insert(name.to_owned(), ty);
+    }
+
+    fn drain_pre(&mut self, out: &mut Vec<Stmt>) {
+        if !self.pending_pre_stmts.is_empty() {
+            out.append(&mut self.pending_pre_stmts);
+        }
     }
 
     fn eval_const_bool(&self, e: &Expr) -> Result<bool, LangError> {
@@ -324,43 +509,355 @@ impl<'a> CheckCtx<'a> {
         self.scopes.push(HashMap::new());
         let mut out = Vec::new();
         for st in stmts {
-            match &st.kind {
-                StmtKind::IfConst {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    let take = self.eval_const_bool(cond)?;
-                    let chosen = if take { then_body } else { else_body };
-                    let folded = self.check_block(chosen)?;
-                    out.extend(folded);
-                }
-                StmtKind::For {
-                    var,
-                    start,
-                    end,
-                    step,
-                    unroll,
-                    body,
-                } => {
-                    let expanded = self.check_for_stmt(
-                        st.span,
-                        var,
-                        start,
-                        end,
-                        step.as_ref(),
-                        unroll,
-                        body,
-                    )?;
-                    out.extend(expanded);
-                }
-                _ => {
-                    out.push(self.check_stmt(st)?);
-                }
-            }
+            self.check_stmt_into(st, &mut out)?;
         }
         self.scopes.pop();
         Ok(out)
+    }
+
+    fn check_stmt_into(&mut self, st: &Stmt, out: &mut Vec<Stmt>) -> Result<(), LangError> {
+        let sp = st.span;
+        match &st.kind {
+            StmtKind::IfConst {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let take = self.eval_const_bool(cond)?;
+                let chosen = if take { then_body } else { else_body };
+                let folded = self.check_block(chosen)?;
+                out.extend(folded);
+                Ok(())
+            }
+            StmtKind::For {
+                var,
+                start,
+                end,
+                step,
+                unroll,
+                body,
+            } => {
+                let expanded = self.check_for_stmt(
+                    sp,
+                    var,
+                    start,
+                    end,
+                    step.as_ref(),
+                    unroll,
+                    body,
+                    out,
+                )?;
+                out.extend(expanded);
+                Ok(())
+            }
+            StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                init,
+            } => {
+                let (new_init, inferred) = self.check_and_inline_expr(init, *ty)?;
+                if let Some(declared) = *ty {
+                    if declared != inferred {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!(
+                                "type mismatch in `let {name}: {declared}`: initializer has type '{inferred}'"
+                            ),
+                        ));
+                    }
+                }
+                self.drain_pre(out);
+                self.declare(name, inferred, *mutable);
+                out.push(Stmt {
+                    kind: StmtKind::Let {
+                        name: name.clone(),
+                        mutable: *mutable,
+                        ty: Some(inferred),
+                        init: new_init,
+                    },
+                    span: sp,
+                });
+                Ok(())
+            }
+            StmtKind::Assign { name, value } => {
+                let Some((vty, mutable)) = self.lookup_var(name) else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("assignment to undeclared variable '{name}'"),
+                    ));
+                };
+                if !mutable {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!(
+                            "cannot assign to immutable variable '{name}' (declare with `let mut`)"
+                        ),
+                    ));
+                }
+                let (new_val, rty) = self.check_and_inline_expr(value, Some(vty))?;
+                if rty != vty {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("type mismatch assigning to '{name}': expected '{vty}', got '{rty}'"),
+                    ));
+                }
+                self.drain_pre(out);
+                out.push(Stmt {
+                    kind: StmtKind::Assign {
+                        name: name.clone(),
+                        value: new_val,
+                    },
+                    span: sp,
+                });
+                Ok(())
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let (new_cond, cty) =
+                    self.check_and_inline_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?;
+                if cty != Type::Scalar(ScalarType::Bool) {
+                    return Err(LangError::new(
+                        cond.span.line,
+                        cond.span.col,
+                        format!(
+                            "`if` condition must be uniform `bool`, got '{cty}' (use `select` or masked loads for `mask`)"
+                        ),
+                    ));
+                }
+                self.drain_pre(out);
+                let tb = self.check_block(then_body)?;
+                let eb = self.check_block(else_body)?;
+                out.push(Stmt {
+                    kind: StmtKind::If {
+                        cond: new_cond,
+                        then_body: tb,
+                        else_body: eb,
+                    },
+                    span: sp,
+                });
+                Ok(())
+            }
+            StmtKind::While { cond, body } => {
+                let saved_pre = std::mem::take(&mut self.pending_pre_stmts);
+                let res = self.check_and_inline_expr(cond, Some(Type::Scalar(ScalarType::Bool)));
+                let cond_pre = std::mem::replace(&mut self.pending_pre_stmts, saved_pre);
+                let (new_cond, cty) = res?;
+                if !cond_pre.is_empty() {
+                    return Err(LangError::new(
+                        cond.span.line,
+                        cond.span.col,
+                        "inline function calls cannot be used inside a `while` condition (bind to a `let mut` before and inside the loop)",
+                    ));
+                }
+                if cty != Type::Scalar(ScalarType::Bool) {
+                    return Err(LangError::new(
+                        cond.span.line,
+                        cond.span.col,
+                        format!("`while` condition must be uniform `bool`, got '{cty}'"),
+                    ));
+                }
+                let checked_body = self.check_block(body)?;
+                out.push(Stmt {
+                    kind: StmtKind::While {
+                        cond: new_cond,
+                        body: checked_body,
+                    },
+                    span: sp,
+                });
+                Ok(())
+            }
+            StmtKind::Expr(e) => {
+                // Handle statement-level call to a void inline `fn` directly without emitting a dummy Expr stmt
+                if let ExprKind::Call { name, args } = &e.kind {
+                    if let Some(&fdecl) = self.fns.get(name.as_str()) {
+                        if fdecl.ret_ty.is_none() {
+                            self.inline_void_fn_call(fdecl, args, e.span)?;
+                            self.drain_pre(out);
+                            return Ok(());
+                        }
+                    }
+                }
+                let (new_e, _) = self.check_and_inline_expr(e, None)?;
+                self.drain_pre(out);
+                out.push(Stmt {
+                    kind: StmtKind::Expr(new_e),
+                    span: sp,
+                });
+                Ok(())
+            }
+            StmtKind::Asm(ab) => {
+                for n in &ab.inputs {
+                    if self.lookup_var(n).is_none() {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("@asm `in({n})` references undeclared variable"),
+                        ));
+                    }
+                }
+                for n in &ab.inouts {
+                    let Some((_, mutable)) = self.lookup_var(n) else {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("@asm `inout({n})` references undeclared variable"),
+                        ));
+                    };
+                    if !mutable {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("@asm `inout({n})` requires a `let mut` variable"),
+                        ));
+                    }
+                }
+                let matched_target = select_asm_target(self.target.arch, &ab.targets).is_some();
+                let checked_fb = if let Some(fb) = &ab.fallback {
+                    Some(self.check_block(fb)?)
+                } else {
+                    if !matched_target {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!(
+                                "@asm block has no matching `@target(...)` for '{}' and no `@fallback`",
+                                self.target.arch.model()
+                            ),
+                        ));
+                    }
+                    None
+                };
+                out.push(Stmt {
+                    kind: StmtKind::Asm(AsmBlock {
+                        inputs: ab.inputs.clone(),
+                        inouts: ab.inouts.clone(),
+                        scratch_s: ab.scratch_s,
+                        scratch_v: ab.scratch_v,
+                        targets: ab.targets.clone(),
+                        fallback: checked_fb,
+                    }),
+                    span: sp,
+                });
+                Ok(())
+            }
+            StmtKind::Shared(sd) => {
+                if self.in_fn_ret.is_some() {
+                    return Err(LangError::new(
+                        sd.span.line,
+                        sd.span.col,
+                        "`shared` arrays must be declared in `kernel` and passed to `fn` via `shared<T>` parameters",
+                    ));
+                }
+                if !matches!(sd.elem_ty, ScalarType::F32 | ScalarType::U32 | ScalarType::I32) {
+                    return Err(LangError::new(
+                        sd.span.line,
+                        sd.span.col,
+                        format!(
+                            "`shared` currently supports 32-bit element types (f32/u32/i32), got '{}'",
+                            sd.elem_ty
+                        ),
+                    ));
+                }
+                let cnt = self.eval_const_int(&sd.count_expr)?;
+                if !(1..=16384).contains(&cnt) {
+                    return Err(LangError::new(
+                        sd.count_expr.span.line,
+                        sd.count_expr.span.col,
+                        format!("`shared` array length {cnt} must be in 1..=16384"),
+                    ));
+                }
+                if self.shared_map.contains_key(&sd.name) {
+                    return Err(LangError::new(
+                        sd.span.line,
+                        sd.span.col,
+                        format!("duplicate `shared` declaration '{}'", sd.name),
+                    ));
+                }
+                let byte_offset = (self.lds_bytes + 15) & !15;
+                let byte_size = (cnt as u32) * sd.elem_ty.size_bytes();
+                if byte_offset + byte_size > 65536 {
+                    return Err(LangError::new(
+                        sd.span.line,
+                        sd.span.col,
+                        "total `shared` memory exceeds 64 KiB LDS limit",
+                    ));
+                }
+                self.lds_bytes = byte_offset + byte_size;
+                self.shared_map.insert(sd.name.clone(), sd.elem_ty);
+                self.shared_bufs.push(SharedLayout {
+                    name: sd.name.clone(),
+                    elem_ty: sd.elem_ty,
+                    count: cnt as u32,
+                    byte_offset,
+                    byte_size,
+                });
+                out.push(st.clone());
+                Ok(())
+            }
+            StmtKind::Block(inner) => {
+                let checked = self.check_block(inner)?;
+                out.push(Stmt {
+                    kind: StmtKind::Block(checked),
+                    span: sp,
+                });
+                Ok(())
+            }
+            StmtKind::Return(opt_expr) => match (self.in_fn_ret, opt_expr) {
+                (None, Some(_)) => Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    "`kernel` cannot return a value (use bare `return;`)",
+                )),
+                (None, None) => {
+                    out.push(Stmt {
+                        kind: StmtKind::Return(None),
+                        span: sp,
+                    });
+                    Ok(())
+                }
+                (Some(None), Some(_)) => Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    "void `fn` cannot return a value (use bare `return;`)",
+                )),
+                (Some(None), None) => {
+                    out.push(Stmt {
+                        kind: StmtKind::Return(None),
+                        span: sp,
+                    });
+                    Ok(())
+                }
+                (Some(Some(expected)), None) => Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    format!("`fn` must return a value of type '{expected}'"),
+                )),
+                (Some(Some(expected)), Some(e)) => {
+                    let (new_e, got) = self.check_and_inline_expr(e, Some(expected))?;
+                    if got != expected {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("`return` type mismatch: expected '{expected}', got '{got}'"),
+                        ));
+                    }
+                    self.drain_pre(out);
+                    out.push(Stmt {
+                        kind: StmtKind::Return(Some(new_e)),
+                        span: sp,
+                    });
+                    Ok(())
+                }
+            },
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -373,9 +870,11 @@ impl<'a> CheckCtx<'a> {
         step: Option<&Expr>,
         unroll: &UnrollHint,
         body: &[Stmt],
+        pre_out: &mut Vec<Stmt>,
     ) -> Result<Vec<Stmt>, LangError> {
-        let sty = self.check_expr(start, Some(Type::Scalar(ScalarType::U32)))?;
-        let ety = self.check_expr(end, Some(sty))?;
+        let (new_start, sty) =
+            self.check_and_inline_expr(start, Some(Type::Scalar(ScalarType::U32)))?;
+        let (new_end, ety) = self.check_and_inline_expr(end, Some(sty))?;
         if sty != ety || !matches!(sty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
             return Err(LangError::new(
                 sp.line,
@@ -383,8 +882,8 @@ impl<'a> CheckCtx<'a> {
                 format!("`for` bounds must be matching u32/i32, got '{sty}' and '{ety}'"),
             ));
         }
-        if let Some(se) = step {
-            let stepty = self.check_expr(se, Some(sty))?;
+        let new_step = if let Some(se) = step {
+            let (ns, stepty) = self.check_and_inline_expr(se, Some(sty))?;
             if stepty != sty {
                 return Err(LangError::new(
                     se.span.line,
@@ -392,13 +891,17 @@ impl<'a> CheckCtx<'a> {
                     format!("`for` step must match loop variable type '{sty}', got '{stepty}'"),
                 ));
             }
-        }
+            Some(ns)
+        } else {
+            None
+        };
+        self.drain_pre(pre_out);
 
         let const_bounds = self
-            .eval_const_int(start)
+            .eval_const_int(&new_start)
             .ok()
-            .zip(self.eval_const_int(end).ok())
-            .zip(match step {
+            .zip(self.eval_const_int(&new_end).ok())
+            .zip(match new_step.as_ref() {
                 Some(se) => self.eval_const_int(se).ok(),
                 None => Some(1),
             });
@@ -449,7 +952,9 @@ impl<'a> CheckCtx<'a> {
                 return Err(LangError::new(
                     sp.line,
                     sp.col,
-                    format!("`@unroll` trip count {trips} exceeds maximum of 64 (use `@unroll(N)` for partial unrolling)"),
+                    format!(
+                        "`@unroll` trip count {trips} exceeds maximum of 64 (use `@unroll(N)` for partial unrolling)"
+                    ),
                 ));
             }
             let mut out = Vec::new();
@@ -473,9 +978,9 @@ impl<'a> CheckCtx<'a> {
         Ok(vec![Stmt {
             kind: StmtKind::For {
                 var: var.to_owned(),
-                start: start.clone(),
-                end: end.clone(),
-                step: step.cloned(),
+                start: new_start,
+                end: new_end,
+                step: new_step,
                 unroll: UnrollHint::Resolved(resolved_factor),
                 body: checked_body,
             },
@@ -483,286 +988,137 @@ impl<'a> CheckCtx<'a> {
         }])
     }
 
-    fn check_stmt(&mut self, st: &Stmt) -> Result<Stmt, LangError> {
-        let sp = st.span;
-        match &st.kind {
-            StmtKind::Let {
-                name,
-                mutable,
-                ty,
-                init,
-            } => {
-                let inferred = self.check_expr(init, *ty)?;
-                if let Some(declared) = *ty {
-                    if declared != inferred {
-                        return Err(LangError::new(
-                            sp.line,
-                            sp.col,
-                            format!("type mismatch in `let {name}: {declared}`: initializer has type '{inferred}'"),
-                        ));
-                    }
-                }
-                self.declare(name, inferred, *mutable);
-                Ok(Stmt {
-                    kind: StmtKind::Let {
-                        name: name.clone(),
-                        mutable: *mutable,
-                        ty: Some(inferred),
-                        init: init.clone(),
-                    },
-                    span: sp,
-                })
-            }
-            StmtKind::Assign { name, value } => {
-                let Some((vty, mutable)) = self.lookup_var(name) else {
-                    return Err(LangError::new(
-                        sp.line,
-                        sp.col,
-                        format!("assignment to undeclared variable '{name}'"),
-                    ));
-                };
-                if !mutable {
-                    return Err(LangError::new(
-                        sp.line,
-                        sp.col,
-                        format!("cannot assign to immutable variable '{name}' (declare with `let mut`)"),
-                    ));
-                }
-                let rty = self.check_expr(value, Some(vty))?;
-                if rty != vty {
-                    return Err(LangError::new(
-                        sp.line,
-                        sp.col,
-                        format!("type mismatch assigning to '{name}': expected '{vty}', got '{rty}'"),
-                    ));
-                }
-                Ok(st.clone())
-            }
-            StmtKind::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                let cty = self.check_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?;
-                if cty != Type::Scalar(ScalarType::Bool) {
-                    return Err(LangError::new(
-                        cond.span.line,
-                        cond.span.col,
-                        format!("`if` condition must be uniform `bool`, got '{cty}' (use `select` or masked loads for `mask`)"),
-                    ));
-                }
-                let tb = self.check_block(then_body)?;
-                let eb = self.check_block(else_body)?;
-                Ok(Stmt {
-                    kind: StmtKind::If {
-                        cond: cond.clone(),
-                        then_body: tb,
-                        else_body: eb,
-                    },
-                    span: sp,
-                })
-            }
-            StmtKind::For { .. } | StmtKind::IfConst { .. } => unreachable!(),
-            StmtKind::While { cond, body } => {
-                let cty = self.check_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?;
-                if cty != Type::Scalar(ScalarType::Bool) {
-                    return Err(LangError::new(
-                        cond.span.line,
-                        cond.span.col,
-                        format!("`while` condition must be uniform `bool`, got '{cty}'"),
-                    ));
-                }
-                let checked_body = self.check_block(body)?;
-                Ok(Stmt {
-                    kind: StmtKind::While {
-                        cond: cond.clone(),
-                        body: checked_body,
-                    },
-                    span: sp,
-                })
-            }
-            StmtKind::Expr(e) => {
-                let _ = self.check_expr(e, None)?;
-                Ok(st.clone())
-            }
-            StmtKind::Asm(ab) => {
-                for n in &ab.inputs {
-                    if self.lookup_var(n).is_none() {
-                        return Err(LangError::new(
-                            sp.line,
-                            sp.col,
-                            format!("@asm `in({n})` references undeclared variable"),
-                        ));
-                    }
-                }
-                for n in &ab.inouts {
-                    let Some((_, mutable)) = self.lookup_var(n) else {
-                        return Err(LangError::new(
-                            sp.line,
-                            sp.col,
-                            format!("@asm `inout({n})` references undeclared variable"),
-                        ));
-                    };
-                    if !mutable {
-                        return Err(LangError::new(
-                            sp.line,
-                            sp.col,
-                            format!("@asm `inout({n})` requires a `let mut` variable"),
-                        ));
-                    }
-                }
-                let matched_target = select_asm_target(self.target.arch, &ab.targets).is_some();
-                let checked_fb = if let Some(fb) = &ab.fallback {
-                    Some(self.check_block(fb)?)
-                } else {
-                    if !matched_target {
-                        return Err(LangError::new(
-                            sp.line,
-                            sp.col,
-                            format!(
-                                "@asm block has no matching `@target(...)` for '{}' and no `@fallback`",
-                                self.target.arch.model()
-                            ),
-                        ));
-                    }
-                    None
-                };
-                Ok(Stmt {
-                    kind: StmtKind::Asm(AsmBlock {
-                        inputs: ab.inputs.clone(),
-                        inouts: ab.inouts.clone(),
-                        scratch_s: ab.scratch_s,
-                        scratch_v: ab.scratch_v,
-                        targets: ab.targets.clone(),
-                        fallback: checked_fb,
-                    }),
-                    span: sp,
-                })
-            }
-            StmtKind::Shared(sd) => {
-                if !matches!(sd.elem_ty, ScalarType::F32 | ScalarType::U32 | ScalarType::I32) {
-                    return Err(LangError::new(
-                        sd.span.line,
-                        sd.span.col,
-                        format!("`shared` currently supports 32-bit element types (f32/u32/i32), got '{}'", sd.elem_ty),
-                    ));
-                }
-                let cnt = self.eval_const_int(&sd.count_expr)?;
-                if !(1..=16384).contains(&cnt) {
-                    return Err(LangError::new(
-                        sd.count_expr.span.line,
-                        sd.count_expr.span.col,
-                        format!("`shared` array length {cnt} must be in 1..=16384"),
-                    ));
-                }
-                if self.shared_map.contains_key(&sd.name) {
-                    return Err(LangError::new(
-                        sd.span.line,
-                        sd.span.col,
-                        format!("duplicate `shared` declaration '{}'", sd.name),
-                    ));
-                }
-                let byte_offset = (self.lds_bytes + 15) & !15;
-                let byte_size = (cnt as u32) * sd.elem_ty.size_bytes();
-                if byte_offset + byte_size > 65536 {
-                    return Err(LangError::new(
-                        sd.span.line,
-                        sd.span.col,
-                        "total `shared` memory exceeds 64 KiB LDS limit",
-                    ));
-                }
-                self.lds_bytes = byte_offset + byte_size;
-                self.shared_map.insert(sd.name.clone(), sd.elem_ty);
-                self.shared_bufs.push(SharedLayout {
-                    name: sd.name.clone(),
-                    elem_ty: sd.elem_ty,
-                    count: cnt as u32,
-                    byte_offset,
-                    byte_size,
-                });
-                Ok(st.clone())
-            }
-            StmtKind::Block(inner) => {
-                let checked = self.check_block(inner)?;
-                Ok(Stmt {
-                    kind: StmtKind::Block(checked),
-                    span: sp,
-                })
-            }
-            StmtKind::Return => Ok(st.clone()),
-        }
-    }
-
-    pub fn check_expr(&mut self, e: &Expr, hint: Option<Type>) -> Result<Type, LangError> {
+    pub fn check_and_inline_expr(
+        &mut self,
+        e: &Expr,
+        hint: Option<Type>,
+    ) -> Result<(Expr, Type), LangError> {
         let sp = e.span;
         match &e.kind {
-            ExprKind::IntLit(_) => match hint {
-                Some(Type::Scalar(s)) if s.is_int() => Ok(Type::Scalar(s)),
-                _ => Ok(Type::Scalar(ScalarType::U32)),
-            },
-            ExprKind::FloatLit(_) => Ok(Type::Scalar(ScalarType::F32)),
-            ExprKind::BoolLit(_) => Ok(Type::Scalar(ScalarType::Bool)),
+            ExprKind::IntLit(_) => {
+                let ty = match hint {
+                    Some(Type::Scalar(s)) if s.is_int() => Type::Scalar(s),
+                    _ => Type::Scalar(ScalarType::U32),
+                };
+                Ok((e.clone(), ty))
+            }
+            ExprKind::FloatLit(_) => Ok((e.clone(), Type::Scalar(ScalarType::F32))),
+            ExprKind::BoolLit(_) => Ok((e.clone(), Type::Scalar(ScalarType::Bool))),
             ExprKind::Ident(name) => {
                 if let Some((ty, _)) = self.lookup_var(name) {
-                    return Ok(ty);
+                    return Ok((e.clone(), ty));
                 }
                 if let Some(&(cty, _)) = self.consts.get(name) {
-                    return Ok(Type::Scalar(cty));
+                    return Ok((e.clone(), Type::Scalar(cty)));
                 }
-                Err(LangError::new(sp.line, sp.col, format!("undeclared identifier '{name}'")))
-            }
-            ExprKind::Field { base, field } => match (base.as_str(), field.as_str()) {
-                ("gid", "x") => Ok(Type::Scalar(ScalarType::U32)),
-                ("gid", "y") => {
-                    self.wg_dims = self.wg_dims.max(2);
-                    Ok(Type::Scalar(ScalarType::U32))
-                }
-                ("gid", "z") => {
-                    self.wg_dims = self.wg_dims.max(3);
-                    Ok(Type::Scalar(ScalarType::U32))
-                }
-                ("gdim", "x" | "y") => Ok(Type::Scalar(ScalarType::U32)),
-                _ => Err(LangError::new(
+                Err(LangError::new(
                     sp.line,
                     sp.col,
-                    format!("unknown builtin field '{base}.{field}'"),
-                )),
-            },
+                    format!("undeclared identifier '{name}'"),
+                ))
+            }
+            ExprKind::Field { base, field } => {
+                let ty = match (base.as_str(), field.as_str()) {
+                    ("gid", "x") => Type::Scalar(ScalarType::U32),
+                    ("gid", "y") => {
+                        self.wg_dims = self.wg_dims.max(2);
+                        Type::Scalar(ScalarType::U32)
+                    }
+                    ("gid", "z") => {
+                        self.wg_dims = self.wg_dims.max(3);
+                        Type::Scalar(ScalarType::U32)
+                    }
+                    ("gdim", "x" | "y") => Type::Scalar(ScalarType::U32),
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("unknown builtin field '{base}.{field}'"),
+                        ))
+                    }
+                };
+                Ok((e.clone(), ty))
+            }
             ExprKind::Unary { op, expr } => {
-                let t = self.check_expr(expr, hint)?;
-                match op {
+                let (ne, t) = self.check_and_inline_expr(expr, hint)?;
+                let out_ty = match op {
                     UnOp::Neg => match t {
                         Type::Scalar(ScalarType::F32 | ScalarType::I32 | ScalarType::I64)
-                        | Type::Vec(ScalarType::F32 | ScalarType::I32) => Ok(t),
-                        _ => Err(LangError::new(sp.line, sp.col, format!("cannot negate type '{t}'"))),
+                        | Type::Vec(ScalarType::F32 | ScalarType::I32) => t,
+                        _ => {
+                            return Err(LangError::new(
+                                sp.line,
+                                sp.col,
+                                format!("cannot negate type '{t}'"),
+                            ))
+                        }
                     },
                     UnOp::Not => match t {
-                        Type::Scalar(ScalarType::Bool) | Type::Mask => Ok(t),
-                        _ => Err(LangError::new(sp.line, sp.col, format!("cannot apply `!` to type '{t}'"))),
+                        Type::Scalar(ScalarType::Bool) | Type::Mask => t,
+                        _ => {
+                            return Err(LangError::new(
+                                sp.line,
+                                sp.col,
+                                format!("cannot apply `!` to type '{t}'"),
+                            ))
+                        }
                     },
-                }
+                };
+                Ok((
+                    Expr {
+                        kind: ExprKind::Unary {
+                            op: *op,
+                            expr: Box::new(ne),
+                        },
+                        span: sp,
+                    },
+                    out_ty,
+                ))
             }
             ExprKind::Cast { expr, ty } => {
-                let src = self.check_expr(expr, None)?;
-                match (src, *ty) {
-                    (Type::Scalar(_), Type::Scalar(dst)) if !dst.is_half() => Ok(Type::Scalar(dst)),
-                    (Type::Vec(_), Type::Scalar(dst)) if !dst.is_half() => Ok(Type::Vec(dst)),
-                    (Type::Vec(_), Type::Vec(dst)) if !dst.is_half() => Ok(Type::Vec(dst)),
-                    (Type::Ptr(_), Type::Ptr(dst)) => Ok(Type::Ptr(dst)),
-                    _ => Err(LangError::new(
-                        sp.line,
-                        sp.col,
-                        format!("cannot cast '{src}' to '{ty}'"),
-                    )),
-                }
+                let (ne, src) = self.check_and_inline_expr(expr, None)?;
+                let out_ty = match (src, *ty) {
+                    (Type::Scalar(_), Type::Scalar(dst)) if !dst.is_half() => Type::Scalar(dst),
+                    (Type::Vec(_), Type::Scalar(dst)) if !dst.is_half() => Type::Vec(dst),
+                    (Type::Vec(_), Type::Vec(dst)) if !dst.is_half() => Type::Vec(dst),
+                    (Type::Ptr(_), Type::Ptr(dst)) => Type::Ptr(dst),
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("cannot cast '{src}' to '{ty}'"),
+                        ))
+                    }
+                };
+                Ok((
+                    Expr {
+                        kind: ExprKind::Cast {
+                            expr: Box::new(ne),
+                            ty: *ty,
+                        },
+                        span: sp,
+                    },
+                    out_ty,
+                ))
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let lt = self.check_expr(lhs, None)?;
+                let (nlhs, lt) = self.check_and_inline_expr(lhs, None)?;
                 // Pointer + integer element offset
                 if let (BinOp::Add, Type::Ptr(elem)) = (op, lt) {
-                    let rt = self.check_expr(rhs, Some(Type::Scalar(ScalarType::U32)))?;
+                    let (nrhs, rt) =
+                        self.check_and_inline_expr(rhs, Some(Type::Scalar(ScalarType::U32)))?;
                     if matches!(rt, Type::Scalar(s) if s.is_int()) {
-                        return Ok(Type::Ptr(elem));
+                        return Ok((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: *op,
+                                    lhs: Box::new(nlhs),
+                                    rhs: Box::new(nrhs),
+                                },
+                                span: sp,
+                            },
+                            Type::Ptr(elem),
+                        ));
                     }
                     return Err(LangError::new(
                         sp.line,
@@ -770,161 +1126,282 @@ impl<'a> CheckCtx<'a> {
                         format!("pointer addition requires integer index, got '{rt}'"),
                     ));
                 }
-                // Scalar + Vec broadcast? Disallow implicit broadcast EXCEPT `u32 + vec<u32>` for `i + lane_id()`!
-                let rt = self.check_expr(rhs, Some(lt))?;
-                match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div
-                    | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                let (nrhs, rt) = self.check_and_inline_expr(rhs, Some(lt))?;
+                let out_ty = match op {
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr => {
                         if lt == rt {
-                            Ok(lt)
-                        } else if matches!((lt, rt), (Type::Scalar(s), Type::Vec(vs)) if s == vs && s.is_int()) {
-                            Ok(rt)
-                        } else if matches!((lt, rt), (Type::Vec(vs), Type::Scalar(s)) if s == vs && s.is_int()) {
-                            Ok(lt)
+                            lt
+                        } else if matches!((lt, rt), (Type::Scalar(s), Type::Vec(vs)) if s == vs && s.is_int())
+                        {
+                            rt
+                        } else if matches!((lt, rt), (Type::Vec(vs), Type::Scalar(s)) if s == vs && s.is_int())
+                        {
+                            lt
                         } else {
-                            Err(LangError::new(
+                            return Err(LangError::new(
                                 sp.line,
                                 sp.col,
-                                format!("binary op `{op:?}` type mismatch: '{lt}' vs '{rt}' (use `splat(...)` to broadcast scalar floats)"),
-                            ))
+                                format!(
+                                    "binary op `{op:?}` type mismatch: '{lt}' vs '{rt}' (use `splat(...)` to broadcast scalar floats)"
+                                ),
+                            ));
                         }
                     }
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         match (lt, rt) {
                             (Type::Scalar(a), Type::Scalar(b)) if a == b => {
-                                Ok(Type::Scalar(ScalarType::Bool))
+                                Type::Scalar(ScalarType::Bool)
                             }
-                            (Type::Vec(a), Type::Vec(b)) if a == b => Ok(Type::Mask),
+                            (Type::Vec(a), Type::Vec(b)) if a == b => Type::Mask,
                             (Type::Vec(a), Type::Scalar(b)) | (Type::Scalar(b), Type::Vec(a))
                                 if a == b =>
                             {
-                                Ok(Type::Mask)
+                                Type::Mask
                             }
-                            _ => Err(LangError::new(
-                                sp.line,
-                                sp.col,
-                                format!("comparison type mismatch: '{lt}' vs '{rt}'"),
-                            )),
+                            _ => {
+                                return Err(LangError::new(
+                                    sp.line,
+                                    sp.col,
+                                    format!("comparison type mismatch: '{lt}' vs '{rt}'"),
+                                ))
+                            }
                         }
                     }
                     BinOp::LogAnd | BinOp::LogOr => match (lt, rt) {
                         (Type::Scalar(ScalarType::Bool), Type::Scalar(ScalarType::Bool)) => {
-                            Ok(Type::Scalar(ScalarType::Bool))
+                            Type::Scalar(ScalarType::Bool)
                         }
-                        (Type::Mask, Type::Mask) => Ok(Type::Mask),
-                        _ => Err(LangError::new(
-                            sp.line,
-                            sp.col,
-                            format!("logical op requires matching `bool` or `mask`, got '{lt}' and '{rt}'"),
-                        )),
+                        (Type::Mask, Type::Mask) => Type::Mask,
+                        _ => {
+                            return Err(LangError::new(
+                                sp.line,
+                                sp.col,
+                                format!(
+                                    "logical op requires matching `bool` or `mask`, got '{lt}' and '{rt}'"
+                                ),
+                            ))
+                        }
                     },
-                }
+                };
+                Ok((
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: *op,
+                            lhs: Box::new(nlhs),
+                            rhs: Box::new(nrhs),
+                        },
+                        span: sp,
+                    },
+                    out_ty,
+                ))
             }
             ExprKind::Call { name, args } => self.check_call(name, args, sp),
         }
     }
 
-    fn check_call(&mut self, name: &str, args: &[Expr], sp: Span) -> Result<Type, LangError> {
+    fn check_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        sp: Span,
+    ) -> Result<(Expr, Type), LangError> {
+        // User-defined inline function?
+        if let Some(&fdecl) = self.fns.get(name) {
+            return self.inline_value_fn_call(fdecl, args, sp);
+        }
+
         let expect_n = |n: usize| {
             if args.len() != n {
                 Err(LangError::new(
                     sp.line,
                     sp.col,
-                    format!("builtin `{name}` expects {n} argument(s), got {}", args.len()),
+                    format!(
+                        "builtin `{name}` expects {n} argument(s), got {}",
+                        args.len()
+                    ),
                 ))
             } else {
                 Ok(())
             }
         };
+        let make_call = |new_args: Vec<Expr>| Expr {
+            kind: ExprKind::Call {
+                name: name.to_owned(),
+                args: new_args,
+            },
+            span: sp,
+        };
         match name {
             "lane_id" => {
                 expect_n(0)?;
-                Ok(Type::Vec(ScalarType::U32))
+                Ok((make_call(Vec::new()), Type::Vec(ScalarType::U32)))
             }
             "wave_id" => {
                 expect_n(0)?;
-                Ok(Type::Scalar(ScalarType::U32))
+                Ok((make_call(Vec::new()), Type::Scalar(ScalarType::U32)))
             }
             "barrier" => {
                 expect_n(0)?;
-                Ok(Type::Scalar(ScalarType::U32))
+                Ok((make_call(Vec::new()), Type::Scalar(ScalarType::U32)))
             }
             "sload" => {
                 expect_n(2)?;
                 let ExprKind::Ident(ref bname) = args[0].kind else {
-                    return Err(LangError::new(sp.line, sp.col, "`sload` 1st argument must be a `shared` array name"));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`sload` 1st argument must be a `shared` array name",
+                    ));
                 };
                 let Some(&elem) = self.shared_map.get(bname) else {
-                    return Err(LangError::new(sp.line, sp.col, format!("unknown `shared` array '{bname}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
                 };
-                let idx_ty = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                let (idx_e, idx_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
                 if !matches!(idx_ty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`sload` index must be u32/i32, got '{idx_ty}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`sload` index must be u32/i32, got '{idx_ty}'"),
+                    ));
                 }
-                Ok(Type::Scalar(elem))
+                Ok((make_call(vec![args[0].clone(), idx_e]), Type::Scalar(elem)))
             }
             "sstore" => {
                 expect_n(3)?;
                 let ExprKind::Ident(ref bname) = args[0].kind else {
-                    return Err(LangError::new(sp.line, sp.col, "`sstore` 1st argument must be a `shared` array name"));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`sstore` 1st argument must be a `shared` array name",
+                    ));
                 };
                 let Some(&elem) = self.shared_map.get(bname) else {
-                    return Err(LangError::new(sp.line, sp.col, format!("unknown `shared` array '{bname}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
                 };
-                let idx_ty = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                let (idx_e, idx_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
                 if !matches!(idx_ty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`sstore` index must be u32/i32, got '{idx_ty}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`sstore` index must be u32/i32, got '{idx_ty}'"),
+                    ));
                 }
-                let val_ty = self.check_expr(&args[2], Some(Type::Scalar(elem)))?;
+                let (val_e, val_ty) =
+                    self.check_and_inline_expr(&args[2], Some(Type::Scalar(elem)))?;
                 if val_ty != Type::Scalar(elem) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`sstore` value mismatch: expected '{elem}', got '{val_ty}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`sstore` value mismatch: expected '{elem}', got '{val_ty}'"),
+                    ));
                 }
-                Ok(Type::Scalar(ScalarType::U32))
+                Ok((
+                    make_call(vec![args[0].clone(), idx_e, val_e]),
+                    Type::Scalar(ScalarType::U32),
+                ))
             }
             "svload" => {
                 expect_n(2)?;
                 let ExprKind::Ident(ref bname) = args[0].kind else {
-                    return Err(LangError::new(sp.line, sp.col, "`svload` 1st argument must be a `shared` array name"));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`svload` 1st argument must be a `shared` array name",
+                    ));
                 };
                 let Some(&elem) = self.shared_map.get(bname) else {
-                    return Err(LangError::new(sp.line, sp.col, format!("unknown `shared` array '{bname}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
                 };
-                let idx_ty = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                let (idx_e, idx_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
                 if !matches!(idx_ty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`svload` index must be u32/i32, got '{idx_ty}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svload` index must be u32/i32, got '{idx_ty}'"),
+                    ));
                 }
-                Ok(Type::Vec(elem))
+                Ok((make_call(vec![args[0].clone(), idx_e]), Type::Vec(elem)))
             }
             "svstore" => {
                 expect_n(3)?;
                 let ExprKind::Ident(ref bname) = args[0].kind else {
-                    return Err(LangError::new(sp.line, sp.col, "`svstore` 1st argument must be a `shared` array name"));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`svstore` 1st argument must be a `shared` array name",
+                    ));
                 };
                 let Some(&elem) = self.shared_map.get(bname) else {
-                    return Err(LangError::new(sp.line, sp.col, format!("unknown `shared` array '{bname}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
                 };
-                let idx_ty = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                let (idx_e, idx_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
                 if !matches!(idx_ty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`svstore` index must be u32/i32, got '{idx_ty}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svstore` index must be u32/i32, got '{idx_ty}'"),
+                    ));
                 }
-                let val_ty = self.check_expr(&args[2], Some(Type::Vec(elem)))?;
+                let (val_e, val_ty) =
+                    self.check_and_inline_expr(&args[2], Some(Type::Vec(elem)))?;
                 if val_ty != Type::Vec(elem) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`svstore` value mismatch: expected 'vec<{elem}>', got '{val_ty}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svstore` value mismatch: expected 'vec<{elem}>', got '{val_ty}'"),
+                    ));
                 }
-                Ok(Type::Scalar(ScalarType::U32))
+                Ok((
+                    make_call(vec![args[0].clone(), idx_e, val_e]),
+                    Type::Scalar(ScalarType::U32),
+                ))
             }
             "splat" => {
                 expect_n(1)?;
-                let t = self.check_expr(&args[0], None)?;
+                let (a0, t) = self.check_and_inline_expr(&args[0], None)?;
                 match t {
-                    Type::Scalar(s) => Ok(Type::Vec(s)),
-                    _ => Err(LangError::new(sp.line, sp.col, format!("`splat` expects a scalar, got '{t}'"))),
+                    Type::Scalar(s) => Ok((make_call(vec![a0]), Type::Vec(s))),
+                    _ => Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`splat` expects a scalar, got '{t}'"),
+                    )),
                 }
             }
             "mul_wide" => {
                 expect_n(2)?;
-                let a = self.check_expr(&args[0], Some(Type::Scalar(ScalarType::U32)))?;
-                let b = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                let (a0, a) =
+                    self.check_and_inline_expr(&args[0], Some(Type::Scalar(ScalarType::U32)))?;
+                let (a1, b) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
                 if a != Type::Scalar(ScalarType::U32) || b != Type::Scalar(ScalarType::U32) {
                     return Err(LangError::new(
                         sp.line,
@@ -932,11 +1409,11 @@ impl<'a> CheckCtx<'a> {
                         format!("`mul_wide` expects (u32, u32), got ({a}, {b})"),
                     ));
                 }
-                Ok(Type::Scalar(ScalarType::U64))
+                Ok((make_call(vec![a0, a1]), Type::Scalar(ScalarType::U64)))
             }
             "byte_offset" => {
                 expect_n(2)?;
-                let p = self.check_expr(&args[0], None)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
                 let Type::Ptr(elem) = p else {
                     return Err(LangError::new(
                         sp.line,
@@ -944,7 +1421,8 @@ impl<'a> CheckCtx<'a> {
                         format!("`byte_offset` 1st argument must be `ptr<T>`, got '{p}'"),
                     ));
                 };
-                let off = self.check_expr(&args[1], Some(Type::Scalar(ScalarType::U64)))?;
+                let (a1, off) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Scalar(ScalarType::U64)))?;
                 if !matches!(off, Type::Scalar(s) if s.is_int()) {
                     return Err(LangError::new(
                         sp.line,
@@ -952,24 +1430,33 @@ impl<'a> CheckCtx<'a> {
                         format!("`byte_offset` 2nd argument must be integer, got '{off}'"),
                     ));
                 }
-                Ok(Type::Ptr(elem))
+                Ok((make_call(vec![a0, a1]), Type::Ptr(elem)))
             }
             "load" => {
                 expect_n(1)?;
-                let p = self.check_expr(&args[0], None)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
                 let Type::Ptr(elem) = p else {
-                    return Err(LangError::new(sp.line, sp.col, format!("`load` expects `ptr<T>`, got '{p}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`load` expects `ptr<T>`, got '{p}'"),
+                    ));
                 };
-                Ok(Type::Scalar(elem.value_type()))
+                Ok((make_call(vec![a0]), Type::Scalar(elem.value_type())))
             }
             "store" => {
                 expect_n(2)?;
-                let p = self.check_expr(&args[0], None)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
                 let Type::Ptr(elem) = p else {
-                    return Err(LangError::new(sp.line, sp.col, format!("`store` 1st argument must be `ptr<T>`, got '{p}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`store` 1st argument must be `ptr<T>`, got '{p}'"),
+                    ));
                 };
                 let val_ty = elem.value_type();
-                let v = self.check_expr(&args[1], Some(Type::Scalar(val_ty)))?;
+                let (a1, v) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Scalar(val_ty)))?;
                 if v != Type::Scalar(val_ty) {
                     return Err(LangError::new(
                         sp.line,
@@ -977,155 +1464,748 @@ impl<'a> CheckCtx<'a> {
                         format!("`store` value type mismatch: expected '{val_ty}', got '{v}'"),
                     ));
                 }
-                Ok(Type::Scalar(ScalarType::U32))
+                Ok((make_call(vec![a0, a1]), Type::Scalar(ScalarType::U32)))
             }
             "vload" => {
                 expect_n(1)?;
-                let p = self.check_expr(&args[0], None)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
                 let Type::Ptr(elem) = p else {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vload` expects `ptr<T>`, got '{p}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload` expects `ptr<T>`, got '{p}'"),
+                    ));
                 };
-                Ok(Type::Vec(elem.value_type()))
+                Ok((make_call(vec![a0]), Type::Vec(elem.value_type())))
             }
             "vload_masked" => {
                 expect_n(3)?;
-                let p = self.check_expr(&args[0], None)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
                 let Type::Ptr(elem) = p else {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vload_masked` 1st arg must be `ptr<T>`, got '{p}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload_masked` 1st arg must be `ptr<T>`, got '{p}'"),
+                    ));
                 };
                 let val_ty = elem.value_type();
-                let m = self.check_expr(&args[1], Some(Type::Mask))?;
+                let (a1, m) = self.check_and_inline_expr(&args[1], Some(Type::Mask))?;
                 if m != Type::Mask {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vload_masked` 2nd arg must be `mask`, got '{m}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload_masked` 2nd arg must be `mask`, got '{m}'"),
+                    ));
                 }
-                let fb = self.check_expr(&args[2], Some(Type::Scalar(val_ty)))?;
+                let (a2, fb) =
+                    self.check_and_inline_expr(&args[2], Some(Type::Scalar(val_ty)))?;
                 if fb != Type::Scalar(val_ty) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vload_masked` fallback must be '{val_ty}', got '{fb}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload_masked` fallback must be '{val_ty}', got '{fb}'"),
+                    ));
                 }
-                Ok(Type::Vec(val_ty))
+                Ok((make_call(vec![a0, a1, a2]), Type::Vec(val_ty)))
             }
             "vstore" => {
                 expect_n(2)?;
-                let p = self.check_expr(&args[0], None)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
                 let Type::Ptr(elem) = p else {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vstore` 1st arg must be `ptr<T>`, got '{p}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vstore` 1st arg must be `ptr<T>`, got '{p}'"),
+                    ));
                 };
                 let val_ty = elem.value_type();
-                let v = self.check_expr(&args[1], Some(Type::Vec(val_ty)))?;
+                let (a1, v) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(val_ty)))?;
                 if v != Type::Vec(val_ty) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vstore` value must be `vec<{val_ty}>`, got '{v}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vstore` value must be `vec<{val_ty}>`, got '{v}'"),
+                    ));
                 }
-                Ok(Type::Scalar(ScalarType::U32))
+                Ok((make_call(vec![a0, a1]), Type::Scalar(ScalarType::U32)))
             }
             "vstore_masked" => {
                 expect_n(3)?;
-                let p = self.check_expr(&args[0], None)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
                 let Type::Ptr(elem) = p else {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vstore_masked` 1st arg must be `ptr<T>`, got '{p}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vstore_masked` 1st arg must be `ptr<T>`, got '{p}'"),
+                    ));
                 };
                 let val_ty = elem.value_type();
-                let v = self.check_expr(&args[1], Some(Type::Vec(val_ty)))?;
+                let (a1, v) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(val_ty)))?;
                 if v != Type::Vec(val_ty) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vstore_masked` value must be `vec<{val_ty}>`, got '{v}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vstore_masked` value must be `vec<{val_ty}>`, got '{v}'"),
+                    ));
                 }
-                let m = self.check_expr(&args[2], Some(Type::Mask))?;
+                let (a2, m) = self.check_and_inline_expr(&args[2], Some(Type::Mask))?;
                 if m != Type::Mask {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vstore_masked` 3rd arg must be `mask`, got '{m}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vstore_masked` 3rd arg must be `mask`, got '{m}'"),
+                    ));
                 }
-                Ok(Type::Scalar(ScalarType::U32))
+                Ok((make_call(vec![a0, a1, a2]), Type::Scalar(ScalarType::U32)))
             }
             "vgather_masked" => {
                 expect_n(4)?;
-                let p = self.check_expr(&args[0], None)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
                 let Type::Ptr(elem) = p else {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` 1st arg must be `ptr<T>`, got '{p}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather_masked` 1st arg must be `ptr<T>`, got '{p}'"),
+                    ));
                 };
                 let val_ty = elem.value_type();
-                let off = self.check_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let (a1, off) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
                 if off != Type::Vec(ScalarType::U32) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` 2nd arg (byte offsets) must be `vec<u32>`, got '{off}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!(
+                            "`vgather_masked` 2nd arg (byte offsets) must be `vec<u32>`, got '{off}'"
+                        ),
+                    ));
                 }
-                let m = self.check_expr(&args[2], Some(Type::Mask))?;
+                let (a2, m) = self.check_and_inline_expr(&args[2], Some(Type::Mask))?;
                 if m != Type::Mask {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` 3rd arg must be `mask`, got '{m}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather_masked` 3rd arg must be `mask`, got '{m}'"),
+                    ));
                 }
-                let fb = self.check_expr(&args[3], Some(Type::Scalar(val_ty)))?;
+                let (a3, fb) =
+                    self.check_and_inline_expr(&args[3], Some(Type::Scalar(val_ty)))?;
                 if fb != Type::Scalar(val_ty) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` fallback must be '{val_ty}', got '{fb}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather_masked` fallback must be '{val_ty}', got '{fb}'"),
+                    ));
                 }
-                Ok(Type::Vec(val_ty))
+                Ok((make_call(vec![a0, a1, a2, a3]), Type::Vec(val_ty)))
             }
             "vscatter_masked" => {
                 expect_n(4)?;
-                let p = self.check_expr(&args[0], None)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
                 let Type::Ptr(elem) = p else {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` 1st arg must be `ptr<T>`, got '{p}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vscatter_masked` 1st arg must be `ptr<T>`, got '{p}'"),
+                    ));
                 };
                 let val_ty = elem.value_type();
-                let off = self.check_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let (a1, off) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
                 if off != Type::Vec(ScalarType::U32) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` 2nd arg (byte offsets) must be `vec<u32>`, got '{off}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!(
+                            "`vscatter_masked` 2nd arg (byte offsets) must be `vec<u32>`, got '{off}'"
+                        ),
+                    ));
                 }
-                let v = self.check_expr(&args[2], Some(Type::Vec(val_ty)))?;
+                let (a2, v) =
+                    self.check_and_inline_expr(&args[2], Some(Type::Vec(val_ty)))?;
                 if v != Type::Vec(val_ty) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` value must be `vec<{val_ty}>`, got '{v}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vscatter_masked` value must be `vec<{val_ty}>`, got '{v}'"),
+                    ));
                 }
-                let m = self.check_expr(&args[3], Some(Type::Mask))?;
+                let (a3, m) = self.check_and_inline_expr(&args[3], Some(Type::Mask))?;
                 if m != Type::Mask {
-                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` 4th arg must be `mask`, got '{m}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vscatter_masked` 4th arg must be `mask`, got '{m}'"),
+                    ));
                 }
-                Ok(Type::Scalar(ScalarType::U32))
+                Ok((
+                    make_call(vec![a0, a1, a2, a3]),
+                    Type::Scalar(ScalarType::U32),
+                ))
             }
             "fma" => {
                 expect_n(3)?;
-                let a = self.check_expr(&args[0], None)?;
-                let b = self.check_expr(&args[1], Some(a))?;
-                let c = self.check_expr(&args[2], Some(a))?;
-                if a != b || a != c || !matches!(a, Type::Scalar(ScalarType::F32) | Type::Vec(ScalarType::F32)) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`fma` expects 3 matching f32 or vec<f32>, got ({a}, {b}, {c})")));
+                let (a0, a) = self.check_and_inline_expr(&args[0], None)?;
+                let (a1, b) = self.check_and_inline_expr(&args[1], Some(a))?;
+                let (a2, c) = self.check_and_inline_expr(&args[2], Some(a))?;
+                if a != b
+                    || a != c
+                    || !matches!(a, Type::Scalar(ScalarType::F32) | Type::Vec(ScalarType::F32))
+                {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!(
+                            "`fma` expects 3 matching f32 or vec<f32>, got ({a}, {b}, {c})"
+                        ),
+                    ));
                 }
-                Ok(a)
+                Ok((make_call(vec![a0, a1, a2]), a))
             }
             "min" | "max" => {
                 expect_n(2)?;
-                let a = self.check_expr(&args[0], None)?;
-                let b = self.check_expr(&args[1], Some(a))?;
+                let (a0, a) = self.check_and_inline_expr(&args[0], None)?;
+                let (a1, b) = self.check_and_inline_expr(&args[1], Some(a))?;
                 if a != b {
-                    return Err(LangError::new(sp.line, sp.col, format!("`{name}` arguments must match, got ({a}, {b})")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`{name}` arguments must match, got ({a}, {b})"),
+                    ));
                 }
-                Ok(a)
+                Ok((make_call(vec![a0, a1]), a))
             }
             "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos" => {
                 expect_n(1)?;
-                let a = self.check_expr(&args[0], None)?;
+                let (a0, a) = self.check_and_inline_expr(&args[0], None)?;
                 if !matches!(a, Type::Scalar(ScalarType::F32) | Type::Vec(ScalarType::F32)) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`{name}` expects f32 or vec<f32>, got '{a}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`{name}` expects f32 or vec<f32>, got '{a}'"),
+                    ));
                 }
-                Ok(a)
+                Ok((make_call(vec![a0]), a))
             }
             "select" => {
                 expect_n(3)?;
-                let m = self.check_expr(&args[0], Some(Type::Mask))?;
+                let (a0, m) = self.check_and_inline_expr(&args[0], Some(Type::Mask))?;
                 if m != Type::Mask {
-                    return Err(LangError::new(sp.line, sp.col, format!("`select` 1st arg must be `mask`, got '{m}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`select` 1st arg must be `mask`, got '{m}'"),
+                    ));
                 }
-                let a = self.check_expr(&args[1], None)?;
-                let b = self.check_expr(&args[2], Some(a))?;
+                let (a1, a) = self.check_and_inline_expr(&args[1], None)?;
+                let (a2, b) = self.check_and_inline_expr(&args[2], Some(a))?;
                 if a != b || !a.is_vec() {
-                    return Err(LangError::new(sp.line, sp.col, format!("`select` expects matching vec<T> arms, got ({a}, {b})")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`select` expects matching vec<T> arms, got ({a}, {b})"),
+                    ));
                 }
-                Ok(a)
+                Ok((make_call(vec![a0, a1, a2]), a))
             }
             "reduce_sum" | "reduce_max" | "reduce_min" => {
                 expect_n(1)?;
-                let v = self.check_expr(&args[0], Some(Type::Vec(ScalarType::F32)))?;
+                let (a0, v) =
+                    self.check_and_inline_expr(&args[0], Some(Type::Vec(ScalarType::F32)))?;
                 if v != Type::Vec(ScalarType::F32) {
-                    return Err(LangError::new(sp.line, sp.col, format!("`{name}` expects `vec<f32>`, got '{v}'")));
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`{name}` expects `vec<f32>`, got '{v}'"),
+                    ));
                 }
-                Ok(Type::Scalar(ScalarType::F32))
+                Ok((make_call(vec![a0]), Type::Scalar(ScalarType::F32)))
             }
-            _ => Err(LangError::new(sp.line, sp.col, format!("unknown builtin function '{name}'"))),
+            _ => Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("unknown function '{name}'"),
+            )),
         }
+    }
+
+    /// Expand a user-defined inline `fn` call, returning `(param_lets, checked_body, id)`.
+    fn expand_fn_body(
+        &mut self,
+        fdecl: &FnDecl,
+        args: &[Expr],
+        sp: Span,
+    ) -> Result<(Vec<Stmt>, Vec<Stmt>, u32), LangError> {
+        if self.inline_stack.iter().any(|n| n == &fdecl.name) {
+            return Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!(
+                    "recursive inline function call to '{}' is not allowed",
+                    fdecl.name
+                ),
+            ));
+        }
+        if self.inline_stack.len() >= 16 {
+            return Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!(
+                    "inline function call depth exceeded 16 while expanding '{}'",
+                    fdecl.name
+                ),
+            ));
+        }
+        if args.len() != fdecl.params.len() {
+            return Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!(
+                    "function `{}` expects {} argument(s), got {}",
+                    fdecl.name,
+                    fdecl.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+
+        self.inline_counter += 1;
+        let id = self.inline_counter;
+
+        let mut init_rename: HashMap<String, String> = HashMap::new();
+        let mut param_lets: Vec<Stmt> = Vec::new();
+        let mut fn_scope: HashMap<String, (Type, bool)> = HashMap::new();
+        let mut fn_shared_map: HashMap<String, ScalarType> = HashMap::new();
+
+        // 1) Type-check caller arguments in the caller's scope (appending any nested pre-stmts in order).
+        for (p, arg) in fdecl.params.iter().zip(args.iter()) {
+            if let Type::Shared(req_elem) = p.ty {
+                let ExprKind::Ident(ref bname) = arg.kind else {
+                    return Err(LangError::new(
+                        arg.span.line,
+                        arg.span.col,
+                        format!(
+                            "parameter '{}' of `{}` expects a `shared<{req_elem}>` array name",
+                            p.name, fdecl.name
+                        ),
+                    ));
+                };
+                let Some(&actual_elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(
+                        arg.span.line,
+                        arg.span.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
+                };
+                if actual_elem != req_elem {
+                    return Err(LangError::new(
+                        arg.span.line,
+                        arg.span.col,
+                        format!(
+                            "argument '{}' to `{}` has type `shared<{actual_elem}>`, expected `shared<{req_elem}>`",
+                            bname, fdecl.name
+                        ),
+                    ));
+                }
+                init_rename.insert(p.name.clone(), bname.clone());
+                fn_shared_map.insert(bname.clone(), actual_elem);
+            } else {
+                let (checked_arg, aty) = self.check_and_inline_expr(arg, Some(p.ty))?;
+                if aty != p.ty {
+                    return Err(LangError::new(
+                        arg.span.line,
+                        arg.span.col,
+                        format!(
+                            "argument '{}' to `{}` type mismatch: expected '{}', got '{aty}'",
+                            p.name, fdecl.name, p.ty
+                        ),
+                    ));
+                }
+                let mangled = format!("__fn{id}_{}", p.name);
+                init_rename.insert(p.name.clone(), mangled.clone());
+                fn_scope.insert(mangled.clone(), (p.ty, false));
+                self.var_types.insert(mangled.clone(), p.ty);
+                param_lets.push(Stmt {
+                    kind: StmtKind::Let {
+                        name: mangled,
+                        mutable: false,
+                        ty: Some(p.ty),
+                        init: checked_arg,
+                    },
+                    span: arg.span,
+                });
+            }
+        }
+
+        // 2) Hygienically rename all params & locals in the fn body.
+        let mut renamer = FnRenamer {
+            id,
+            seq: 0,
+            scopes: vec![init_rename],
+        };
+        let renamed_body = renamer.rename_stmts(&fdecl.body);
+
+        // 3) Check fn body in an isolated lexical scope with a fresh pending_pre_stmts queue.
+        let saved_pre = std::mem::take(&mut self.pending_pre_stmts);
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![fn_scope]);
+        let saved_shared = std::mem::replace(&mut self.shared_map, fn_shared_map);
+        let saved_ret = std::mem::replace(&mut self.in_fn_ret, Some(fdecl.ret_ty));
+        self.inline_stack.push(fdecl.name.clone());
+
+        let checked_res = self.check_block(&renamed_body);
+
+        self.inline_stack.pop();
+        self.in_fn_ret = saved_ret;
+        self.shared_map = saved_shared;
+        self.scopes = saved_scopes;
+        self.pending_pre_stmts = saved_pre;
+
+        let checked_body = checked_res?;
+        Ok((param_lets, checked_body, id))
+    }
+
+    fn inline_void_fn_call(
+        &mut self,
+        fdecl: &FnDecl,
+        args: &[Expr],
+        sp: Span,
+    ) -> Result<(), LangError> {
+        let (param_lets, mut checked_body, _id) = self.expand_fn_body(fdecl, args, sp)?;
+        // Truncate at first top-level `return;` (e.g. after `if const` early exit) and reject nested returns.
+        if let Some(pos) = checked_body
+            .iter()
+            .position(|s| matches!(s.kind, StmtKind::Return(_)))
+        {
+            checked_body.truncate(pos);
+        }
+        if let Some(ret_sp) = stmts_contain_return(&checked_body) {
+            return Err(LangError::new(
+                ret_sp.line,
+                ret_sp.col,
+                "early `return` inside runtime control flow is not supported in inline `fn`",
+            ));
+        }
+        let mut block_stmts = param_lets;
+        block_stmts.extend(checked_body);
+        self.pending_pre_stmts.push(Stmt {
+            kind: StmtKind::Block(block_stmts),
+            span: sp,
+        });
+        Ok(())
+    }
+
+    fn inline_value_fn_call(
+        &mut self,
+        fdecl: &FnDecl,
+        args: &[Expr],
+        sp: Span,
+    ) -> Result<(Expr, Type), LangError> {
+        let Some(ret_ty) = fdecl.ret_ty else {
+            return Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!(
+                    "function `{}` returns void and cannot be used as a value",
+                    fdecl.name
+                ),
+            ));
+        };
+        let (param_lets, mut checked_body, id) = self.expand_fn_body(fdecl, args, sp)?;
+
+        let Some(ret_pos) = checked_body
+            .iter()
+            .position(|s| matches!(s.kind, StmtKind::Return(_)))
+        else {
+            return Err(LangError::new(
+                fdecl.span.line,
+                fdecl.span.col,
+                format!(
+                    "function `{}` must end with a top-level `return <expr>;`",
+                    fdecl.name
+                ),
+            ));
+        };
+        let ret_stmt = checked_body.remove(ret_pos);
+        checked_body.truncate(ret_pos);
+
+        if let Some(ret_sp) = stmts_contain_return(&checked_body) {
+            return Err(LangError::new(
+                ret_sp.line,
+                ret_sp.col,
+                "early `return` inside runtime control flow is not supported in inline `fn` (use `if const` or a `let mut` result variable)",
+            ));
+        }
+
+        let StmtKind::Return(Some(ret_expr)) = ret_stmt.kind else {
+            unreachable!();
+        };
+
+        if let Some(zero_init) = zero_expr_for_type(ret_ty, sp) {
+            // Allocate result variable in caller scope and wrap fn body in `StmtKind::Block`
+            // so all inner vector/scalar temps are reclaimed immediately upon exit.
+            let res_name = format!("__fn_res_{id}");
+            self.declare(&res_name, ret_ty, true);
+            self.pending_pre_stmts.push(Stmt {
+                kind: StmtKind::Let {
+                    name: res_name.clone(),
+                    mutable: true,
+                    ty: Some(ret_ty),
+                    init: zero_init,
+                },
+                span: sp,
+            });
+            let mut block_stmts = param_lets;
+            block_stmts.extend(checked_body);
+            block_stmts.push(Stmt {
+                kind: StmtKind::Assign {
+                    name: res_name.clone(),
+                    value: ret_expr,
+                },
+                span: ret_stmt.span,
+            });
+            self.pending_pre_stmts.push(Stmt {
+                kind: StmtKind::Block(block_stmts),
+                span: sp,
+            });
+            Ok((
+                Expr {
+                    kind: ExprKind::Ident(res_name),
+                    span: sp,
+                },
+                ret_ty,
+            ))
+        } else {
+            // `ptr<T>` return (no zero literal): hoist setup statements directly and return the pointer expression.
+            self.pending_pre_stmts.extend(param_lets);
+            self.pending_pre_stmts.extend(checked_body);
+            Ok((ret_expr, ret_ty))
+        }
+    }
+}
+
+struct FnRenamer {
+    id: u32,
+    seq: u32,
+    scopes: Vec<HashMap<String, String>>,
+}
+
+impl FnRenamer {
+    fn lookup(&self, name: &str) -> Option<&str> {
+        for sc in self.scopes.iter().rev() {
+            if let Some(v) = sc.get(name) {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
+
+    fn bind_fresh(&mut self, name: &str) -> String {
+        let s = self.seq;
+        self.seq += 1;
+        let mangled = format!("__fn{}_{name}_{s}", self.id);
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_owned(), mangled.clone());
+        mangled
+    }
+
+    fn rename_block(&mut self, stmts: &[Stmt]) -> Vec<Stmt> {
+        self.scopes.push(HashMap::new());
+        let out = self.rename_stmts(stmts);
+        self.scopes.pop();
+        out
+    }
+
+    fn rename_stmts(&mut self, stmts: &[Stmt]) -> Vec<Stmt> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for st in stmts {
+            let kind = match &st.kind {
+                StmtKind::Let {
+                    name,
+                    mutable,
+                    ty,
+                    init,
+                } => {
+                    let new_init = self.rename_expr(init);
+                    let new_name = self.bind_fresh(name);
+                    StmtKind::Let {
+                        name: new_name,
+                        mutable: *mutable,
+                        ty: *ty,
+                        init: new_init,
+                    }
+                }
+                StmtKind::Assign { name, value } => {
+                    let new_name = self
+                        .lookup(name)
+                        .map(|s| s.to_owned())
+                        .unwrap_or_else(|| name.clone());
+                    let new_val = self.rename_expr(value);
+                    StmtKind::Assign {
+                        name: new_name,
+                        value: new_val,
+                    }
+                }
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => StmtKind::If {
+                    cond: self.rename_expr(cond),
+                    then_body: self.rename_block(then_body),
+                    else_body: self.rename_block(else_body),
+                },
+                StmtKind::IfConst {
+                    cond,
+                    then_body,
+                    else_body,
+                } => StmtKind::IfConst {
+                    cond: self.rename_expr(cond),
+                    then_body: self.rename_block(then_body),
+                    else_body: self.rename_block(else_body),
+                },
+                StmtKind::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    unroll,
+                    body,
+                } => {
+                    let nstart = self.rename_expr(start);
+                    let nend = self.rename_expr(end);
+                    let nstep = step.as_ref().map(|e| self.rename_expr(e));
+                    let nunroll = match unroll {
+                        UnrollHint::Factor(e) => UnrollHint::Factor(self.rename_expr(e)),
+                        other => other.clone(),
+                    };
+                    self.scopes.push(HashMap::new());
+                    let nvar = self.bind_fresh(var);
+                    let nbody = self.rename_stmts(body);
+                    self.scopes.pop();
+                    StmtKind::For {
+                        var: nvar,
+                        start: nstart,
+                        end: nend,
+                        step: nstep,
+                        unroll: nunroll,
+                        body: nbody,
+                    }
+                }
+                StmtKind::While { cond, body } => StmtKind::While {
+                    cond: self.rename_expr(cond),
+                    body: self.rename_block(body),
+                },
+                StmtKind::Expr(e) => StmtKind::Expr(self.rename_expr(e)),
+                StmtKind::Asm(ab) => StmtKind::Asm(AsmBlock {
+                    inputs: ab
+                        .inputs
+                        .iter()
+                        .map(|n| {
+                            self.lookup(n)
+                                .map(|s| s.to_owned())
+                                .unwrap_or_else(|| n.clone())
+                        })
+                        .collect(),
+                    inouts: ab
+                        .inouts
+                        .iter()
+                        .map(|n| {
+                            self.lookup(n)
+                                .map(|s| s.to_owned())
+                                .unwrap_or_else(|| n.clone())
+                        })
+                        .collect(),
+                    scratch_s: ab.scratch_s,
+                    scratch_v: ab.scratch_v,
+                    targets: ab
+                        .targets
+                        .iter()
+                        .map(|(tag, body)| (tag.clone(), self.rename_asm_placeholders(body)))
+                        .collect(),
+                    fallback: ab.fallback.as_ref().map(|fb| self.rename_block(fb)),
+                }),
+                StmtKind::Shared(sd) => StmtKind::Shared(SharedDecl {
+                    name: sd.name.clone(),
+                    elem_ty: sd.elem_ty,
+                    count_expr: self.rename_expr(&sd.count_expr),
+                    span: sd.span,
+                }),
+                StmtKind::Block(inner) => StmtKind::Block(self.rename_block(inner)),
+                StmtKind::Return(opt) => {
+                    StmtKind::Return(opt.as_ref().map(|e| self.rename_expr(e)))
+                }
+            };
+            out.push(Stmt {
+                kind,
+                span: st.span,
+            });
+        }
+        out
+    }
+
+    fn rename_expr(&self, e: &Expr) -> Expr {
+        let kind = match &e.kind {
+            ExprKind::Ident(n) => {
+                if let Some(m) = self.lookup(n) {
+                    ExprKind::Ident(m.to_owned())
+                } else {
+                    ExprKind::Ident(n.clone())
+                }
+            }
+            ExprKind::Unary { op, expr } => ExprKind::Unary {
+                op: *op,
+                expr: Box::new(self.rename_expr(expr)),
+            },
+            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(self.rename_expr(lhs)),
+                rhs: Box::new(self.rename_expr(rhs)),
+            },
+            ExprKind::Cast { expr, ty } => ExprKind::Cast {
+                expr: Box::new(self.rename_expr(expr)),
+                ty: *ty,
+            },
+            ExprKind::Call { name, args } => ExprKind::Call {
+                name: name.clone(),
+                args: args.iter().map(|a| self.rename_expr(a)).collect(),
+            },
+            other => other.clone(),
+        };
+        Expr {
+            kind,
+            span: e.span,
+        }
+    }
+
+    /// Replace `$(ident)` placeholders inside inline `@asm` bodies using current rename scopes.
+    fn rename_asm_placeholders(&self, body: &str) -> String {
+        let bytes = body.as_bytes();
+        let mut out = String::with_capacity(body.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if i + 2 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'(' {
+                if let Some(close_rel) = body[i + 2..].find(')') {
+                    let ident = &body[i + 2..i + 2 + close_rel];
+                    out.push_str("$(");
+                    if let Some(m) = self.lookup(ident) {
+                        out.push_str(m);
+                    } else {
+                        out.push_str(ident);
+                    }
+                    out.push(')');
+                    i += 2 + close_rel + 1;
+                    continue;
+                }
+            }
+            let ch = body[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
     }
 }
 
@@ -1226,7 +2306,9 @@ fn subst_ident_stmts(stmts: &[Stmt], var: &str, val: i64) -> Vec<Stmt> {
                 span: sd.span,
             }),
             StmtKind::Block(inner) => StmtKind::Block(subst_ident_stmts(inner, var, val)),
-            StmtKind::Return => StmtKind::Return,
+            StmtKind::Return(opt) => {
+                StmtKind::Return(opt.as_ref().map(|e| subst_ident_expr(e, var, val)))
+            }
         };
         out.push(Stmt {
             kind,

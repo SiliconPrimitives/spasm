@@ -82,6 +82,34 @@ let base = gid.x * 64;
 - `@unroll(N)` (where `N` may be a `const` overridable via `-D`) partially unrolls runtime-bound loops with a rolled remainder tail, and collapses to full unroll when constant `trips <= N`.
 - `@unroll(1)` explicitly forces a rolled loop.
 
+### Inline Helper Functions (`fn`)
+Reusable helpers can be defined at top level with `fn` and are hygienically inlined at compile time (zero call overhead, full register reclamation on exit):
+
+```rust
+fn row_ptr(base: ptr<f32>, row: u32, stride: u32) -> ptr<f32> {
+    return base + mul_wide(row, stride);
+}
+
+fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
+    let wsum = reduce_sum(acc);
+    if const NUM_WAVES == 1 {
+        return wsum;
+    }
+    sstore(buf, wave_id(), wsum);
+    barrier();
+    let mut total = 0.0;
+    @unroll for w in 0..NUM_WAVES {
+        total = total + sload(buf, w);
+    }
+    barrier();
+    return total;
+}
+```
+
+- Supports scalar, `ptr<T>`, `vec<T>`, `mask`, and `shared<T>` parameters, plus typed or void (`fn foo(...) { ... }`) returns.
+- `shared<T>` parameters alias the caller's `shared` array with zero runtime overhead.
+- Recursive calls and early `return` inside runtime control flow are compile-time errors (`if const { return ...; }` is supported).
+
 ---
 
 ## Built-in Constants, Identifiers, and Functions

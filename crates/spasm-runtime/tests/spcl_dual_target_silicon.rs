@@ -1030,3 +1030,179 @@ fn spcl_multiwave_shared_lds_and_barrier_dual_target() {
         );
     }
 }
+
+#[test]
+fn spcl_inline_fn_dual_target_silicon() {
+    // Exercises inline `fn` with:
+    // - `ptr<f32>` return (`row_ptr`)
+    // - nested `vec<f32>` helper (`gelu` calling `cube`)
+    // - `shared<f32>` parameter + `if const NUM_WAVES == 1 { return wsum; }` (`wg_reduce_sum`)
+    // - void `fn` (`write_row_sum`)
+    let fn_gelu_sum_spcl = r#"
+        fn row_ptr(base: ptr<f32>, row: u32, stride: u32) -> ptr<f32> {
+            return base + mul_wide(row, stride);
+        }
+
+        fn cube(x: vec<f32>) -> vec<f32> {
+            return x * x * x;
+        }
+
+        fn gelu(x: vec<f32>) -> vec<f32> {
+            let k0 = splat(0.7978845608);
+            let k1 = splat(0.044715);
+            let half = splat(0.5);
+            let one = splat(1.0);
+            let inner = k0 * fma(k1, cube(x), x);
+            return half * x * (one + tanh(inner));
+        }
+
+        fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
+            let wsum = reduce_sum(acc);
+            if const NUM_WAVES == 1 {
+                return wsum;
+            }
+            sstore(buf, wave_id(), wsum);
+            barrier();
+            let mut total = 0.0;
+            @unroll for w in 0..NUM_WAVES {
+                total = total + sload(buf, w);
+            }
+            barrier();
+            return total;
+        }
+
+        fn write_row_sum(dst: ptr<f32>, row: u32, val: f32) {
+            store(dst + row, val);
+        }
+
+        @waves(4)
+        kernel fn_gelu_sum(
+            a: ptr<f32>,
+            b: ptr<f32>,
+            out: ptr<f32>,
+            row_sums: ptr<f32>,
+            d: u32,
+        ) {
+            shared partial: [f32; 4];
+            let row = gid.x;
+            let pa = row_ptr(a, row, d);
+            let pb = row_ptr(b, row, d);
+            let po = row_ptr(out, row, d);
+
+            let wid = wave_id();
+            let stride = NUM_WAVES * W;
+            let start = wid * W;
+
+            let mut acc = splat(0.0);
+            for i in start..d step stride {
+                let m = (i + lane_id()) < d;
+                let x = vload_masked(pa + i, m, 0.0);
+                let g = vload_masked(pb + i, m, 0.0);
+                let y = gelu(x) * g;
+                vstore_masked(po + i, y, m);
+                acc = acc + select(m, y, splat(0.0));
+            }
+            let total = wg_reduce_sum(acc, partial);
+            if wid == 0 {
+                write_row_sum(row_sums, row, total);
+            }
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+
+    let rows = 9usize;
+    let d = 317usize; // intentionally non-multiple of 8, 16, 32, and 128!
+    let a: Vec<f32> = (0..rows * d)
+        .map(|i| (((i * 23 + 7) % 89) as f32 - 44.0) * 0.06)
+        .collect();
+    let b: Vec<f32> = (0..rows * d)
+        .map(|i| (((i * 19 + 3) % 53) as f32 - 26.0) * 0.05)
+        .collect();
+
+    let mut exp_out = vec![0.0f32; rows * d];
+    let mut exp_sums = vec![0.0f32; rows];
+    for r in 0..rows {
+        let mut s = 0.0f64;
+        for c in 0..d {
+            let x = a[r * d + c] as f64;
+            let g = b[r * d + c] as f64;
+            let inner = 0.7978845608f64 * (x + 0.044715f64 * x * x * x);
+            let y = 0.5f64 * x * (1.0 + inner.tanh()) * g;
+            exp_out[r * d + c] = y as f32;
+            s += y;
+        }
+        exp_sums[r] = s as f32;
+    }
+
+    let run = |dev: &Arc<Device>, arch: Arch| -> (Vec<f32>, Vec<f32>) {
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(fn_gelu_sum_spcl, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let ba = dev.alloc_buffer(rows * d * 4).unwrap();
+        let bb = dev.alloc_buffer(rows * d * 4).unwrap();
+        let bo = dev.alloc_buffer(rows * d * 4).unwrap();
+        let bs = dev.alloc_buffer(rows * 4).unwrap();
+        write_f32s(&ba, &a);
+        write_f32s(&bb, &b);
+
+        let mut ka = [0u8; 40];
+        ka[0..8].copy_from_slice(&ba.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bb.gpu_va().to_le_bytes());
+        ka[16..24].copy_from_slice(&bo.gpu_va().to_le_bytes());
+        ka[24..32].copy_from_slice(&bs.gpu_va().to_le_bytes());
+        ka[32..36].copy_from_slice(&(d as u32).to_le_bytes());
+
+        let wg_x = if arch.is_cpu() { wg_x_for_arch(arch) } else { 128 };
+        let lds = if arch.is_cpu() { 0 } else { 16 };
+        q.dispatch_async(&kern, [rows as u32, 1, 1], [wg_x, 1, 1], lds, Some(&ka))
+            .unwrap();
+        q.sync(5000).unwrap();
+        (read_f32s(&bo, rows * d), read_f32s(&bs, rows))
+    };
+
+    let verify = |tag: &str, (out, sums): &(Vec<f32>, Vec<f32>)| {
+        for i in 0..rows * d {
+            assert!(
+                (out[i] - exp_out[i]).abs() < 1e-4,
+                "{tag}: out mismatch at {i}: got={}, exp={}",
+                out[i],
+                exp_out[i]
+            );
+        }
+        for r in 0..rows {
+            assert!(
+                (sums[r] - exp_sums[r]).abs() < 2e-3,
+                "{tag}: sum mismatch at row {r}: got={}, exp={}",
+                sums[r],
+                exp_sums[r]
+            );
+        }
+    };
+
+    let cpu_res = run(&cpu, cpu_arch);
+    verify(cpu_arch.model(), &cpu_res);
+
+    if cpu_arch.can_execute(Arch::X86_64Avx2) {
+        let avx2_res = run(&cpu, Arch::X86_64Avx2);
+        verify("x86_64_avx2", &avx2_res);
+    }
+
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        let gpu_res = run(gpu_dev, gpu_arch);
+        verify(gpu_arch.model(), &gpu_res);
+        let max_diff = cpu_res
+            .0
+            .iter()
+            .zip(gpu_res.0.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[spcl_inline_fn] PASS on CPU ({} + AVX2) + GPU ({}), rows={rows}, D={d}, max|CPU-GPU|={max_diff:.2e}",
+            cpu_arch.model(),
+            gpu_arch.model()
+        );
+    }
+}

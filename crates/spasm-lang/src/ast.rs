@@ -89,6 +89,7 @@ pub enum Type {
     Ptr(ScalarType),
     Vec(ScalarType),
     Mask,
+    Shared(ScalarType),
 }
 
 impl Type {
@@ -99,7 +100,7 @@ impl Type {
                 Some((sz, sz))
             }
             Self::Ptr(_) => Some((8, 8)),
-            Self::Vec(_) | Self::Mask => None,
+            Self::Vec(_) | Self::Mask | Self::Shared(_) => None,
         }
     }
 
@@ -119,13 +120,24 @@ impl fmt::Display for Type {
             Self::Ptr(s) => write!(f, "ptr<{s}>"),
             Self::Vec(s) => write!(f, "vec<{s}>"),
             Self::Mask => f.write_str("mask"),
+            Self::Shared(s) => write!(f, "shared<{s}>"),
         }
     }
 }
 
 #[derive(Debug, Clone)]
+pub struct FnDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: Option<Type>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Program {
     pub consts: Vec<ConstDecl>,
+    pub fns: Vec<FnDecl>,
     pub kernel: KernelDecl,
 }
 
@@ -220,7 +232,7 @@ pub enum StmtKind {
     Asm(AsmBlock),
     Block(Vec<Stmt>),
     Shared(SharedDecl),
-    Return,
+    Return(Option<Expr>),
 }
 
 #[derive(Debug, Clone)]

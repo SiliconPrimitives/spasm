@@ -10,6 +10,7 @@ pub enum TokKind {
     RawBlock(String),
     // Keywords
     KwKernel,
+    KwFn,
     KwConst,
     KwLet,
     KwMut,
@@ -41,6 +42,7 @@ pub enum TokKind {
     Semi,
     Dot,
     DotDot,
+    Arrow,
     Eq,
     EqEq,
     BangEq,
@@ -248,6 +250,7 @@ impl<'a> Lexer<'a> {
             let word = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
             let kind = match word {
                 "kernel" => TokKind::KwKernel,
+                "fn" => TokKind::KwFn,
                 "const" => TokKind::KwConst,
                 "let" => TokKind::KwLet,
                 "mut" => TokKind::KwMut,
@@ -333,6 +336,10 @@ impl<'a> Lexer<'a> {
             (b'.', Some(b'.')) => {
                 self.bump();
                 TokKind::DotDot
+            }
+            (b'-', Some(b'>')) => {
+                self.bump();
+                TokKind::Arrow
             }
             (b'=', Some(b'=')) => {
                 self.bump();
