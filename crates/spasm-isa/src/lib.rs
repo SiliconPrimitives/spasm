@@ -1,4 +1,5 @@
 pub mod asm;
+mod asm_rdna;
 mod asm_rdna35;
 mod decode_rdna;
 pub mod pack;
