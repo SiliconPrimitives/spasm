@@ -7,6 +7,7 @@ name = "spasm-capi"
 version = "0.1.0"
 dependencies = [
  "spasm-isa",
+ "spasm-lang",
  "spasm-runtime",
 ]
 
@@ -15,6 +16,7 @@ name = "spasm-cli"
 version = "0.1.0"
 dependencies = [
  "spasm-isa",
+ "spasm-lang",
 ]
 
 [[package]]
@@ -22,8 +24,16 @@ name = "spasm-isa"
 version = "0.1.0"
 
 [[package]]
+name = "spasm-lang"
+version = "0.1.0"
+dependencies = [
+ "spasm-isa",
+]
+
+[[package]]
 name = "spasm-runtime"
 version = "0.1.0"
 dependencies = [
  "spasm-isa",
+ "spasm-lang",
 ]

@@ -10,4 +10,5 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 spasm-isa = { path = "../spasm-isa" }
+spasm-lang = { path = "../spasm-lang" }
 spasm-runtime = { path = "../spasm-runtime" }

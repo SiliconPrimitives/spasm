@@ -1,0 +1,1516 @@
+//! `.spcl` -> RDNA 3.5 (`gfx1150`..`gfx1153`) and RDNA 4 (`gfx1200`..`gfx1201`) `.spasm` lowering.
+//!
+//! Register conventions:
+//! - `s[0:1]`: kernarg pointer (preserved for the entire kernel).
+//! - `v0`:     hardware `lane_id` (0..31 on Wave32, preserved for the entire kernel).
+//! - `s2..s7`: reserved internal scratch SGPRs (`s[2:3]`, `s[4:5]`, `s[6:7]` even-aligned).
+//! - `v1..v7`: reserved internal scratch VGPRs.
+//! - `s8..`:   allocated permanent SGPRs (variables, params, gid), followed by per-statement temps.
+//! - `v8..`:   allocated permanent VGPRs (vector variables), followed by per-statement temps.
+
+use crate::ast::*;
+use crate::typeck::{select_asm_target, CheckedProgram};
+use crate::LangError;
+use spasm_isa::Arch;
+use std::collections::HashMap;
+use std::fmt::Write;
+
+#[derive(Debug, Clone, Copy)]
+enum Loc {
+    Sgpr32(u8),
+    Sgpr64(u8), // even-aligned pair s[lo:lo+1]
+    Vgpr32(u8),
+}
+
+impl Loc {
+    fn asm_name(self) -> String {
+        match self {
+            Self::Sgpr32(r) => format!("s{r}"),
+            Self::Sgpr64(r) => format!("s[{}:{}]", r, r + 1),
+            Self::Vgpr32(r) => format!("v{r}"),
+        }
+    }
+
+    fn s32(self) -> u8 {
+        match self {
+            Self::Sgpr32(r) => r,
+            _ => panic!("expected Sgpr32, got {self:?}"),
+        }
+    }
+
+    fn s64(self) -> u8 {
+        match self {
+            Self::Sgpr64(r) => r,
+            _ => panic!("expected Sgpr64, got {self:?}"),
+        }
+    }
+
+    fn v32(self) -> u8 {
+        match self {
+            Self::Vgpr32(r) => r,
+            _ => panic!("expected Vgpr32, got {self:?}"),
+        }
+    }
+}
+
+struct RdnaLower<'a> {
+    arch: Arch,
+    prog: &'a CheckedProgram,
+    out: String,
+    // Permanent register watermarks
+    perm_s: u8,
+    perm_v: u8,
+    // Per-statement temp watermarks (always >= perm_s / perm_v)
+    temp_s: u8,
+    temp_v: u8,
+    // Named variable -> (Loc, Type) in lexical scopes
+    scopes: Vec<HashMap<String, (Loc, Type)>>,
+    // Saved workgroup IDs
+    s_gidx: u8,
+    s_gidy: Option<u8>,
+    s_gidz: Option<u8>,
+    next_label: u32,
+}
+
+pub fn lower_to_rdna(prog: &CheckedProgram, arch: Arch) -> Result<String, LangError> {
+    let mut ctx = RdnaLower {
+        arch,
+        prog,
+        out: String::with_capacity(4096),
+        perm_s: 8,
+        perm_v: 8,
+        temp_s: 8,
+        temp_v: 8,
+        scopes: vec![HashMap::new()],
+        s_gidx: 0,
+        s_gidy: None,
+        s_gidz: None,
+        next_label: 0,
+    };
+    ctx.emit_program()?;
+    Ok(ctx.out)
+}
+
+impl<'a> RdnaLower<'a> {
+    fn is_rdna4(&self) -> bool {
+        self.arch.is_rdna4()
+    }
+
+    fn line(&mut self, s: impl AsRef<str>) {
+        self.out.push_str("    ");
+        self.out.push_str(s.as_ref());
+        self.out.push('\n');
+    }
+
+    fn raw(&mut self, s: impl AsRef<str>) {
+        self.out.push_str(s.as_ref());
+        self.out.push('\n');
+    }
+
+    fn new_label(&mut self, prefix: &str) -> String {
+        let id = self.next_label;
+        self.next_label += 1;
+        format!(".L_{prefix}_{id}")
+    }
+
+    fn reset_temps(&mut self) {
+        self.temp_s = self.perm_s;
+        self.temp_v = self.perm_v;
+    }
+
+    fn alloc_perm(&mut self, ty: Type) -> Result<Loc, LangError> {
+        let loc = match ty {
+            Type::Ptr(_) | Type::Scalar(ScalarType::U64 | ScalarType::I64) => {
+                let r = (self.perm_s + 1) & !1;
+                if r + 1 > 103 {
+                    return Err(LangError::new(0, 0, "RDNA SGPR register limit exceeded"));
+                }
+                self.perm_s = r + 2;
+                Loc::Sgpr64(r)
+            }
+            Type::Scalar(_) | Type::Mask => {
+                let r = self.perm_s;
+                if r > 103 {
+                    return Err(LangError::new(0, 0, "RDNA SGPR register limit exceeded"));
+                }
+                self.perm_s = r + 1;
+                Loc::Sgpr32(r)
+            }
+            Type::Vec(_) => {
+                let r = self.perm_v;
+                if r > 254 {
+                    return Err(LangError::new(0, 0, "RDNA VGPR register limit exceeded"));
+                }
+                self.perm_v = r + 1;
+                Loc::Vgpr32(r)
+            }
+        };
+        if self.temp_s < self.perm_s {
+            self.temp_s = self.perm_s;
+        }
+        if self.temp_v < self.perm_v {
+            self.temp_v = self.perm_v;
+        }
+        Ok(loc)
+    }
+
+    fn alloc_temp_s32(&mut self) -> Result<u8, LangError> {
+        let r = self.temp_s;
+        if r > 103 {
+            return Err(LangError::new(0, 0, "RDNA temporary SGPR limit exceeded"));
+        }
+        self.temp_s = r + 1;
+        Ok(r)
+    }
+
+    fn alloc_temp_s64(&mut self) -> Result<u8, LangError> {
+        let r = (self.temp_s + 1) & !1;
+        if r + 1 > 103 {
+            return Err(LangError::new(0, 0, "RDNA temporary SGPR limit exceeded"));
+        }
+        self.temp_s = r + 2;
+        Ok(r)
+    }
+
+    fn alloc_temp_v32(&mut self) -> Result<u8, LangError> {
+        let r = self.temp_v;
+        if r > 254 {
+            return Err(LangError::new(0, 0, "RDNA temporary VGPR limit exceeded"));
+        }
+        self.temp_v = r + 1;
+        Ok(r)
+    }
+
+    fn lookup(&self, name: &str) -> Option<(Loc, Type)> {
+        for sc in self.scopes.iter().rev() {
+            if let Some(&v) = sc.get(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn bind(&mut self, name: &str, loc: Loc, ty: Type) {
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_owned(), (loc, ty));
+    }
+
+    fn emit_wait_km(&mut self) {
+        if self.is_rdna4() {
+            self.line("s_wait_kmcnt 0");
+        } else {
+            self.line("s_waitcnt lgkmcnt(0)");
+        }
+    }
+
+    fn emit_wait_load(&mut self) {
+        if self.is_rdna4() {
+            self.line("s_wait_loadcnt 0");
+        } else {
+            self.line("s_waitcnt vmcnt(0)");
+        }
+    }
+
+    fn emit_wait_store(&mut self) {
+        if self.is_rdna4() {
+            self.line("s_wait_storecnt 0");
+        } else {
+            self.line("s_waitcnt_vscnt null, 0");
+        }
+    }
+
+    fn s_add_op(&self) -> &'static str {
+        if self.is_rdna4() {
+            "s_add_co_u32"
+        } else {
+            "s_add_u32"
+        }
+    }
+
+    fn s_addc_op(&self) -> &'static str {
+        if self.is_rdna4() {
+            "s_add_co_ci_u32"
+        } else {
+            "s_addc_u32"
+        }
+    }
+
+    fn s_sub_op(&self) -> &'static str {
+        if self.is_rdna4() {
+            "s_sub_co_u32"
+        } else {
+            "s_sub_u32"
+        }
+    }
+
+    fn s_subb_op(&self) -> &'static str {
+        if self.is_rdna4() {
+            "s_sub_co_ci_u32"
+        } else {
+            "s_subb_u32"
+        }
+    }
+
+    fn v_max_f32_op(&self) -> &'static str {
+        if self.is_rdna4() {
+            "v_max_num_f32"
+        } else {
+            "v_max_f32"
+        }
+    }
+
+    fn v_min_f32_op(&self) -> &'static str {
+        if self.is_rdna4() {
+            "v_min_num_f32"
+        } else {
+            "v_min_f32"
+        }
+    }
+
+    fn emit_program(&mut self) -> Result<(), LangError> {
+        let _ = writeln!(
+            self.out,
+            "; Generated by spasm-lang (.spcl -> .spasm)\n\
+             ; kernel {} (kernarg_size={}, W=32)\n\
+             .arch {}",
+            self.prog.kernel_name,
+            self.prog.kernarg_size,
+            self.arch.model()
+        );
+        if self.prog.wg_dims > 1 {
+            let _ = writeln!(self.out, ".wg_dims {}", self.prog.wg_dims);
+        }
+        self.out.push('\n');
+
+        // 1) Save hardware workgroup IDs BEFORE any s_load / scratch clobber!
+        self.s_gidx = self.alloc_perm(Type::Scalar(ScalarType::U32))?.s32();
+        if self.is_rdna4() {
+            self.line(format!("s_mov_b32 s{}, ttmp9", self.s_gidx));
+            if self.prog.wg_dims >= 2 {
+                let gy = self.alloc_perm(Type::Scalar(ScalarType::U32))?.s32();
+                self.s_gidy = Some(gy);
+                self.line(format!("s_and_b32 s{gy}, ttmp7, 0xffff"));
+            }
+            if self.prog.wg_dims >= 3 {
+                let gz = self.alloc_perm(Type::Scalar(ScalarType::U32))?.s32();
+                self.s_gidz = Some(gz);
+                self.line(format!("s_lshr_b32 s{gz}, ttmp7, 16"));
+            }
+        } else {
+            self.line(format!("s_mov_b32 s{}, s2", self.s_gidx));
+            if self.prog.wg_dims >= 2 {
+                let gy = self.alloc_perm(Type::Scalar(ScalarType::U32))?.s32();
+                self.s_gidy = Some(gy);
+                self.line(format!("s_mov_b32 s{gy}, s3"));
+            }
+            if self.prog.wg_dims >= 3 {
+                let gz = self.alloc_perm(Type::Scalar(ScalarType::U32))?.s32();
+                self.s_gidz = Some(gz);
+                self.line(format!("s_mov_b32 s{gz}, s4"));
+            }
+        }
+
+        // 2) Load kernarg parameters from s[0:1]
+        let mut any_load = false;
+        let mut sub32_fixups: Vec<(u8, u32, ScalarType)> = Vec::new();
+        for p in &self.prog.params {
+            let loc = self.alloc_perm(p.ty)?;
+            self.bind(&p.name, loc, p.ty);
+            any_load = true;
+            match loc {
+                Loc::Sgpr64(r) => {
+                    self.line(format!(
+                        "s_load_b64 s[{}:{}], s[0:1], 0x{:x}",
+                        r,
+                        r + 1,
+                        p.offset
+                    ));
+                }
+                Loc::Sgpr32(r) => {
+                    if p.size == 4 {
+                        self.line(format!("s_load_b32 s{r}, s[0:1], 0x{:x}", p.offset));
+                    } else {
+                        let aligned = p.offset & !3;
+                        self.line(format!("s_load_b32 s{r}, s[0:1], 0x{aligned:x}"));
+                        if let Type::Scalar(st) = p.ty {
+                            sub32_fixups.push((r, (p.offset & 3) * 8, st));
+                        }
+                    }
+                }
+                Loc::Vgpr32(_) => unreachable!(),
+            }
+        }
+        if any_load {
+            self.emit_wait_km();
+        }
+        for (r, shift, st) in sub32_fixups {
+            if shift > 0 {
+                self.line(format!("s_lshr_b32 s{r}, s{r}, {shift}"));
+            }
+            match st {
+                ScalarType::U8 | ScalarType::Bool => {
+                    self.line(format!("s_and_b32 s{r}, s{r}, 0xff"));
+                }
+                ScalarType::I8 => {
+                    self.line(format!("s_sext_i32_i8 s{r}, s{r}"));
+                }
+                ScalarType::U16 => {
+                    self.line(format!("s_and_b32 s{r}, s{r}, 0xffff"));
+                }
+                ScalarType::I16 => {
+                    self.line(format!("s_sext_i32_i16 s{r}, s{r}"));
+                }
+                _ => {}
+            }
+        }
+
+        // 3) Lower kernel body
+        self.lower_block(&self.prog.body)?;
+        self.line("s_endpgm");
+        Ok(())
+    }
+
+    fn lower_block(&mut self, stmts: &[Stmt]) -> Result<(), LangError> {
+        self.scopes.push(HashMap::new());
+        for st in stmts {
+            self.reset_temps();
+            self.lower_stmt(st)?;
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn lower_stmt(&mut self, st: &Stmt) -> Result<(), LangError> {
+        match &st.kind {
+            StmtKind::Let { name, ty, init, .. } => {
+                let ty = ty.expect("typeck annotates let");
+                let dst = self.alloc_perm(ty)?;
+                self.reset_temps();
+                let (src, _) = self.lower_expr(init, Some(ty))?;
+                self.emit_move(dst, src);
+                self.bind(name, dst, ty);
+            }
+            StmtKind::Assign { name, value } => {
+                let (dst, ty) = self.lookup(name).ok_or_else(|| {
+                    LangError::new(st.span.line, st.span.col, format!("unknown var '{name}'"))
+                })?;
+                let (src, _) = self.lower_expr(value, Some(ty))?;
+                self.emit_move(dst, src);
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let (cloc, _) = self.lower_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?;
+                let lbl_else = self.new_label("else");
+                let lbl_end = self.new_label("endif");
+                self.line(format!("s_cmp_eq_u32 s{}, 0", cloc.s32()));
+                if else_body.is_empty() {
+                    self.line(format!("s_cbranch_scc1 {lbl_end}"));
+                    self.lower_block(then_body)?;
+                    self.raw(format!("{lbl_end}:"));
+                } else {
+                    self.line(format!("s_cbranch_scc1 {lbl_else}"));
+                    self.lower_block(then_body)?;
+                    self.line(format!("s_branch {lbl_end}"));
+                    self.raw(format!("{lbl_else}:"));
+                    self.lower_block(else_body)?;
+                    self.raw(format!("{lbl_end}:"));
+                }
+            }
+            StmtKind::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                let (sloc, sty) = self.lower_expr(start, Some(Type::Scalar(ScalarType::U32)))?;
+                let signed = matches!(sty, Type::Scalar(ScalarType::I32));
+                let var_loc = self.alloc_perm(sty)?;
+                let end_loc = self.alloc_perm(sty)?;
+                let step_loc = self.alloc_perm(sty)?;
+                self.emit_move(var_loc, sloc);
+
+                self.reset_temps();
+                let (eloc, _) = self.lower_expr(end, Some(sty))?;
+                self.emit_move(end_loc, eloc);
+
+                self.reset_temps();
+                if let Some(se) = step {
+                    let (stloc, _) = self.lower_expr(se, Some(sty))?;
+                    self.emit_move(step_loc, stloc);
+                } else {
+                    self.line(format!("s_mov_b32 s{}, 1", step_loc.s32()));
+                }
+
+                let lbl_loop = self.new_label("for");
+                let lbl_done = self.new_label("endfor");
+                self.raw(format!("{lbl_loop}:"));
+                let cmp_op = if signed { "s_cmp_ge_i32" } else { "s_cmp_ge_u32" };
+                self.line(format!(
+                    "{cmp_op} s{}, s{}",
+                    var_loc.s32(),
+                    end_loc.s32()
+                ));
+                self.line(format!("s_cbranch_scc1 {lbl_done}"));
+
+                self.scopes.push(HashMap::new());
+                self.bind(var, var_loc, sty);
+                self.lower_block(body)?;
+                self.scopes.pop();
+
+                let add_op = self.s_add_op();
+                self.line(format!(
+                    "{add_op} s{}, s{}, s{}",
+                    var_loc.s32(),
+                    var_loc.s32(),
+                    step_loc.s32()
+                ));
+                self.line(format!("s_branch {lbl_loop}"));
+                self.raw(format!("{lbl_done}:"));
+            }
+            StmtKind::While { cond, body } => {
+                let lbl_loop = self.new_label("while");
+                let lbl_done = self.new_label("endwhile");
+                self.raw(format!("{lbl_loop}:"));
+                self.reset_temps();
+                let (cloc, _) = self.lower_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?;
+                self.line(format!("s_cmp_eq_u32 s{}, 0", cloc.s32()));
+                self.line(format!("s_cbranch_scc1 {lbl_done}"));
+                self.lower_block(body)?;
+                self.line(format!("s_branch {lbl_loop}"));
+                self.raw(format!("{lbl_done}:"));
+            }
+            StmtKind::Expr(e) => {
+                let _ = self.lower_expr(e, None)?;
+            }
+            StmtKind::Asm(ab) => {
+                if let Some(raw_asm) = select_asm_target(self.arch, &ab.targets) {
+                    let mut subs: HashMap<String, String> = HashMap::new();
+                    for name in ab.inputs.iter().chain(ab.inouts.iter()) {
+                        let (loc, _) = self.lookup(name).ok_or_else(|| {
+                            LangError::new(
+                                st.span.line,
+                                st.span.col,
+                                format!("@asm var '{name}' not in scope"),
+                            )
+                        })?;
+                        subs.insert(name.clone(), loc.asm_name());
+                    }
+                    for i in 0..ab.scratch_s {
+                        let r = self.alloc_temp_s32()?;
+                        subs.insert(format!("s{i}"), format!("s{r}"));
+                    }
+                    for i in 0..ab.scratch_v {
+                        let r = self.alloc_temp_v32()?;
+                        subs.insert(format!("v{i}"), format!("v{r}"));
+                    }
+                    for (k, (_, cv)) in &self.prog.consts {
+                        let val_s = match cv {
+                            ConstVal::Int(i) => i.to_string(),
+                            ConstVal::Float(f) => format!("0x{:08x}", f.to_bits()),
+                            ConstVal::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
+                        };
+                        subs.entry(k.clone()).or_insert(val_s);
+                    }
+                    self.raw("    ; --- begin @asm ---");
+                    for raw_line in raw_asm.lines() {
+                        let trimmed = raw_line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let expanded = expand_asm_placeholders(trimmed, &subs, st.span)?;
+                        if expanded.ends_with(':') {
+                            self.raw(expanded);
+                        } else {
+                            self.line(expanded);
+                        }
+                    }
+                    self.raw("    ; --- end @asm ---");
+                } else if let Some(fb) = &ab.fallback {
+                    self.lower_block(fb)?;
+                } else {
+                    return Err(LangError::new(
+                        st.span.line,
+                        st.span.col,
+                        "no matching @target or @fallback in @asm",
+                    ));
+                }
+            }
+            StmtKind::Return => {
+                self.line("s_endpgm");
+            }
+            StmtKind::IfConst { .. } => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn emit_move(&mut self, dst: Loc, src: Loc) {
+        match (dst, src) {
+            (Loc::Sgpr32(d), Loc::Sgpr32(s)) if d != s => {
+                self.line(format!("s_mov_b32 s{d}, s{s}"));
+            }
+            (Loc::Sgpr64(d), Loc::Sgpr64(s)) if d != s => {
+                self.line(format!("s_mov_b64 s[{}:{}], s[{}:{}]", d, d + 1, s, s + 1));
+            }
+            (Loc::Vgpr32(d), Loc::Vgpr32(s)) if d != s => {
+                self.line(format!("v_mov_b32 v{d}, v{s}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_expr(&mut self, e: &Expr, hint: Option<Type>) -> Result<(Loc, Type), LangError> {
+        let sp = e.span;
+        match &e.kind {
+            ExprKind::IntLit(v) => {
+                let st = match hint {
+                    Some(Type::Scalar(s)) if s.is_int() => s,
+                    _ => ScalarType::U32,
+                };
+                if st.is_64bit() {
+                    let r = self.alloc_temp_s64()?;
+                    let lo = (*v as u64) as u32;
+                    let hi = ((*v as u64) >> 32) as u32;
+                    self.line(format!("s_mov_b32 s{r}, 0x{lo:x}"));
+                    self.line(format!("s_mov_b32 s{}, 0x{hi:x}", r + 1));
+                    Ok((Loc::Sgpr64(r), Type::Scalar(st)))
+                } else {
+                    let r = self.alloc_temp_s32()?;
+                    self.line(format!("s_mov_b32 s{r}, 0x{:x}", *v as u32));
+                    Ok((Loc::Sgpr32(r), Type::Scalar(st)))
+                }
+            }
+            ExprKind::FloatLit(f) => {
+                let r = self.alloc_temp_s32()?;
+                self.line(format!("s_mov_b32 s{r}, 0x{:08x}", f.to_bits()));
+                Ok((Loc::Sgpr32(r), Type::Scalar(ScalarType::F32)))
+            }
+            ExprKind::BoolLit(b) => {
+                let r = self.alloc_temp_s32()?;
+                self.line(format!("s_mov_b32 s{r}, {}", if *b { 1 } else { 0 }));
+                Ok((Loc::Sgpr32(r), Type::Scalar(ScalarType::Bool)))
+            }
+            ExprKind::Ident(name) => {
+                if let Some(pair) = self.lookup(name) {
+                    return Ok(pair);
+                }
+                if let Some(&(cty, cv)) = self.prog.consts.get(name) {
+                    return match cv {
+                        ConstVal::Int(v) => {
+                            if cty.is_64bit() {
+                                let r = self.alloc_temp_s64()?;
+                                self.line(format!("s_mov_b32 s{r}, 0x{:x}", (v as u64) as u32));
+                                self.line(format!(
+                                    "s_mov_b32 s{}, 0x{:x}",
+                                    r + 1,
+                                    ((v as u64) >> 32) as u32
+                                ));
+                                Ok((Loc::Sgpr64(r), Type::Scalar(cty)))
+                            } else {
+                                let r = self.alloc_temp_s32()?;
+                                self.line(format!("s_mov_b32 s{r}, 0x{:x}", v as u32));
+                                Ok((Loc::Sgpr32(r), Type::Scalar(cty)))
+                            }
+                        }
+                        ConstVal::Float(f) => {
+                            let r = self.alloc_temp_s32()?;
+                            self.line(format!("s_mov_b32 s{r}, 0x{:08x}", f.to_bits()));
+                            Ok((Loc::Sgpr32(r), Type::Scalar(ScalarType::F32)))
+                        }
+                        ConstVal::Bool(b) => {
+                            let r = self.alloc_temp_s32()?;
+                            self.line(format!("s_mov_b32 s{r}, {}", if b { 1 } else { 0 }));
+                            Ok((Loc::Sgpr32(r), Type::Scalar(ScalarType::Bool)))
+                        }
+                    };
+                }
+                Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    format!("undeclared identifier '{name}'"),
+                ))
+            }
+            ExprKind::Field { base, field } => match (base.as_str(), field.as_str()) {
+                ("gid", "x") => Ok((Loc::Sgpr32(self.s_gidx), Type::Scalar(ScalarType::U32))),
+                ("gid", "y") => Ok((
+                    Loc::Sgpr32(self.s_gidy.expect("wg_dims >= 2")),
+                    Type::Scalar(ScalarType::U32),
+                )),
+                ("gid", "z") => Ok((
+                    Loc::Sgpr32(self.s_gidz.expect("wg_dims >= 3")),
+                    Type::Scalar(ScalarType::U32),
+                )),
+                ("gdim", _) => Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    "`gdim.x`/`gdim.y` is not passed in hardware SGPRs on RDNA; pass grid dimensions as kernel parameters",
+                )),
+                _ => Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    format!("unknown field '{base}.{field}'"),
+                )),
+            },
+            ExprKind::Unary { op, expr } => {
+                let (loc, ty) = self.lower_expr(expr, hint)?;
+                match (op, ty) {
+                    (UnOp::Neg, Type::Scalar(ScalarType::F32)) => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("s_xor_b32 s{d}, s{}, 0x80000000", loc.s32()));
+                        Ok((Loc::Sgpr32(d), ty))
+                    }
+                    (UnOp::Neg, Type::Scalar(ScalarType::I32)) => {
+                        let d = self.alloc_temp_s32()?;
+                        let sub_op = self.s_sub_op();
+                        self.line(format!("{sub_op} s{d}, 0, s{}", loc.s32()));
+                        Ok((Loc::Sgpr32(d), ty))
+                    }
+                    (UnOp::Neg, Type::Vec(ScalarType::F32)) => {
+                        let d = self.alloc_temp_v32()?;
+                        self.line(format!("v_xor_b32 v{d}, 0x80000000, v{}", loc.v32()));
+                        Ok((Loc::Vgpr32(d), ty))
+                    }
+                    (UnOp::Neg, Type::Vec(ScalarType::I32)) => {
+                        let d = self.alloc_temp_v32()?;
+                        self.line(format!("v_sub_nc_u32 v{d}, 0, v{}", loc.v32()));
+                        Ok((Loc::Vgpr32(d), ty))
+                    }
+                    (UnOp::Not, Type::Scalar(ScalarType::Bool)) => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("s_xor_b32 s{d}, s{}, 1", loc.s32()));
+                        Ok((Loc::Sgpr32(d), ty))
+                    }
+                    (UnOp::Not, Type::Mask) => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("s_not_b32 s{d}, s{}", loc.s32()));
+                        Ok((Loc::Sgpr32(d), Type::Mask))
+                    }
+                    _ => Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unsupported unary op {op:?} for {ty}"),
+                    )),
+                }
+            }
+            ExprKind::Cast { expr, ty: dst_st } => {
+                let (loc, src_ty) = self.lower_expr(expr, None)?;
+                self.lower_cast(loc, src_ty, *dst_st, sp)
+            }
+            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, sp),
+            ExprKind::Call { name, args } => self.lower_call(name, args, sp),
+        }
+    }
+
+    fn lower_cast(
+        &mut self,
+        loc: Loc,
+        src_ty: Type,
+        dst_st: ScalarType,
+        sp: Span,
+    ) -> Result<(Loc, Type), LangError> {
+        match src_ty {
+            Type::Scalar(src_st) => {
+                if src_st == dst_st {
+                    return Ok((loc, Type::Scalar(dst_st)));
+                }
+                match (src_st, dst_st) {
+                    (ScalarType::U32, ScalarType::U64 | ScalarType::I64) => {
+                        let d = self.alloc_temp_s64()?;
+                        self.line(format!("s_mov_b32 s{d}, s{}", loc.s32()));
+                        self.line(format!("s_mov_b32 s{}, 0", d + 1));
+                        Ok((Loc::Sgpr64(d), Type::Scalar(dst_st)))
+                    }
+                    (ScalarType::I32, ScalarType::U64 | ScalarType::I64) => {
+                        let d = self.alloc_temp_s64()?;
+                        self.line(format!("s_mov_b32 s{d}, s{}", loc.s32()));
+                        self.line(format!("s_ashr_i32 s{}, s{}, 31", d + 1, loc.s32()));
+                        Ok((Loc::Sgpr64(d), Type::Scalar(dst_st)))
+                    }
+                    (ScalarType::U64 | ScalarType::I64, ScalarType::U32 | ScalarType::I32) => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("s_mov_b32 s{d}, s{}", loc.s64()));
+                        Ok((Loc::Sgpr32(d), Type::Scalar(dst_st)))
+                    }
+                    (ScalarType::U32 | ScalarType::I32, ScalarType::F32) => {
+                        let d = self.alloc_temp_s32()?;
+                        let op = if src_st == ScalarType::I32 {
+                            "v_cvt_f32_i32"
+                        } else {
+                            "v_cvt_f32_u32"
+                        };
+                        self.line(format!("{op} v1, s{}", loc.s32()));
+                        self.line(format!("v_readfirstlane_b32 s{d}, v1"));
+                        Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::F32)))
+                    }
+                    (ScalarType::F32, ScalarType::U32 | ScalarType::I32) => {
+                        let d = self.alloc_temp_s32()?;
+                        let op = if dst_st == ScalarType::I32 {
+                            "v_cvt_i32_f32"
+                        } else {
+                            "v_cvt_u32_f32"
+                        };
+                        self.line(format!("{op} v1, s{}", loc.s32()));
+                        self.line(format!("v_readfirstlane_b32 s{d}, v1"));
+                        Ok((Loc::Sgpr32(d), Type::Scalar(dst_st)))
+                    }
+                    (a, b) if a.is_int() && b.is_int() && !a.is_64bit() && !b.is_64bit() => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("s_mov_b32 s{d}, s{}", loc.s32()));
+                        Ok((Loc::Sgpr32(d), Type::Scalar(dst_st)))
+                    }
+                    _ => Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unsupported scalar cast {src_st} -> {dst_st} on RDNA"),
+                    )),
+                }
+            }
+            Type::Vec(src_st) => {
+                if src_st == dst_st {
+                    return Ok((loc, Type::Vec(dst_st)));
+                }
+                let d = self.alloc_temp_v32()?;
+                match (src_st, dst_st) {
+                    (ScalarType::U32, ScalarType::F32) => {
+                        self.line(format!("v_cvt_f32_u32 v{d}, v{}", loc.v32()));
+                    }
+                    (ScalarType::I32, ScalarType::F32) => {
+                        self.line(format!("v_cvt_f32_i32 v{d}, v{}", loc.v32()));
+                    }
+                    (ScalarType::F32, ScalarType::U32) => {
+                        self.line(format!("v_cvt_u32_f32 v{d}, v{}", loc.v32()));
+                    }
+                    (ScalarType::F32, ScalarType::I32) => {
+                        self.line(format!("v_cvt_i32_f32 v{d}, v{}", loc.v32()));
+                    }
+                    (a, b) if a.is_int() && b.is_int() && !a.is_64bit() && !b.is_64bit() => {
+                        self.line(format!("v_mov_b32 v{d}, v{}", loc.v32()));
+                    }
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("unsupported vector cast vec<{src_st}> -> vec<{dst_st}> on RDNA"),
+                        ));
+                    }
+                }
+                Ok((Loc::Vgpr32(d), Type::Vec(dst_st)))
+            }
+            _ => Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("cannot cast {src_ty}"),
+            )),
+        }
+    }
+
+    fn emit_ptr_add_bytes(&mut self, base_s64: u8, off_loc: Loc, off_st: ScalarType) -> Result<u8, LangError> {
+        let d = self.alloc_temp_s64()?;
+        let add_op = self.s_add_op();
+        let addc_op = self.s_addc_op();
+        match off_loc {
+            Loc::Sgpr64(o) => {
+                self.line(format!("{add_op} s{d}, s{base_s64}, s{o}"));
+                self.line(format!(
+                    "{addc_op} s{}, s{}, s{}",
+                    d + 1,
+                    base_s64 + 1,
+                    o + 1
+                ));
+            }
+            Loc::Sgpr32(o) => {
+                self.line(format!("{add_op} s{d}, s{base_s64}, s{o}"));
+                if off_st.is_signed() {
+                    self.line(format!("s_ashr_i32 s2, s{o}, 31"));
+                    self.line(format!("{addc_op} s{}, s{}, s2", d + 1, base_s64 + 1));
+                } else {
+                    self.line(format!("{addc_op} s{}, s{}, 0", d + 1, base_s64 + 1));
+                }
+            }
+            Loc::Vgpr32(_) => unreachable!(),
+        }
+        Ok(d)
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        sp: Span,
+    ) -> Result<(Loc, Type), LangError> {
+        let (lloc, lty) = self.lower_expr(lhs, None)?;
+
+        // Pointer + integer element offset
+        if let (BinOp::Add, Type::Ptr(elem)) = (op, lty) {
+            let (rloc, rty) = self.lower_expr(rhs, Some(Type::Scalar(ScalarType::U32)))?;
+            let Type::Scalar(rst) = rty else { unreachable!() };
+            let shift = match elem.size_bytes() {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                8 => 3,
+                _ => unreachable!(),
+            };
+            let byte_off = if shift == 0 {
+                rloc
+            } else {
+                match rloc {
+                    Loc::Sgpr64(o) => {
+                        let tmp = self.alloc_temp_s64()?;
+                        self.line(format!(
+                            "s_lshl_b64 s[{}:{}], s[{}:{}], {shift}",
+                            tmp,
+                            tmp + 1,
+                            o,
+                            o + 1
+                        ));
+                        Loc::Sgpr64(tmp)
+                    }
+                    Loc::Sgpr32(o) => {
+                        // Widen 32-bit element index to 64-bit BEFORE shifting so >1G elements don't wrap!
+                        let tmp = self.alloc_temp_s64()?;
+                        self.line(format!("s_mov_b32 s{tmp}, s{o}"));
+                        if rst.is_signed() {
+                            self.line(format!("s_ashr_i32 s{}, s{o}, 31", tmp + 1));
+                        } else {
+                            self.line(format!("s_mov_b32 s{}, 0", tmp + 1));
+                        }
+                        self.line(format!(
+                            "s_lshl_b64 s[{}:{}], s[{}:{}], {shift}",
+                            tmp,
+                            tmp + 1,
+                            tmp,
+                            tmp + 1
+                        ));
+                        Loc::Sgpr64(tmp)
+                    }
+                    Loc::Vgpr32(_) => unreachable!(),
+                }
+            };
+            let d = self.emit_ptr_add_bytes(lloc.s64(), byte_off, ScalarType::U64)?;
+            return Ok((Loc::Sgpr64(d), Type::Ptr(elem)));
+        }
+
+        let (rloc, rty) = self.lower_expr(rhs, Some(lty))?;
+
+        // Mask logical ops
+        if lty == Type::Mask && rty == Type::Mask {
+            let d = self.alloc_temp_s32()?;
+            match op {
+                BinOp::LogAnd => self.line(format!("s_and_b32 s{d}, s{}, s{}", lloc.s32(), rloc.s32())),
+                BinOp::LogOr => self.line(format!("s_or_b32 s{d}, s{}, s{}", lloc.s32(), rloc.s32())),
+                _ => return Err(LangError::new(sp.line, sp.col, "invalid mask operator")),
+            }
+            return Ok((Loc::Sgpr32(d), Type::Mask));
+        }
+
+        // Vector / mixed-vector ops
+        if lty.is_vec() || rty.is_vec() {
+            let elem = match (lty, rty) {
+                (Type::Vec(e), _) | (_, Type::Vec(e)) => e,
+                _ => unreachable!(),
+            };
+            let lv = match lloc {
+                Loc::Vgpr32(v) => v,
+                Loc::Sgpr32(s) => {
+                    let v = self.alloc_temp_v32()?;
+                    self.line(format!("v_mov_b32 v{v}, s{s}"));
+                    v
+                }
+                Loc::Sgpr64(_) => unreachable!(),
+            };
+            let rv = match rloc {
+                Loc::Vgpr32(v) => v,
+                Loc::Sgpr32(s) => {
+                    let v = self.alloc_temp_v32()?;
+                    self.line(format!("v_mov_b32 v{v}, s{s}"));
+                    v
+                }
+                Loc::Sgpr64(_) => unreachable!(),
+            };
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                let d = self.alloc_temp_s32()?;
+                let cc = match (op, elem) {
+                    (BinOp::Eq, _) => "eq",
+                    (BinOp::Ne, ScalarType::F32) => "neq",
+                    (BinOp::Ne, _) => "ne",
+                    (BinOp::Lt, _) => "lt",
+                    (BinOp::Le, _) => "le",
+                    (BinOp::Gt, _) => "gt",
+                    (BinOp::Ge, _) => "ge",
+                    _ => unreachable!(),
+                };
+                let suf = match elem {
+                    ScalarType::F32 => "f32",
+                    ScalarType::I32 => "i32",
+                    _ => "u32",
+                };
+                self.line(format!("v_cmp_{cc}_{suf}_e64 s{d}, v{lv}, v{rv}"));
+                return Ok((Loc::Sgpr32(d), Type::Mask));
+            }
+            let d = self.alloc_temp_v32()?;
+            match (op, elem) {
+                (BinOp::Add, ScalarType::F32) => self.line(format!("v_add_f32 v{d}, v{lv}, v{rv}")),
+                (BinOp::Sub, ScalarType::F32) => self.line(format!("v_sub_f32 v{d}, v{lv}, v{rv}")),
+                (BinOp::Mul, ScalarType::F32) => self.line(format!("v_mul_f32 v{d}, v{lv}, v{rv}")),
+                (BinOp::Div, ScalarType::F32) => {
+                    self.line(format!("v_rcp_f32 v1, v{rv}"));
+                    self.line(format!("v_mul_f32 v{d}, v{lv}, v1"));
+                }
+                (BinOp::Add, _) => self.line(format!("v_add_nc_u32 v{d}, v{lv}, v{rv}")),
+                (BinOp::Sub, _) => self.line(format!("v_sub_nc_u32 v{d}, v{lv}, v{rv}")),
+                (BinOp::Mul, _) => self.line(format!("v_mul_lo_u32 v{d}, v{lv}, v{rv}")),
+                (BinOp::BitAnd, _) => self.line(format!("v_and_b32 v{d}, v{lv}, v{rv}")),
+                (BinOp::BitOr, _) => self.line(format!("v_or_b32 v{d}, v{lv}, v{rv}")),
+                (BinOp::BitXor, _) => self.line(format!("v_xor_b32 v{d}, v{lv}, v{rv}")),
+                (BinOp::Shl, _) => self.line(format!("v_lshlrev_b32 v{d}, v{rv}, v{lv}")),
+                (BinOp::Shr, ScalarType::I32) => self.line(format!("v_ashrrev_i32 v{d}, v{rv}, v{lv}")),
+                (BinOp::Shr, _) => self.line(format!("v_lshrrev_b32 v{d}, v{rv}, v{lv}")),
+                _ => {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unsupported vector binary op {op:?} on vec<{elem}>"),
+                    ));
+                }
+            }
+            return Ok((Loc::Vgpr32(d), Type::Vec(elem)));
+        }
+
+        // Scalar ops
+        let Type::Scalar(st) = lty else {
+            return Err(LangError::new(sp.line, sp.col, format!("unsupported binary type {lty}")));
+        };
+
+        // Scalar 64-bit integer ops
+        if st.is_64bit() {
+            let l = lloc.s64();
+            let r = rloc.s64();
+            let add_op = self.s_add_op();
+            let addc_op = self.s_addc_op();
+            let sub_op = self.s_sub_op();
+            let subb_op = self.s_subb_op();
+            match op {
+                BinOp::Add => {
+                    let d = self.alloc_temp_s64()?;
+                    self.line(format!("{add_op} s{d}, s{l}, s{r}"));
+                    self.line(format!("{addc_op} s{}, s{}, s{}", d + 1, l + 1, r + 1));
+                    return Ok((Loc::Sgpr64(d), lty));
+                }
+                BinOp::Sub => {
+                    let d = self.alloc_temp_s64()?;
+                    self.line(format!("{sub_op} s{d}, s{l}, s{r}"));
+                    self.line(format!("{subb_op} s{}, s{}, s{}", d + 1, l + 1, r + 1));
+                    return Ok((Loc::Sgpr64(d), lty));
+                }
+                BinOp::Shl => {
+                    let d = self.alloc_temp_s64()?;
+                    self.line(format!("s_lshl_b64 s[{}:{}], s[{}:{}], s{r}", d, d + 1, l, l + 1));
+                    return Ok((Loc::Sgpr64(d), lty));
+                }
+                BinOp::Shr => {
+                    let d = self.alloc_temp_s64()?;
+                    let sh = if st.is_signed() { "s_ashr_i64" } else { "s_lshr_b64" };
+                    self.line(format!("{sh} s[{}:{}], s[{}:{}], s{r}", d, d + 1, l, l + 1));
+                    return Ok((Loc::Sgpr64(d), lty));
+                }
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                    let d = self.alloc_temp_s64()?;
+                    let mop = match op {
+                        BinOp::BitAnd => "s_and_b64",
+                        BinOp::BitOr => "s_or_b64",
+                        _ => "s_xor_b64",
+                    };
+                    self.line(format!(
+                        "{mop} s[{}:{}], s[{}:{}], s[{}:{}]",
+                        d,
+                        d + 1,
+                        l,
+                        l + 1,
+                        r,
+                        r + 1
+                    ));
+                    return Ok((Loc::Sgpr64(d), lty));
+                }
+                BinOp::Eq | BinOp::Ne => {
+                    let d = self.alloc_temp_s32()?;
+                    let cop = if op == BinOp::Eq { "s_cmp_eq_u64" } else { "s_cmp_lg_u64" };
+                    self.line(format!("{cop} s[{}:{}], s[{}:{}]", l, l + 1, r, r + 1));
+                    self.line(format!("s_cselect_b32 s{d}, 1, 0"));
+                    return Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::Bool)));
+                }
+                _ => {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unsupported 64-bit scalar op {op:?} on RDNA"),
+                    ));
+                }
+            }
+        }
+
+        // Scalar 32-bit F32 ops (via v1/v2 scratch + v_readfirstlane_b32 for exact RDNA3.5/4 parity)
+        if st == ScalarType::F32 {
+            let l = lloc.s32();
+            let r = rloc.s32();
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                let d = self.alloc_temp_s32()?;
+                let cc = match op {
+                    BinOp::Eq => "eq",
+                    BinOp::Ne => "neq",
+                    BinOp::Lt => "lt",
+                    BinOp::Le => "le",
+                    BinOp::Gt => "gt",
+                    BinOp::Ge => "ge",
+                    _ => unreachable!(),
+                };
+                self.line(format!("v_mov_b32 v1, s{l}"));
+                self.line(format!("v_mov_b32 v2, s{r}"));
+                self.line(format!("v_cmp_{cc}_f32_e64 s2, v1, v2"));
+                self.line(format!("s_and_b32 s{d}, s2, 1"));
+                return Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::Bool)));
+            }
+            let d = self.alloc_temp_s32()?;
+            self.line(format!("v_mov_b32 v1, s{l}"));
+            self.line(format!("v_mov_b32 v2, s{r}"));
+            match op {
+                BinOp::Add => self.line("v_add_f32 v1, v1, v2"),
+                BinOp::Sub => self.line("v_sub_f32 v1, v1, v2"),
+                BinOp::Mul => self.line("v_mul_f32 v1, v1, v2"),
+                BinOp::Div => {
+                    self.line("v_rcp_f32 v2, v2");
+                    self.line("v_mul_f32 v1, v1, v2");
+                }
+                _ => {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unsupported f32 scalar op {op:?}"),
+                    ));
+                }
+            }
+            self.line(format!("v_readfirstlane_b32 s{d}, v1"));
+            return Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::F32)));
+        }
+
+        // Scalar 32-bit integer / bool ops
+        let l = lloc.s32();
+        let r = rloc.s32();
+        let d = self.alloc_temp_s32()?;
+        if matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        ) {
+            let cc = match op {
+                BinOp::Eq => "eq",
+                BinOp::Ne => "lg",
+                BinOp::Lt => "lt",
+                BinOp::Le => "le",
+                BinOp::Gt => "gt",
+                BinOp::Ge => "ge",
+                _ => unreachable!(),
+            };
+            let suf = if st.is_signed() { "i32" } else { "u32" };
+            self.line(format!("s_cmp_{cc}_{suf} s{l}, s{r}"));
+            self.line(format!("s_cselect_b32 s{d}, 1, 0"));
+            return Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::Bool)));
+        }
+        let add_op = self.s_add_op();
+        let sub_op = self.s_sub_op();
+        match op {
+            BinOp::Add => self.line(format!("{add_op} s{d}, s{l}, s{r}")),
+            BinOp::Sub => self.line(format!("{sub_op} s{d}, s{l}, s{r}")),
+            BinOp::Mul => self.line(format!("s_mul_i32 s{d}, s{l}, s{r}")),
+            BinOp::BitAnd | BinOp::LogAnd => self.line(format!("s_and_b32 s{d}, s{l}, s{r}")),
+            BinOp::BitOr | BinOp::LogOr => self.line(format!("s_or_b32 s{d}, s{l}, s{r}")),
+            BinOp::BitXor => self.line(format!("s_xor_b32 s{d}, s{l}, s{r}")),
+            BinOp::Shl => self.line(format!("s_lshl_b32 s{d}, s{l}, s{r}")),
+            BinOp::Shr => {
+                let sh = if st.is_signed() { "s_ashr_i32" } else { "s_lshr_b32" };
+                self.line(format!("{sh} s{d}, s{l}, s{r}"));
+            }
+            _ => {
+                return Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    format!("unsupported scalar int op {op:?} on RDNA"),
+                ));
+            }
+        }
+        Ok((Loc::Sgpr32(d), lty))
+    }
+
+    fn lower_call(&mut self, name: &str, args: &[Expr], sp: Span) -> Result<(Loc, Type), LangError> {
+        match name {
+            "lane_id" => Ok((Loc::Vgpr32(0), Type::Vec(ScalarType::U32))),
+            "splat" => {
+                let (sloc, sty) = self.lower_expr(&args[0], None)?;
+                let Type::Scalar(st) = sty else { unreachable!() };
+                let d = self.alloc_temp_v32()?;
+                self.line(format!("v_mov_b32 v{d}, s{}", sloc.s32()));
+                Ok((Loc::Vgpr32(d), Type::Vec(st)))
+            }
+            "mul_wide" => {
+                let (aloc, _) = self.lower_expr(&args[0], Some(Type::Scalar(ScalarType::U32)))?;
+                let (bloc, _) = self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
+                let d = self.alloc_temp_s64()?;
+                self.line(format!("s_mul_i32 s{d}, s{}, s{}", aloc.s32(), bloc.s32()));
+                self.line(format!(
+                    "s_mul_hi_u32 s{}, s{}, s{}",
+                    d + 1,
+                    aloc.s32(),
+                    bloc.s32()
+                ));
+                Ok((Loc::Sgpr64(d), Type::Scalar(ScalarType::U64)))
+            }
+            "byte_offset" => {
+                let (ploc, pty) = self.lower_expr(&args[0], None)?;
+                let (oloc, oty) = self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U64)))?;
+                let Type::Scalar(ost) = oty else { unreachable!() };
+                let d = self.emit_ptr_add_bytes(ploc.s64(), oloc, ost)?;
+                Ok((Loc::Sgpr64(d), pty))
+            }
+            "load" => {
+                let (ploc, pty) = self.lower_expr(&args[0], None)?;
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let p = ploc.s64();
+                self.line("v_mov_b32 v1, 0");
+                let load_op = match elem {
+                    ScalarType::U8 | ScalarType::Bool => "global_load_u8",
+                    ScalarType::I8 => "global_load_i8",
+                    ScalarType::U16 => "global_load_u16",
+                    ScalarType::I16 => "global_load_i16",
+                    ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_load_b32",
+                    ScalarType::U64 | ScalarType::I64 => "global_load_b64",
+                };
+                if elem.is_64bit() {
+                    let d = self.alloc_temp_s64()?;
+                    self.line(format!("{load_op} v[2:3], v1, s[{}:{}]", p, p + 1));
+                    self.emit_wait_load();
+                    self.line(format!("v_readfirstlane_b32 s{d}, v2"));
+                    self.line(format!("v_readfirstlane_b32 s{}, v3", d + 1));
+                    Ok((Loc::Sgpr64(d), Type::Scalar(elem)))
+                } else {
+                    let d = self.alloc_temp_s32()?;
+                    self.line(format!("{load_op} v2, v1, s[{}:{}]", p, p + 1));
+                    self.emit_wait_load();
+                    self.line(format!("v_readfirstlane_b32 s{d}, v2"));
+                    Ok((Loc::Sgpr32(d), Type::Scalar(elem)))
+                }
+            }
+            "store" => {
+                let (ploc, pty) = self.lower_expr(&args[0], None)?;
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (vloc, _) = self.lower_expr(&args[1], Some(Type::Scalar(elem)))?;
+                let p = ploc.s64();
+                let store_op = match elem {
+                    ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => "global_store_b8",
+                    ScalarType::U16 | ScalarType::I16 => "global_store_b16",
+                    ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_store_b32",
+                    ScalarType::U64 | ScalarType::I64 => "global_store_b64",
+                };
+                self.line("v_mov_b32 v1, 0");
+                if elem.is_64bit() {
+                    let s = vloc.s64();
+                    self.line(format!("v_mov_b32 v2, s{s}"));
+                    self.line(format!("v_mov_b32 v3, s{}", s + 1));
+                    self.line("s_mov_b32 s2, exec_lo");
+                    self.line("s_mov_b32 exec_lo, 1");
+                    self.line(format!("{store_op} v1, v[2:3], s[{}:{}]", p, p + 1));
+                    self.line("s_mov_b32 exec_lo, s2");
+                } else {
+                    self.line(format!("v_mov_b32 v2, s{}", vloc.s32()));
+                    self.line("s_mov_b32 s2, exec_lo");
+                    self.line("s_mov_b32 exec_lo, 1");
+                    self.line(format!("{store_op} v1, v2, s[{}:{}]", p, p + 1));
+                    self.line("s_mov_b32 exec_lo, s2");
+                }
+                self.emit_wait_store();
+                Ok((Loc::Sgpr32(2), Type::Scalar(ScalarType::U32)))
+            }
+            "vload" => {
+                let (ploc, pty) = self.lower_expr(&args[0], None)?;
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let p = ploc.s64();
+                let d = self.alloc_temp_v32()?;
+                self.emit_lane_byte_offset(1, elem);
+                let load_op = global_load_op(elem, sp)?;
+                self.line(format!("{load_op} v{d}, v1, s[{}:{}]", p, p + 1));
+                self.emit_wait_load();
+                Ok((Loc::Vgpr32(d), Type::Vec(elem)))
+            }
+            "vload_masked" => {
+                let (ploc, pty) = self.lower_expr(&args[0], None)?;
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (mloc, _) = self.lower_expr(&args[1], Some(Type::Mask))?;
+                let (fbloc, _) = self.lower_expr(&args[2], Some(Type::Scalar(elem)))?;
+                let p = ploc.s64();
+                let d = self.alloc_temp_v32()?;
+                self.line(format!("v_mov_b32 v{d}, s{}", fbloc.s32()));
+                self.emit_lane_byte_offset(1, elem);
+                let load_op = global_load_op(elem, sp)?;
+                self.line(format!("s_and_saveexec_b32 s2, s{}", mloc.s32()));
+                self.line(format!("{load_op} v{d}, v1, s[{}:{}]", p, p + 1));
+                self.emit_wait_load();
+                self.line("s_mov_b32 exec_lo, s2");
+                Ok((Loc::Vgpr32(d), Type::Vec(elem)))
+            }
+            "vstore" => {
+                let (ploc, pty) = self.lower_expr(&args[0], None)?;
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (vloc, _) = self.lower_expr(&args[1], Some(Type::Vec(elem)))?;
+                let p = ploc.s64();
+                self.emit_lane_byte_offset(1, elem);
+                let store_op = global_store_op(elem, sp)?;
+                self.line(format!("{store_op} v1, v{}, s[{}:{}]", vloc.v32(), p, p + 1));
+                self.emit_wait_store();
+                Ok((Loc::Sgpr32(2), Type::Scalar(ScalarType::U32)))
+            }
+            "vstore_masked" => {
+                let (ploc, pty) = self.lower_expr(&args[0], None)?;
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (vloc, _) = self.lower_expr(&args[1], Some(Type::Vec(elem)))?;
+                let (mloc, _) = self.lower_expr(&args[2], Some(Type::Mask))?;
+                let p = ploc.s64();
+                self.emit_lane_byte_offset(1, elem);
+                let store_op = global_store_op(elem, sp)?;
+                self.line(format!("s_and_saveexec_b32 s2, s{}", mloc.s32()));
+                self.line(format!("{store_op} v1, v{}, s[{}:{}]", vloc.v32(), p, p + 1));
+                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_wait_store();
+                Ok((Loc::Sgpr32(2), Type::Scalar(ScalarType::U32)))
+            }
+            "fma" => {
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                let (bloc, _) = self.lower_expr(&args[1], Some(ty))?;
+                let (cloc, _) = self.lower_expr(&args[2], Some(ty))?;
+                match ty {
+                    Type::Vec(ScalarType::F32) => {
+                        let d = self.alloc_temp_v32()?;
+                        self.line(format!(
+                            "v_fma_f32 v{d}, v{}, v{}, v{}",
+                            aloc.v32(),
+                            bloc.v32(),
+                            cloc.v32()
+                        ));
+                        Ok((Loc::Vgpr32(d), ty))
+                    }
+                    Type::Scalar(ScalarType::F32) => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("v_mov_b32 v1, s{}", aloc.s32()));
+                        self.line(format!("v_mov_b32 v2, s{}", bloc.s32()));
+                        self.line(format!("v_mov_b32 v3, s{}", cloc.s32()));
+                        self.line("v_fma_f32 v1, v1, v2, v3");
+                        self.line(format!("v_readfirstlane_b32 s{d}, v1"));
+                        Ok((Loc::Sgpr32(d), ty))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "min" | "max" => {
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                let (bloc, _) = self.lower_expr(&args[1], Some(ty))?;
+                let is_max = name == "max";
+                match ty {
+                    Type::Vec(elem) => {
+                        let d = self.alloc_temp_v32()?;
+                        let op = match (is_max, elem) {
+                            (true, ScalarType::F32) => self.v_max_f32_op(),
+                            (false, ScalarType::F32) => self.v_min_f32_op(),
+                            (true, ScalarType::I32) => "v_max_i32",
+                            (false, ScalarType::I32) => "v_min_i32",
+                            (true, _) => "v_max_u32",
+                            (false, _) => "v_min_u32",
+                        };
+                        self.line(format!("{op} v{d}, v{}, v{}", aloc.v32(), bloc.v32()));
+                        Ok((Loc::Vgpr32(d), ty))
+                    }
+                    Type::Scalar(ScalarType::F32) => {
+                        let d = self.alloc_temp_s32()?;
+                        let op = if is_max {
+                            self.v_max_f32_op()
+                        } else {
+                            self.v_min_f32_op()
+                        };
+                        self.line(format!("v_mov_b32 v1, s{}", aloc.s32()));
+                        self.line(format!("v_mov_b32 v2, s{}", bloc.s32()));
+                        self.line(format!("{op} v1, v1, v2"));
+                        self.line(format!("v_readfirstlane_b32 s{d}, v1"));
+                        Ok((Loc::Sgpr32(d), ty))
+                    }
+                    Type::Scalar(elem) => {
+                        let d = self.alloc_temp_s32()?;
+                        let op = match (is_max, elem.is_signed()) {
+                            (true, true) => "s_max_i32",
+                            (false, true) => "s_min_i32",
+                            (true, false) => "s_max_u32",
+                            (false, false) => "s_min_u32",
+                        };
+                        self.line(format!("{op} s{d}, s{}, s{}", aloc.s32(), bloc.s32()));
+                        Ok((Loc::Sgpr32(d), ty))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "sqrt" | "rsqrt" | "rcp" => {
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                let op = match name {
+                    "sqrt" => "v_sqrt_f32",
+                    "rsqrt" => "v_rsq_f32",
+                    _ => "v_rcp_f32",
+                };
+                match ty {
+                    Type::Vec(ScalarType::F32) => {
+                        let d = self.alloc_temp_v32()?;
+                        self.line(format!("{op} v{d}, v{}", aloc.v32()));
+                        Ok((Loc::Vgpr32(d), ty))
+                    }
+                    Type::Scalar(ScalarType::F32) => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("v_mov_b32 v1, s{}", aloc.s32()));
+                        self.line(format!("{op} v1, v1"));
+                        self.line(format!("v_readfirstlane_b32 s{d}, v1"));
+                        Ok((Loc::Sgpr32(d), ty))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "select" => {
+                let (mloc, _) = self.lower_expr(&args[0], Some(Type::Mask))?;
+                let (aloc, ty) = self.lower_expr(&args[1], None)?;
+                let (bloc, _) = self.lower_expr(&args[2], Some(ty))?;
+                let d = self.alloc_temp_v32()?;
+                // RDNA v_cndmask_b32 vdst, src0(false), src1(true), ssrc2(mask)
+                self.line(format!(
+                    "v_cndmask_b32_e64 v{d}, v{}, v{}, s{}",
+                    bloc.v32(),
+                    aloc.v32(),
+                    mloc.s32()
+                ));
+                Ok((Loc::Vgpr32(d), ty))
+            }
+            "reduce_sum" | "reduce_max" | "reduce_min" => {
+                let (vloc, _) = self.lower_expr(&args[0], Some(Type::Vec(ScalarType::F32)))?;
+                let comb = match name {
+                    "reduce_sum" => "v_add_f32",
+                    "reduce_max" => self.v_max_f32_op(),
+                    _ => self.v_min_f32_op(),
+                };
+                let d = self.alloc_temp_s32()?;
+                // Copy input into v1 scratch so original vector stays untouched
+                self.line(format!("v_mov_b32 v1, v{}", vloc.v32()));
+                // Step 1: stride 1 (quad_perm [1,0,3,2])
+                self.line("v_mov_b32_dpp v2, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf");
+                self.line(format!("{comb} v1, v1, v2"));
+                // Step 2: stride 2 (quad_perm [2,3,0,1])
+                self.line("v_mov_b32_dpp v2, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf");
+                self.line(format!("{comb} v1, v1, v2"));
+                // Step 3: stride 4 (swap 0..3 <-> 4..7 and 8..11 <-> 12..15 within each 16-lane half)
+                self.line("s_mov_b32 s2, 0x32107654");
+                self.line("s_mov_b32 s3, 0xba98fedc");
+                self.line("v_permlane16_b32 v2, v1, s2, s3");
+                self.line(format!("{comb} v1, v1, v2"));
+                // Step 4: stride 8 (swap 0..7 <-> 8..15 within each 16-lane half)
+                self.line("s_mov_b32 s2, 0xfedcba98");
+                self.line("s_mov_b32 s3, 0x76543210");
+                self.line("v_permlane16_b32 v2, v1, s2, s3");
+                self.line(format!("{comb} v1, v1, v2"));
+                // Step 5: stride 16 (cross-half-wave swap 0..15 <-> 16..31)
+                self.line("s_mov_b32 s2, 0x76543210");
+                self.line("s_mov_b32 s3, 0xfedcba98");
+                self.line("v_permlanex16_b32 v2, v1, s2, s3");
+                self.line(format!("{comb} v1, v1, v2"));
+                // Step 6: broadcast lane 0 to scalar SGPR
+                self.line(format!("v_readfirstlane_b32 s{d}, v1"));
+                Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::F32)))
+            }
+            _ => Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("unsupported builtin '{name}' on RDNA"),
+            )),
+        }
+    }
+
+    fn emit_lane_byte_offset(&mut self, dst_v: u8, elem: ScalarType) {
+        match elem.size_bytes() {
+            1 => self.line(format!("v_mov_b32 v{dst_v}, v0")),
+            2 => self.line(format!("v_lshlrev_b32 v{dst_v}, 1, v0")),
+            4 => self.line(format!("v_lshlrev_b32 v{dst_v}, 2, v0")),
+            8 => self.line(format!("v_lshlrev_b32 v{dst_v}, 3, v0")),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn global_load_op(elem: ScalarType, sp: Span) -> Result<&'static str, LangError> {
+    match elem {
+        ScalarType::U8 | ScalarType::Bool => Ok("global_load_u8"),
+        ScalarType::I8 => Ok("global_load_i8"),
+        ScalarType::U16 => Ok("global_load_u16"),
+        ScalarType::I16 => Ok("global_load_i16"),
+        ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => Ok("global_load_b32"),
+        _ => Err(LangError::new(
+            sp.line,
+            sp.col,
+            format!("vload does not support 64-bit element type '{elem}' in v0.1"),
+        )),
+    }
+}
+
+fn global_store_op(elem: ScalarType, sp: Span) -> Result<&'static str, LangError> {
+    match elem {
+        ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => Ok("global_store_b8"),
+        ScalarType::U16 | ScalarType::I16 => Ok("global_store_b16"),
+        ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => Ok("global_store_b32"),
+        _ => Err(LangError::new(
+            sp.line,
+            sp.col,
+            format!("vstore does not support 64-bit element type '{elem}' in v0.1"),
+        )),
+    }
+}
+
+pub(crate) fn expand_asm_placeholders(
+    line: &str,
+    subs: &HashMap<String, String>,
+    sp: Span,
+) -> Result<String, LangError> {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let Some(rel_end) = line[start..].find(')') else {
+                return Err(LangError::new(sp.line, sp.col, "unclosed '$(' in @asm block"));
+            };
+            let key = line[start..start + rel_end].trim();
+            let Some(val) = subs.get(key) else {
+                return Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    format!("unknown @asm placeholder '$({key})'"),
+                ));
+            };
+            out.push_str(val);
+            i = start + rel_end + 1;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    Ok(out)
+}

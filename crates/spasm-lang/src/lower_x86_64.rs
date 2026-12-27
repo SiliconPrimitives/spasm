@@ -1,0 +1,1571 @@
+//! `.spcl` -> x86-64 (`x86_64_avx512` `W=16`, `x86_64_avx2` `W=8`, `x86_64` `W=4`) `.spasm` lowering.
+//!
+//! System V AMD64 ABI (matching `crates/spasm-runtime/src/cpu.rs`):
+//! - `rdi`: kernarg pointer (`*const u8`) -> saved in `r12`
+//! - `esi`: `gid.x` (`u32`) -> stored in `[rbp - 48]`
+//! - `edx`: `gid.y` (`u32`) -> stored in `[rbp - 56]`
+//! - `ecx`: `gid.z` (`u32`) -> stored in `[rbp - 64]`
+//! - `r8d`: `gdim.x` (`u32`) -> stored in `[rbp - 72]`
+//! - `r9d`: `gdim.y` (`u32`) -> stored in `[rbp - 80]`
+//!
+//! Storage layout:
+//! - Callee-saved GPRs pushed: `rbp`, `rbx`, `r12`, `r13`, `r14`, `r15` (48 bytes; `[rbp - 40]` is `r15`).
+//! - Scalar variables & AVX-512 masks live in 8-byte stack slots `[rbp - off]` (unlimited locals,
+//!   zero GPR pressure; L1-cached with 1-cycle store-to-load forwarding).
+//! - Vector variables (`vec<T>`) & AVX2 masks live directly in SIMD registers (`zmm4..zmm31` on
+//!   AVX-512, `ymm4..ymm15` on AVX2, `xmm4..xmm15` on baseline), with `0..3` reserved as scratch.
+//! - `lane_id()` vector `[0, 1, ..., W-1]` is initialized once on stack at `[rbp - 144]` (64 bytes)
+//!   whenever needed.
+
+use crate::ast::*;
+use crate::lower_rdna::expand_asm_placeholders;
+use crate::typeck::{select_asm_target, CheckedProgram};
+use crate::LangError;
+use spasm_isa::Arch;
+use std::collections::HashMap;
+use std::fmt::Write;
+
+#[derive(Debug, Clone, Copy)]
+enum Loc {
+    /// 8-byte stack slot at `[rbp - off]` (holds u8..u64, f32, ptr, bool, or AVX-512 mask bitfield).
+    Slot(u32),
+    /// Vector register index (`zmm{idx}` / `ymm{idx}` / `xmm{idx}`).
+    VReg(u8),
+}
+
+const SLOT_GIDX: u32 = 48;
+const SLOT_GIDY: u32 = 56;
+const SLOT_GIDZ: u32 = 64;
+const SLOT_GDIMX: u32 = 72;
+const SLOT_GDIMY: u32 = 80;
+const SLOT_LANE_VEC: u32 = 144; // 64 bytes: [rbp - 144 .. rbp - 80]
+const FIRST_LOCAL_SLOT: u32 = 152;
+
+const ASM_GPRS: &[(&str, &str)] = &[
+    ("r8", "r8d"),
+    ("r9", "r9d"),
+    ("r10", "r10d"),
+    ("r11", "r11d"),
+    ("rcx", "ecx"),
+    ("rdx", "edx"),
+    ("rsi", "esi"),
+    ("rdi", "edi"),
+    ("rbx", "ebx"),
+    ("r13", "r13d"),
+    ("r14", "r14d"),
+    ("r15", "r15d"),
+];
+
+struct X86Lower<'a> {
+    arch: Arch,
+    prog: &'a CheckedProgram,
+    body_out: String,
+    // Stack slot watermark (positive offset from rbp, grows by 8)
+    perm_slot: u32,
+    temp_slot: u32,
+    // Vector register watermark (4..max_vreg)
+    perm_v: u8,
+    temp_v: u8,
+    max_vreg: u8,
+    uses_lane_id: bool,
+    scopes: Vec<HashMap<String, (Loc, Type)>>,
+    next_label: u32,
+}
+
+pub fn lower_to_x86_64(prog: &CheckedProgram, arch: Arch) -> Result<String, LangError> {
+    let max_vreg = if arch == Arch::X86_64Avx512 { 32 } else { 16 };
+    let mut ctx = X86Lower {
+        arch,
+        prog,
+        body_out: String::with_capacity(4096),
+        perm_slot: FIRST_LOCAL_SLOT,
+        temp_slot: FIRST_LOCAL_SLOT,
+        perm_v: 4,
+        temp_v: 4,
+        max_vreg,
+        uses_lane_id: false,
+        scopes: vec![HashMap::new()],
+        next_label: 0,
+    };
+    ctx.emit_body()?;
+    Ok(ctx.assemble_full())
+}
+
+impl<'a> X86Lower<'a> {
+    fn is_avx512(&self) -> bool {
+        self.arch == Arch::X86_64Avx512
+    }
+
+    fn is_avx2(&self) -> bool {
+        self.arch == Arch::X86_64Avx2
+    }
+
+    fn width(&self) -> u32 {
+        match self.arch {
+            Arch::X86_64Avx512 => 16,
+            Arch::X86_64Avx2 => 8,
+            _ => 4,
+        }
+    }
+
+    fn vreg(&self, idx: u8) -> String {
+        match self.arch {
+            Arch::X86_64Avx512 => format!("zmm{idx}"),
+            Arch::X86_64Avx2 => format!("ymm{idx}"),
+            _ => format!("xmm{idx}"),
+        }
+    }
+
+    fn vmov_int(&self) -> &'static str {
+        if self.is_avx512() {
+            "vmovdqu32"
+        } else {
+            "vmovdqu"
+        }
+    }
+
+    fn line(&mut self, s: impl AsRef<str>) {
+        self.body_out.push_str("    ");
+        self.body_out.push_str(s.as_ref());
+        self.body_out.push('\n');
+    }
+
+    fn raw(&mut self, s: impl AsRef<str>) {
+        self.body_out.push_str(s.as_ref());
+        self.body_out.push('\n');
+    }
+
+    fn new_label(&mut self, prefix: &str) -> String {
+        let id = self.next_label;
+        self.next_label += 1;
+        format!(".L_{prefix}_{id}")
+    }
+
+    fn reset_temps(&mut self) {
+        self.temp_slot = self.perm_slot;
+        self.temp_v = self.perm_v;
+    }
+
+    fn alloc_perm(&mut self, ty: Type) -> Result<Loc, LangError> {
+        let loc = match ty {
+            Type::Vec(_) => {
+                let r = self.perm_v;
+                if r >= self.max_vreg {
+                    return Err(LangError::new(0, 0, "x86-64 SIMD register limit exceeded"));
+                }
+                self.perm_v = r + 1;
+                Loc::VReg(r)
+            }
+            Type::Mask if !self.is_avx512() => {
+                // On AVX2 / baseline, masks live natively in vector registers (sign-bit per lane)
+                let r = self.perm_v;
+                if r >= self.max_vreg {
+                    return Err(LangError::new(0, 0, "x86-64 SIMD register limit exceeded"));
+                }
+                self.perm_v = r + 1;
+                Loc::VReg(r)
+            }
+            _ => {
+                let s = self.perm_slot;
+                self.perm_slot += 8;
+                Loc::Slot(s)
+            }
+        };
+        if self.temp_slot < self.perm_slot {
+            self.temp_slot = self.perm_slot;
+        }
+        if self.temp_v < self.perm_v {
+            self.temp_v = self.perm_v;
+        }
+        Ok(loc)
+    }
+
+    fn alloc_temp_slot(&mut self) -> u32 {
+        let s = self.temp_slot;
+        self.temp_slot += 8;
+        if self.temp_slot > self.perm_slot {
+            // Keep track of max frame size via perm_slot? Use a separate max check in assemble_full!
+        }
+        s
+    }
+
+    fn alloc_temp_v(&mut self) -> Result<u8, LangError> {
+        let r = self.temp_v;
+        if r >= self.max_vreg {
+            return Err(LangError::new(0, 0, "x86-64 temporary SIMD register limit exceeded"));
+        }
+        self.temp_v = r + 1;
+        Ok(r)
+    }
+
+    fn lookup(&self, name: &str) -> Option<(Loc, Type)> {
+        for sc in self.scopes.iter().rev() {
+            if let Some(&v) = sc.get(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn bind(&mut self, name: &str, loc: Loc, ty: Type) {
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_owned(), (loc, ty));
+    }
+
+    fn assemble_full(&self) -> String {
+        let mut out = String::with_capacity(self.body_out.len() + 512);
+        let max_off = self.perm_slot.max(self.temp_slot) + 128; // generous headroom for temps
+        // After `push rbp` + 5 callee-saved pushes = 48 bytes from entry rsp (which was 8 mod 16).
+        // So rsp is currently 8 mod 16; subtracting `(frame - 40)` rounded so rsp is 16-byte aligned.
+        let mut sub_bytes = max_off.saturating_sub(40);
+        sub_bytes = ((sub_bytes + 15) & !15) + 8;
+
+        let _ = writeln!(
+            out,
+            "; Generated by spasm-lang (.spcl -> .spasm)\n\
+             ; kernel {} (kernarg_size={}, W={})\n\
+             .arch {}\n",
+            self.prog.kernel_name,
+            self.prog.kernarg_size,
+            self.width(),
+            self.arch.model()
+        );
+        out.push_str("    push rbp\n");
+        out.push_str("    mov rbp, rsp\n");
+        out.push_str("    push rbx\n");
+        out.push_str("    push r12\n");
+        out.push_str("    push r13\n");
+        out.push_str("    push r14\n");
+        out.push_str("    push r15\n");
+        let _ = writeln!(out, "    sub rsp, {sub_bytes}");
+        out.push_str("    mov r12, rdi\n");
+        let _ = writeln!(out, "    mov [rbp - {SLOT_GIDX}], esi");
+        let _ = writeln!(out, "    mov [rbp - {SLOT_GIDY}], edx");
+        let _ = writeln!(out, "    mov [rbp - {SLOT_GIDZ}], ecx");
+        let _ = writeln!(out, "    mov [rbp - {SLOT_GDIMX}], r8d");
+        let _ = writeln!(out, "    mov [rbp - {SLOT_GDIMY}], r9d");
+
+        if self.uses_lane_id {
+            let w = self.width();
+            out.push_str("    xor eax, eax\n");
+            out.push_str(".L_init_lanes:\n");
+            let _ = writeln!(out, "    mov [rbp - {SLOT_LANE_VEC} + rax*4], eax");
+            out.push_str("    inc eax\n");
+            let _ = writeln!(out, "    cmp eax, {w}");
+            out.push_str("    jl .L_init_lanes\n");
+        }
+
+        out.push_str(&self.body_out);
+        out.push_str(".L_epilogue:\n");
+        if self.is_avx512() || self.is_avx2() {
+            out.push_str("    vzeroupper\n");
+        }
+        let _ = writeln!(out, "    add rsp, {sub_bytes}");
+        out.push_str("    pop r15\n");
+        out.push_str("    pop r14\n");
+        out.push_str("    pop r13\n");
+        out.push_str("    pop r12\n");
+        out.push_str("    pop rbx\n");
+        out.push_str("    pop rbp\n");
+        out.push_str("    ret\n");
+        out
+    }
+
+    fn emit_body(&mut self) -> Result<(), LangError> {
+        // Load kernarg parameters into local slots
+        for p in &self.prog.params {
+            let loc = self.alloc_perm(p.ty)?;
+            self.bind(&p.name, loc, p.ty);
+            let Loc::Slot(slot) = loc else { unreachable!() };
+            match p.ty {
+                Type::Ptr(_) | Type::Scalar(ScalarType::U64 | ScalarType::I64) => {
+                    self.line(format!("mov rax, [r12 + 0x{:x}]", p.offset));
+                    self.line(format!("mov [rbp - {slot}], rax"));
+                }
+                Type::Scalar(ScalarType::U8 | ScalarType::Bool) => {
+                    self.line(format!("movzx eax, byte ptr [r12 + 0x{:x}]", p.offset));
+                    self.line(format!("mov [rbp - {slot}], eax"));
+                }
+                Type::Scalar(ScalarType::I8) => {
+                    self.line(format!("movsx eax, byte ptr [r12 + 0x{:x}]", p.offset));
+                    self.line(format!("mov [rbp - {slot}], eax"));
+                }
+                Type::Scalar(ScalarType::U16) => {
+                    self.line(format!("movzx eax, word ptr [r12 + 0x{:x}]", p.offset));
+                    self.line(format!("mov [rbp - {slot}], eax"));
+                }
+                Type::Scalar(ScalarType::I16) => {
+                    self.line(format!("movsx eax, word ptr [r12 + 0x{:x}]", p.offset));
+                    self.line(format!("mov [rbp - {slot}], eax"));
+                }
+                Type::Scalar(_) => {
+                    self.line(format!("mov eax, [r12 + 0x{:x}]", p.offset));
+                    self.line(format!("mov [rbp - {slot}], eax"));
+                }
+                _ => unreachable!(),
+            }
+        }
+        self.lower_block(&self.prog.body)
+    }
+
+    fn lower_block(&mut self, stmts: &[Stmt]) -> Result<(), LangError> {
+        self.scopes.push(HashMap::new());
+        for st in stmts {
+            self.reset_temps();
+            self.lower_stmt(st)?;
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn emit_move(&mut self, dst: Loc, src: Loc, ty: Type) {
+        match (dst, src) {
+            (Loc::Slot(d), Loc::Slot(s)) if d != s => {
+                if matches!(ty, Type::Ptr(_) | Type::Scalar(ScalarType::U64 | ScalarType::I64)) {
+                    self.line(format!("mov rax, [rbp - {s}]"));
+                    self.line(format!("mov [rbp - {d}], rax"));
+                } else {
+                    self.line(format!("mov eax, [rbp - {s}]"));
+                    self.line(format!("mov [rbp - {d}], eax"));
+                }
+            }
+            (Loc::VReg(d), Loc::VReg(s)) if d != s => {
+                let rd = self.vreg(d);
+                let rs = self.vreg(s);
+                self.line(format!("vmovups {rd}, {rs}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_stmt(&mut self, st: &Stmt) -> Result<(), LangError> {
+        match &st.kind {
+            StmtKind::Let { name, ty, init, .. } => {
+                let ty = ty.expect("typeck annotates let");
+                let dst = self.alloc_perm(ty)?;
+                self.reset_temps();
+                let (src, _) = self.lower_expr(init, Some(ty))?;
+                self.emit_move(dst, src, ty);
+                self.bind(name, dst, ty);
+            }
+            StmtKind::Assign { name, value } => {
+                let (dst, ty) = self.lookup(name).ok_or_else(|| {
+                    LangError::new(st.span.line, st.span.col, format!("unknown var '{name}'"))
+                })?;
+                let (src, _) = self.lower_expr(value, Some(ty))?;
+                self.emit_move(dst, src, ty);
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let (Loc::Slot(cs), _) =
+                    self.lower_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?
+                else {
+                    unreachable!()
+                };
+                let lbl_else = self.new_label("else");
+                let lbl_end = self.new_label("endif");
+                self.line(format!("mov eax, [rbp - {cs}]"));
+                self.line("test eax, eax");
+                if else_body.is_empty() {
+                    self.line(format!("jz {lbl_end}"));
+                    self.lower_block(then_body)?;
+                    self.raw(format!("{lbl_end}:"));
+                } else {
+                    self.line(format!("jz {lbl_else}"));
+                    self.lower_block(then_body)?;
+                    self.line(format!("jmp {lbl_end}"));
+                    self.raw(format!("{lbl_else}:"));
+                    self.lower_block(else_body)?;
+                    self.raw(format!("{lbl_end}:"));
+                }
+            }
+            StmtKind::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                let (sloc, sty) = self.lower_expr(start, Some(Type::Scalar(ScalarType::U32)))?;
+                let signed = matches!(sty, Type::Scalar(ScalarType::I32));
+                let var_loc = self.alloc_perm(sty)?;
+                let end_loc = self.alloc_perm(sty)?;
+                let step_loc = self.alloc_perm(sty)?;
+                self.emit_move(var_loc, sloc, sty);
+
+                self.reset_temps();
+                let (eloc, _) = self.lower_expr(end, Some(sty))?;
+                self.emit_move(end_loc, eloc, sty);
+
+                self.reset_temps();
+                if let Some(se) = step {
+                    let (stloc, _) = self.lower_expr(se, Some(sty))?;
+                    self.emit_move(step_loc, stloc, sty);
+                } else if let Loc::Slot(s) = step_loc {
+                    self.line(format!("mov dword ptr [rbp - {s}], 1"));
+                }
+
+                let (Loc::Slot(vs), Loc::Slot(es), Loc::Slot(sts)) = (var_loc, end_loc, step_loc) else {
+                    unreachable!()
+                };
+                let lbl_loop = self.new_label("for");
+                let lbl_done = self.new_label("endfor");
+                self.raw(format!("{lbl_loop}:"));
+                self.line(format!("mov eax, [rbp - {vs}]"));
+                self.line(format!("cmp eax, [rbp - {es}]"));
+                self.line(format!("{} {lbl_done}", if signed { "jge" } else { "jae" }));
+
+                self.scopes.push(HashMap::new());
+                self.bind(var, var_loc, sty);
+                self.lower_block(body)?;
+                self.scopes.pop();
+
+                self.line(format!("mov eax, [rbp - {vs}]"));
+                self.line(format!("add eax, [rbp - {sts}]"));
+                self.line(format!("mov [rbp - {vs}], eax"));
+                self.line(format!("jmp {lbl_loop}"));
+                self.raw(format!("{lbl_done}:"));
+            }
+            StmtKind::While { cond, body } => {
+                let lbl_loop = self.new_label("while");
+                let lbl_done = self.new_label("endwhile");
+                self.raw(format!("{lbl_loop}:"));
+                self.reset_temps();
+                let (Loc::Slot(cs), _) =
+                    self.lower_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?
+                else {
+                    unreachable!()
+                };
+                self.line(format!("mov eax, [rbp - {cs}]"));
+                self.line("test eax, eax");
+                self.line(format!("jz {lbl_done}"));
+                self.lower_block(body)?;
+                self.line(format!("jmp {lbl_loop}"));
+                self.raw(format!("{lbl_done}:"));
+            }
+            StmtKind::Expr(e) => {
+                let _ = self.lower_expr(e, None)?;
+            }
+            StmtKind::Asm(ab) => {
+                if let Some(raw_asm) = select_asm_target(self.arch, &ab.targets) {
+                    self.lower_asm_block(ab, raw_asm, st.span)?;
+                } else if let Some(fb) = &ab.fallback {
+                    self.lower_block(fb)?;
+                } else {
+                    return Err(LangError::new(
+                        st.span.line,
+                        st.span.col,
+                        "no matching @target or @fallback in @asm",
+                    ));
+                }
+            }
+            StmtKind::Return => {
+                self.line("jmp .L_epilogue");
+            }
+            StmtKind::IfConst { .. } => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn lower_asm_block(&mut self, ab: &AsmBlock, raw_asm: &str, sp: Span) -> Result<(), LangError> {
+        let mut subs: HashMap<String, String> = HashMap::new();
+        let mut gpr_idx = 0usize;
+        let mut writebacks: Vec<(u32, &'static str, bool, Option<u8>)> = Vec::new(); // (slot, gpr_name, is64, opt_xmm)
+
+        let bind_var = |this: &mut Self,
+                        name: &str,
+                        is_inout: bool,
+                        gpr_idx: &mut usize,
+                        subs: &mut HashMap<String, String>,
+                        writebacks: &mut Vec<(u32, &'static str, bool, Option<u8>)>|
+         -> Result<(), LangError> {
+            let (loc, ty) = this.lookup(name).ok_or_else(|| {
+                LangError::new(sp.line, sp.col, format!("@asm var '{name}' not in scope"))
+            })?;
+            match loc {
+                Loc::VReg(v) => {
+                    subs.insert(name.to_owned(), this.vreg(v));
+                }
+                Loc::Slot(slot) => {
+                    if ty == Type::Scalar(ScalarType::F32) {
+                        let xv = this.alloc_temp_v()?;
+                        this.line(format!("vmovss xmm{xv}, [rbp - {slot}]"));
+                        subs.insert(name.to_owned(), format!("xmm{xv}"));
+                        if is_inout {
+                            writebacks.push((slot, "", false, Some(xv)));
+                        }
+                    } else {
+                        if *gpr_idx >= ASM_GPRS.len() {
+                            return Err(LangError::new(
+                                sp.line,
+                                sp.col,
+                                "@asm exceeds available scalar GPRs on x86-64",
+                            ));
+                        }
+                        let (r64, r32) = ASM_GPRS[*gpr_idx];
+                        *gpr_idx += 1;
+                        let is64 = matches!(
+                            ty,
+                            Type::Ptr(_) | Type::Scalar(ScalarType::U64 | ScalarType::I64)
+                        );
+                        if is64 {
+                            this.line(format!("mov {r64}, [rbp - {slot}]"));
+                            subs.insert(name.to_owned(), r64.to_owned());
+                        } else {
+                            this.line(format!("mov {r32}, [rbp - {slot}]"));
+                            subs.insert(name.to_owned(), r32.to_owned());
+                        }
+                        if is_inout {
+                            writebacks.push((slot, if is64 { r64 } else { r32 }, is64, None));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        for name in &ab.inputs {
+            bind_var(self, name, false, &mut gpr_idx, &mut subs, &mut writebacks)?;
+        }
+        for name in &ab.inouts {
+            bind_var(self, name, true, &mut gpr_idx, &mut subs, &mut writebacks)?;
+        }
+        for i in 0..ab.scratch_s {
+            if gpr_idx >= ASM_GPRS.len() {
+                return Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    "@asm scratch(s=...) exceeds available x86-64 GPRs",
+                ));
+            }
+            let (r64, _) = ASM_GPRS[gpr_idx];
+            gpr_idx += 1;
+            subs.insert(format!("s{i}"), r64.to_owned());
+        }
+        for i in 0..ab.scratch_v {
+            let v = self.alloc_temp_v()?;
+            subs.insert(format!("v{i}"), self.vreg(v));
+        }
+        for (k, (_, cv)) in &self.prog.consts {
+            let val_s = match cv {
+                ConstVal::Int(i) => i.to_string(),
+                ConstVal::Float(f) => format!("0x{:08x}", f.to_bits()),
+                ConstVal::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
+            };
+            subs.entry(k.clone()).or_insert(val_s);
+        }
+
+        self.raw("    ; --- begin @asm ---");
+        for raw_line in raw_asm.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = expand_asm_placeholders(trimmed, &subs, sp)?;
+            if expanded.ends_with(':') {
+                self.raw(expanded);
+            } else {
+                self.line(expanded);
+            }
+        }
+        self.raw("    ; --- end @asm ---");
+
+        for (slot, reg, _is64, opt_xmm) in writebacks {
+            if let Some(xv) = opt_xmm {
+                self.line(format!("vmovss [rbp - {slot}], xmm{xv}"));
+            } else {
+                self.line(format!("mov [rbp - {slot}], {reg}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_expr(&mut self, e: &Expr, hint: Option<Type>) -> Result<(Loc, Type), LangError> {
+        let sp = e.span;
+        match &e.kind {
+            ExprKind::IntLit(v) => {
+                let st = match hint {
+                    Some(Type::Scalar(s)) if s.is_int() => s,
+                    _ => ScalarType::U32,
+                };
+                let slot = self.alloc_temp_slot();
+                if st.is_64bit() {
+                    self.line(format!("mov rax, 0x{:x}", *v as u64));
+                    self.line(format!("mov [rbp - {slot}], rax"));
+                } else {
+                    self.line(format!("mov eax, 0x{:x}", *v as u32));
+                    self.line(format!("mov [rbp - {slot}], eax"));
+                }
+                Ok((Loc::Slot(slot), Type::Scalar(st)))
+            }
+            ExprKind::FloatLit(f) => {
+                let slot = self.alloc_temp_slot();
+                self.line(format!("mov eax, 0x{:08x}", f.to_bits()));
+                self.line(format!("mov [rbp - {slot}], eax"));
+                Ok((Loc::Slot(slot), Type::Scalar(ScalarType::F32)))
+            }
+            ExprKind::BoolLit(b) => {
+                let slot = self.alloc_temp_slot();
+                self.line(format!("mov dword ptr [rbp - {slot}], {}", if *b { 1 } else { 0 }));
+                Ok((Loc::Slot(slot), Type::Scalar(ScalarType::Bool)))
+            }
+            ExprKind::Ident(name) => {
+                if let Some(pair) = self.lookup(name) {
+                    return Ok(pair);
+                }
+                if let Some(&(cty, cv)) = self.prog.consts.get(name) {
+                    let slot = self.alloc_temp_slot();
+                    match cv {
+                        ConstVal::Int(v) if cty.is_64bit() => {
+                            self.line(format!("mov rax, 0x{:x}", v as u64));
+                            self.line(format!("mov [rbp - {slot}], rax"));
+                        }
+                        ConstVal::Int(v) => {
+                            self.line(format!("mov eax, 0x{:x}", v as u32));
+                            self.line(format!("mov [rbp - {slot}], eax"));
+                        }
+                        ConstVal::Float(f) => {
+                            self.line(format!("mov eax, 0x{:08x}", f.to_bits()));
+                            self.line(format!("mov [rbp - {slot}], eax"));
+                        }
+                        ConstVal::Bool(b) => {
+                            self.line(format!("mov dword ptr [rbp - {slot}], {}", if b { 1 } else { 0 }));
+                        }
+                    }
+                    return Ok((Loc::Slot(slot), Type::Scalar(cty)));
+                }
+                Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    format!("undeclared identifier '{name}'"),
+                ))
+            }
+            ExprKind::Field { base, field } => {
+                let slot = match (base.as_str(), field.as_str()) {
+                    ("gid", "x") => SLOT_GIDX,
+                    ("gid", "y") => SLOT_GIDY,
+                    ("gid", "z") => SLOT_GIDZ,
+                    ("gdim", "x") => SLOT_GDIMX,
+                    ("gdim", "y") => SLOT_GDIMY,
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("unknown field '{base}.{field}'"),
+                        ))
+                    }
+                };
+                Ok((Loc::Slot(slot), Type::Scalar(ScalarType::U32)))
+            }
+            ExprKind::Unary { op, expr } => {
+                let (loc, ty) = self.lower_expr(expr, hint)?;
+                match (op, ty) {
+                    (UnOp::Neg, Type::Scalar(ScalarType::F32)) => {
+                        let Loc::Slot(s) = loc else { unreachable!() };
+                        let d = self.alloc_temp_slot();
+                        self.line(format!("mov eax, [rbp - {s}]"));
+                        self.line("xor eax, 0x80000000");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                        Ok((Loc::Slot(d), ty))
+                    }
+                    (UnOp::Neg, Type::Scalar(ScalarType::I32)) => {
+                        let Loc::Slot(s) = loc else { unreachable!() };
+                        let d = self.alloc_temp_slot();
+                        self.line(format!("mov eax, [rbp - {s}]"));
+                        self.line("neg eax");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                        Ok((Loc::Slot(d), ty))
+                    }
+                    (UnOp::Neg, Type::Scalar(ScalarType::I64)) => {
+                        let Loc::Slot(s) = loc else { unreachable!() };
+                        let d = self.alloc_temp_slot();
+                        self.line(format!("mov rax, [rbp - {s}]"));
+                        self.line("neg rax");
+                        self.line(format!("mov [rbp - {d}], rax"));
+                        Ok((Loc::Slot(d), ty))
+                    }
+                    (UnOp::Neg, Type::Vec(ScalarType::F32)) => {
+                        let Loc::VReg(s) = loc else { unreachable!() };
+                        let d = self.alloc_temp_v()?;
+                        let (rd, rs, r0) = (self.vreg(d), self.vreg(s), self.vreg(0));
+                        self.line(format!("vxorps {r0}, {r0}, {r0}"));
+                        self.line(format!("vsubps {rd}, {r0}, {rs}"));
+                        Ok((Loc::VReg(d), ty))
+                    }
+                    (UnOp::Neg, Type::Vec(ScalarType::I32)) => {
+                        let Loc::VReg(s) = loc else { unreachable!() };
+                        let d = self.alloc_temp_v()?;
+                        let (rd, rs, r0) = (self.vreg(d), self.vreg(s), self.vreg(0));
+                        let xor_op = if self.is_avx512() { "vpxord" } else { "vpxor" };
+                        self.line(format!("{xor_op} {r0}, {r0}, {r0}"));
+                        self.line(format!("vpsubd {rd}, {r0}, {rs}"));
+                        Ok((Loc::VReg(d), ty))
+                    }
+                    (UnOp::Not, Type::Scalar(ScalarType::Bool)) => {
+                        let Loc::Slot(s) = loc else { unreachable!() };
+                        let d = self.alloc_temp_slot();
+                        self.line(format!("mov eax, [rbp - {s}]"));
+                        self.line("xor eax, 1");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                        Ok((Loc::Slot(d), ty))
+                    }
+                    (UnOp::Not, Type::Mask) => {
+                        if self.is_avx512() {
+                            let Loc::Slot(s) = loc else { unreachable!() };
+                            let d = self.alloc_temp_slot();
+                            self.line(format!("mov eax, [rbp - {s}]"));
+                            self.line("not eax");
+                            self.line("and eax, 0xffff");
+                            self.line(format!("mov [rbp - {d}], eax"));
+                            Ok((Loc::Slot(d), Type::Mask))
+                        } else {
+                            let Loc::VReg(s) = loc else { unreachable!() };
+                            let d = self.alloc_temp_v()?;
+                            let (rd, rs, r0) = (self.vreg(d), self.vreg(s), self.vreg(0));
+                            self.line(format!("vpcmpeqd {r0}, {r0}, {r0}"));
+                            self.line(format!("vpxor {rd}, {rs}, {r0}"));
+                            Ok((Loc::VReg(d), Type::Mask))
+                        }
+                    }
+                    _ => Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unsupported unary op {op:?} on {ty}"),
+                    )),
+                }
+            }
+            ExprKind::Cast { expr, ty: dst_st } => {
+                let (loc, src_ty) = self.lower_expr(expr, None)?;
+                self.lower_cast(loc, src_ty, *dst_st, sp)
+            }
+            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, sp),
+            ExprKind::Call { name, args } => self.lower_call(name, args, sp),
+        }
+    }
+
+    fn lower_cast(
+        &mut self,
+        loc: Loc,
+        src_ty: Type,
+        dst_st: ScalarType,
+        sp: Span,
+    ) -> Result<(Loc, Type), LangError> {
+        match src_ty {
+            Type::Scalar(src_st) => {
+                if src_st == dst_st {
+                    return Ok((loc, Type::Scalar(dst_st)));
+                }
+                let Loc::Slot(s) = loc else { unreachable!() };
+                let d = self.alloc_temp_slot();
+                match (src_st, dst_st) {
+                    (ScalarType::U32, ScalarType::U64 | ScalarType::I64) => {
+                        self.line(format!("mov eax, [rbp - {s}]")); // zero-extends to rax
+                        self.line(format!("mov [rbp - {d}], rax"));
+                    }
+                    (ScalarType::I32, ScalarType::U64 | ScalarType::I64) => {
+                        self.line(format!("movsxd rax, [rbp - {s}]"));
+                        self.line(format!("mov [rbp - {d}], rax"));
+                    }
+                    (ScalarType::U64 | ScalarType::I64, ScalarType::U32 | ScalarType::I32) => {
+                        self.line(format!("mov eax, [rbp - {s}]"));
+                        self.line(format!("mov [rbp - {d}], eax"));
+                    }
+                    (ScalarType::U32, ScalarType::F32) => {
+                        // Zero-extend u32 -> i64 so full 32-bit unsigned range converts accurately via vcvtsi2ss r64
+                        self.line(format!("mov eax, [rbp - {s}]"));
+                        self.line("vxorps xmm0, xmm0, xmm0");
+                        self.line("vcvtsi2ss xmm0, xmm0, rax");
+                        self.line(format!("vmovss [rbp - {d}], xmm0"));
+                    }
+                    (ScalarType::I32, ScalarType::F32) => {
+                        self.line(format!("mov eax, [rbp - {s}]"));
+                        self.line("vxorps xmm0, xmm0, xmm0");
+                        self.line("vcvtsi2ss xmm0, xmm0, eax");
+                        self.line(format!("vmovss [rbp - {d}], xmm0"));
+                    }
+                    (ScalarType::F32, ScalarType::I32) => {
+                        self.line(format!("vmovss xmm0, [rbp - {s}]"));
+                        self.line("vcvttss2si eax, xmm0");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                    }
+                    (ScalarType::F32, ScalarType::U32) => {
+                        self.line(format!("vmovss xmm0, [rbp - {s}]"));
+                        self.line("vcvttss2si rax, xmm0");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                    }
+                    (a, b) if a.is_int() && b.is_int() && !a.is_64bit() && !b.is_64bit() => {
+                        self.line(format!("mov eax, [rbp - {s}]"));
+                        self.line(format!("mov [rbp - {d}], eax"));
+                    }
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("unsupported cast {src_st} -> {dst_st} on x86-64"),
+                        ));
+                    }
+                }
+                Ok((Loc::Slot(d), Type::Scalar(dst_st)))
+            }
+            Type::Vec(src_st) => {
+                if src_st == dst_st {
+                    return Ok((loc, Type::Vec(dst_st)));
+                }
+                let Loc::VReg(s) = loc else { unreachable!() };
+                let d = self.alloc_temp_v()?;
+                let (rd, rs) = (self.vreg(d), self.vreg(s));
+                match (src_st, dst_st) {
+                    (ScalarType::I32 | ScalarType::U32, ScalarType::F32) => {
+                        self.line(format!("vcvtdq2ps {rd}, {rs}"));
+                    }
+                    (ScalarType::F32, ScalarType::I32 | ScalarType::U32) => {
+                        self.line(format!("vcvttps2dq {rd}, {rs}"));
+                    }
+                    (a, b) if a.is_int() && b.is_int() && !a.is_64bit() && !b.is_64bit() => {
+                        self.line(format!("vmovups {rd}, {rs}"));
+                    }
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("unsupported vector cast vec<{src_st}> -> vec<{dst_st}>"),
+                        ));
+                    }
+                }
+                Ok((Loc::VReg(d), Type::Vec(dst_st)))
+            }
+            _ => Err(LangError::new(sp.line, sp.col, format!("cannot cast {src_ty}"))),
+        }
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        sp: Span,
+    ) -> Result<(Loc, Type), LangError> {
+        let (lloc, lty) = self.lower_expr(lhs, None)?;
+
+        // Pointer + integer element offset
+        if let (BinOp::Add, Type::Ptr(elem)) = (op, lty) {
+            let (Loc::Slot(ps), (rloc, rty)) =
+                (lloc, self.lower_expr(rhs, Some(Type::Scalar(ScalarType::U32)))?)
+            else {
+                unreachable!()
+            };
+            let Loc::Slot(os) = rloc else { unreachable!() };
+            let Type::Scalar(ost) = rty else { unreachable!() };
+            let d = self.alloc_temp_slot();
+            self.line(format!("mov rax, [rbp - {ps}]"));
+            if ost.is_64bit() {
+                self.line(format!("mov rcx, [rbp - {os}]"));
+            } else if ost.is_signed() {
+                self.line(format!("movsxd rcx, [rbp - {os}]"));
+            } else {
+                self.line(format!("mov ecx, [rbp - {os}]"));
+            }
+            match elem.size_bytes() {
+                1 => self.line("add rax, rcx"),
+                2 => self.line("lea rax, [rax + rcx*2]"),
+                4 => self.line("lea rax, [rax + rcx*4]"),
+                8 => self.line("lea rax, [rax + rcx*8]"),
+                _ => unreachable!(),
+            }
+            self.line(format!("mov [rbp - {d}], rax"));
+            return Ok((Loc::Slot(d), Type::Ptr(elem)));
+        }
+
+        let (rloc, rty) = self.lower_expr(rhs, Some(lty))?;
+
+        // Mask logical ops
+        if lty == Type::Mask && rty == Type::Mask {
+            if self.is_avx512() {
+                let (Loc::Slot(ls), Loc::Slot(rs)) = (lloc, rloc) else { unreachable!() };
+                let d = self.alloc_temp_slot();
+                self.line(format!("mov eax, [rbp - {ls}]"));
+                match op {
+                    BinOp::LogAnd => self.line(format!("and eax, [rbp - {rs}]")),
+                    BinOp::LogOr => self.line(format!("or eax, [rbp - {rs}]")),
+                    _ => return Err(LangError::new(sp.line, sp.col, "invalid mask operator")),
+                }
+                self.line(format!("mov [rbp - {d}], eax"));
+                return Ok((Loc::Slot(d), Type::Mask));
+            } else {
+                let (Loc::VReg(lv), Loc::VReg(rv)) = (lloc, rloc) else { unreachable!() };
+                let d = self.alloc_temp_v()?;
+                let (rd, rl, rr) = (self.vreg(d), self.vreg(lv), self.vreg(rv));
+                match op {
+                    BinOp::LogAnd => self.line(format!("vpand {rd}, {rl}, {rr}")),
+                    BinOp::LogOr => self.line(format!("vpor {rd}, {rl}, {rr}")),
+                    _ => return Err(LangError::new(sp.line, sp.col, "invalid mask operator")),
+                }
+                return Ok((Loc::VReg(d), Type::Mask));
+            }
+        }
+
+        // Vector / mixed scalar+vector ops
+        if lty.is_vec() || rty.is_vec() {
+            let elem = match (lty, rty) {
+                (Type::Vec(e), _) | (_, Type::Vec(e)) => e,
+                _ => unreachable!(),
+            };
+            let lv = self.ensure_vreg(lloc, elem)?;
+            let rv = self.ensure_vreg(rloc, elem)?;
+
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                return self.lower_vec_cmp(op, elem, lv, rv);
+            }
+
+            let d = self.alloc_temp_v()?;
+            let (rd, rl, rr) = (self.vreg(d), self.vreg(lv), self.vreg(rv));
+            match (op, elem) {
+                (BinOp::Add, ScalarType::F32) => self.line(format!("vaddps {rd}, {rl}, {rr}")),
+                (BinOp::Sub, ScalarType::F32) => self.line(format!("vsubps {rd}, {rl}, {rr}")),
+                (BinOp::Mul, ScalarType::F32) => self.line(format!("vmulps {rd}, {rl}, {rr}")),
+                (BinOp::Div, ScalarType::F32) => self.line(format!("vdivps {rd}, {rl}, {rr}")),
+                (BinOp::Add, _) => self.line(format!("vpaddd {rd}, {rl}, {rr}")),
+                (BinOp::Sub, _) => self.line(format!("vpsubd {rd}, {rl}, {rr}")),
+                (BinOp::Mul, _) => self.line(format!("vpmulld {rd}, {rl}, {rr}")),
+                (BinOp::BitAnd, _) => {
+                    let mop = if self.is_avx512() { "vpandd" } else { "vpand" };
+                    self.line(format!("{mop} {rd}, {rl}, {rr}"));
+                }
+                (BinOp::BitOr, _) => {
+                    let mop = if self.is_avx512() { "vpord" } else { "vpor" };
+                    self.line(format!("{mop} {rd}, {rl}, {rr}"));
+                }
+                (BinOp::BitXor, _) => {
+                    let mop = if self.is_avx512() { "vpxord" } else { "vpxor" };
+                    self.line(format!("{mop} {rd}, {rl}, {rr}"));
+                }
+                _ => {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unsupported vector binary op {op:?} on vec<{elem}>"),
+                    ));
+                }
+            }
+            return Ok((Loc::VReg(d), Type::Vec(elem)));
+        }
+
+        // Scalar ops
+        let (Loc::Slot(ls), Loc::Slot(rs)) = (lloc, rloc) else { unreachable!() };
+        let Type::Scalar(st) = lty else {
+            return Err(LangError::new(sp.line, sp.col, format!("unsupported binary type {lty}")));
+        };
+        let d = self.alloc_temp_slot();
+
+        if st == ScalarType::F32 {
+            self.line(format!("vmovss xmm0, [rbp - {ls}]"));
+            self.line(format!("vmovss xmm1, [rbp - {rs}]"));
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                self.line("vucomiss xmm0, xmm1");
+                let setcc = match op {
+                    BinOp::Eq => "sete",
+                    BinOp::Ne => "setne",
+                    BinOp::Lt => "setb",
+                    BinOp::Le => "setbe",
+                    BinOp::Gt => "seta",
+                    BinOp::Ge => "setae",
+                    _ => unreachable!(),
+                };
+                self.line(format!("{setcc} al"));
+                self.line("movzx eax, al");
+                self.line(format!("mov [rbp - {d}], eax"));
+                return Ok((Loc::Slot(d), Type::Scalar(ScalarType::Bool)));
+            }
+            let fop = match op {
+                BinOp::Add => "vaddss",
+                BinOp::Sub => "vsubss",
+                BinOp::Mul => "vmulss",
+                BinOp::Div => "vdivss",
+                _ => {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unsupported f32 scalar op {op:?}"),
+                    ))
+                }
+            };
+            self.line(format!("{fop} xmm0, xmm0, xmm1"));
+            self.line(format!("vmovss [rbp - {d}], xmm0"));
+            return Ok((Loc::Slot(d), Type::Scalar(ScalarType::F32)));
+        }
+
+        // Integer / bool scalar ops
+        let is64 = st.is_64bit();
+        let (ra, rc) = if is64 { ("rax", "rcx") } else { ("eax", "ecx") };
+        self.line(format!("mov {ra}, [rbp - {ls}]"));
+        self.line(format!("mov {rc}, [rbp - {rs}]"));
+        if matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        ) {
+            self.line(format!("cmp {ra}, {rc}"));
+            let setcc = match (op, st.is_signed()) {
+                (BinOp::Eq, _) => "sete",
+                (BinOp::Ne, _) => "setne",
+                (BinOp::Lt, true) => "setl",
+                (BinOp::Le, true) => "setle",
+                (BinOp::Gt, true) => "setg",
+                (BinOp::Ge, true) => "setge",
+                (BinOp::Lt, false) => "setb",
+                (BinOp::Le, false) => "setbe",
+                (BinOp::Gt, false) => "seta",
+                (BinOp::Ge, false) => "setae",
+                _ => unreachable!(),
+            };
+            self.line(format!("{setcc} al"));
+            self.line("movzx eax, al");
+            self.line(format!("mov [rbp - {d}], eax"));
+            return Ok((Loc::Slot(d), Type::Scalar(ScalarType::Bool)));
+        }
+        match op {
+            BinOp::Add => self.line(format!("add {ra}, {rc}")),
+            BinOp::Sub => self.line(format!("sub {ra}, {rc}")),
+            BinOp::Mul => self.line(format!("imul {ra}, {rc}")),
+            BinOp::Div => {
+                if st.is_signed() {
+                    self.line(if is64 { "cqo" } else { "cdq" });
+                    self.line(format!("idiv {rc}"));
+                } else {
+                    self.line("xor edx, edx");
+                    self.line(format!("div {rc}"));
+                }
+            }
+            BinOp::BitAnd | BinOp::LogAnd => self.line(format!("and {ra}, {rc}")),
+            BinOp::BitOr | BinOp::LogOr => self.line(format!("or {ra}, {rc}")),
+            BinOp::BitXor => self.line(format!("xor {ra}, {rc}")),
+            BinOp::Shl => self.line(format!("shl {ra}, cl")),
+            BinOp::Shr => {
+                self.line(format!("{} {ra}, cl", if st.is_signed() { "sar" } else { "shr" }));
+            }
+            _ => unreachable!(),
+        }
+        self.line(format!("mov [rbp - {d}], {ra}"));
+        Ok((Loc::Slot(d), lty))
+    }
+
+    fn ensure_vreg(&mut self, loc: Loc, elem: ScalarType) -> Result<u8, LangError> {
+        match loc {
+            Loc::VReg(v) => Ok(v),
+            Loc::Slot(slot) => {
+                let d = self.alloc_temp_v()?;
+                let rd = self.vreg(d);
+                if elem == ScalarType::F32 {
+                    self.line(format!("vbroadcastss {rd}, [rbp - {slot}]"));
+                } else {
+                    self.line(format!("vpbroadcastd {rd}, [rbp - {slot}]"));
+                }
+                Ok(d)
+            }
+        }
+    }
+
+    fn lower_vec_cmp(&mut self, op: BinOp, elem: ScalarType, lv: u8, rv: u8) -> Result<(Loc, Type), LangError> {
+        let (rl, rr) = (self.vreg(lv), self.vreg(rv));
+        if self.is_avx512() {
+            let slot = self.alloc_temp_slot();
+            if elem == ScalarType::F32 {
+                // vcmpps predicates: 0=EQ, 1=LT, 2=LE, 4=NEQ, 13=GE, 14=GT
+                let pred = match op {
+                    BinOp::Eq => 0,
+                    BinOp::Lt => 1,
+                    BinOp::Le => 2,
+                    BinOp::Ne => 4,
+                    BinOp::Ge => 13,
+                    BinOp::Gt => 14,
+                    _ => unreachable!(),
+                };
+                self.line(format!("vcmpps k1, {rl}, {rr}, {pred}"));
+            } else {
+                // vpcmpd / vpcmpud predicates: 0=EQ, 1=LT, 2=LE, 4=NE, 5=GE(NLT), 6=GT(NLE)
+                let pred = match op {
+                    BinOp::Eq => 0,
+                    BinOp::Lt => 1,
+                    BinOp::Le => 2,
+                    BinOp::Ne => 4,
+                    BinOp::Ge => 5,
+                    BinOp::Gt => 6,
+                    _ => unreachable!(),
+                };
+                let cop = if elem.is_signed() { "vpcmpd" } else { "vpcmpud" };
+                self.line(format!("{cop} k1, {rl}, {rr}, {pred}"));
+            }
+            self.line("kmovw eax, k1");
+            self.line(format!("mov [rbp - {slot}], eax"));
+            Ok((Loc::Slot(slot), Type::Mask))
+        } else {
+            // AVX2 / baseline: vector mask with 0xffffffff / 0x00000000 per lane
+            let d = self.alloc_temp_v()?;
+            let (rd, r0, r1, r2) = (self.vreg(d), self.vreg(0), self.vreg(1), self.vreg(2));
+            if elem == ScalarType::F32 {
+                let pred = match op {
+                    BinOp::Eq => 0,
+                    BinOp::Lt => 1,
+                    BinOp::Le => 2,
+                    BinOp::Ne => 4,
+                    BinOp::Ge => 13,
+                    BinOp::Gt => 14,
+                    _ => unreachable!(),
+                };
+                self.line(format!("vcmpps {rd}, {rl}, {rr}, {pred}"));
+            } else {
+                // For unsigned int ordering, flip sign bit with 0x80000000 so signed vpcmpgtd works for full u32!
+                let (cl, cr) = if !elem.is_signed() && !matches!(op, BinOp::Eq | BinOp::Ne) {
+                    self.line("mov eax, 0x80000000");
+                    self.line("vmovd xmm2, eax");
+                    self.line(format!("vpbroadcastd {r2}, xmm2"));
+                    self.line(format!("vpxor {r0}, {rl}, {r2}"));
+                    self.line(format!("vpxor {r1}, {rr}, {r2}"));
+                    (r0.clone(), r1.clone())
+                } else {
+                    (rl, rr)
+                };
+                match op {
+                    BinOp::Eq => self.line(format!("vpcmpeqd {rd}, {cl}, {cr}")),
+                    BinOp::Ne => {
+                        self.line(format!("vpcmpeqd {rd}, {cl}, {cr}"));
+                        self.line(format!("vpcmpeqd {r2}, {r2}, {r2}"));
+                        self.line(format!("vpxor {rd}, {rd}, {r2}"));
+                    }
+                    BinOp::Gt => self.line(format!("vpcmpgtd {rd}, {cl}, {cr}")),
+                    BinOp::Lt => self.line(format!("vpcmpgtd {rd}, {cr}, {cl}")),
+                    BinOp::Ge => {
+                        self.line(format!("vpcmpgtd {rd}, {cr}, {cl}"));
+                        self.line(format!("vpcmpeqd {r2}, {r2}, {r2}"));
+                        self.line(format!("vpxor {rd}, {rd}, {r2}"));
+                    }
+                    BinOp::Le => {
+                        self.line(format!("vpcmpgtd {rd}, {cl}, {cr}"));
+                        self.line(format!("vpcmpeqd {r2}, {r2}, {r2}"));
+                        self.line(format!("vpxor {rd}, {rd}, {r2}"));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ok((Loc::VReg(d), Type::Mask))
+        }
+    }
+
+    fn lower_call(&mut self, name: &str, args: &[Expr], sp: Span) -> Result<(Loc, Type), LangError> {
+        match name {
+            "lane_id" => {
+                self.uses_lane_id = true;
+                let d = self.alloc_temp_v()?;
+                let rd = self.vreg(d);
+                let mov = self.vmov_int();
+                self.line(format!("{mov} {rd}, [rbp - {SLOT_LANE_VEC}]"));
+                Ok((Loc::VReg(d), Type::Vec(ScalarType::U32)))
+            }
+            "splat" => {
+                let (sloc, sty) = self.lower_expr(&args[0], None)?;
+                let Type::Scalar(st) = sty else { unreachable!() };
+                let v = self.ensure_vreg(sloc, st)?;
+                Ok((Loc::VReg(v), Type::Vec(st)))
+            }
+            "mul_wide" => {
+                let (Loc::Slot(a), _) =
+                    self.lower_expr(&args[0], Some(Type::Scalar(ScalarType::U32)))?
+                else {
+                    unreachable!()
+                };
+                let (Loc::Slot(b), _) =
+                    self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?
+                else {
+                    unreachable!()
+                };
+                let d = self.alloc_temp_slot();
+                self.line(format!("mov eax, [rbp - {a}]")); // zero-extended to rax
+                self.line(format!("mov ecx, [rbp - {b}]")); // zero-extended to rcx
+                self.line("imul rax, rcx");
+                self.line(format!("mov [rbp - {d}], rax"));
+                Ok((Loc::Slot(d), Type::Scalar(ScalarType::U64)))
+            }
+            "byte_offset" => {
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let (Loc::Slot(o), oty) =
+                    self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U64)))?
+                else {
+                    unreachable!()
+                };
+                let Type::Scalar(ost) = oty else { unreachable!() };
+                let d = self.alloc_temp_slot();
+                self.line(format!("mov rax, [rbp - {p}]"));
+                if ost.is_64bit() {
+                    self.line(format!("add rax, [rbp - {o}]"));
+                } else if ost.is_signed() {
+                    self.line(format!("movsxd rcx, [rbp - {o}]"));
+                    self.line("add rax, rcx");
+                } else {
+                    self.line(format!("mov ecx, [rbp - {o}]"));
+                    self.line("add rax, rcx");
+                }
+                self.line(format!("mov [rbp - {d}], rax"));
+                Ok((Loc::Slot(d), pty))
+            }
+            "load" => {
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let d = self.alloc_temp_slot();
+                self.line(format!("mov rax, [rbp - {p}]"));
+                match elem {
+                    ScalarType::U8 | ScalarType::Bool => {
+                        self.line("movzx eax, byte ptr [rax]");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                    }
+                    ScalarType::I8 => {
+                        self.line("movsx eax, byte ptr [rax]");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                    }
+                    ScalarType::U16 => {
+                        self.line("movzx eax, word ptr [rax]");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                    }
+                    ScalarType::I16 => {
+                        self.line("movsx eax, word ptr [rax]");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                    }
+                    ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => {
+                        self.line("mov eax, [rax]");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                    }
+                    ScalarType::U64 | ScalarType::I64 => {
+                        self.line("mov rax, [rax]");
+                        self.line(format!("mov [rbp - {d}], rax"));
+                    }
+                }
+                Ok((Loc::Slot(d), Type::Scalar(elem)))
+            }
+            "store" => {
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (Loc::Slot(v), _) = self.lower_expr(&args[1], Some(Type::Scalar(elem)))? else {
+                    unreachable!()
+                };
+                self.line(format!("mov rax, [rbp - {p}]"));
+                match elem {
+                    ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => {
+                        self.line(format!("mov ecx, [rbp - {v}]"));
+                        self.line("mov [rax], cl");
+                    }
+                    ScalarType::U16 | ScalarType::I16 => {
+                        self.line(format!("mov ecx, [rbp - {v}]"));
+                        self.line("mov [rax], cx");
+                    }
+                    ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => {
+                        self.line(format!("mov ecx, [rbp - {v}]"));
+                        self.line("mov [rax], ecx");
+                    }
+                    ScalarType::U64 | ScalarType::I64 => {
+                        self.line(format!("mov rcx, [rbp - {v}]"));
+                        self.line("mov [rax], rcx");
+                    }
+                }
+                Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
+            }
+            "vload" => {
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                if elem.size_bytes() != 4 {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("x86-64 vload currently requires 32-bit element type (f32/u32/i32), got '{elem}'"),
+                    ));
+                }
+                let d = self.alloc_temp_v()?;
+                let rd = self.vreg(d);
+                self.line(format!("mov rax, [rbp - {p}]"));
+                self.line(format!("vmovups {rd}, [rax]"));
+                Ok((Loc::VReg(d), Type::Vec(elem)))
+            }
+            "vload_masked" => {
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                if elem.size_bytes() != 4 {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("x86-64 vload_masked requires 32-bit element type, got '{elem}'"),
+                    ));
+                }
+                let (mloc, _) = self.lower_expr(&args[1], Some(Type::Mask))?;
+                let (Loc::Slot(fb), _) = self.lower_expr(&args[2], Some(Type::Scalar(elem)))? else {
+                    unreachable!()
+                };
+                let d = self.alloc_temp_v()?;
+                let rd = self.vreg(d);
+                let is_lit_zero = matches!(
+                    args[2].kind,
+                    ExprKind::FloatLit(f) if f.to_bits() == 0
+                ) || matches!(args[2].kind, ExprKind::IntLit(0));
+
+                self.line(format!("mov rax, [rbp - {p}]"));
+                if self.is_avx512() {
+                    let Loc::Slot(ms) = mloc else { unreachable!() };
+                    self.line(format!("mov ecx, [rbp - {ms}]"));
+                    self.line("kmovw k1, ecx");
+                    if is_lit_zero {
+                        self.line(format!("vmovups {rd}{{k1}}{{z}}, [rax]"));
+                    } else {
+                        if elem == ScalarType::F32 {
+                            self.line(format!("vbroadcastss {rd}, [rbp - {fb}]"));
+                        } else {
+                            self.line(format!("vpbroadcastd {rd}, [rbp - {fb}]"));
+                        }
+                        self.line(format!("vmovups {rd}{{k1}}, [rax]"));
+                    }
+                } else {
+                    let Loc::VReg(mv) = mloc else { unreachable!() };
+                    let rm = self.vreg(mv);
+                    self.line(format!("vmaskmovps {rd}, {rm}, [rax]"));
+                    if !is_lit_zero {
+                        let r0 = self.vreg(0);
+                        if elem == ScalarType::F32 {
+                            self.line(format!("vbroadcastss {r0}, [rbp - {fb}]"));
+                        } else {
+                            self.line(format!("vpbroadcastd {r0}, [rbp - {fb}]"));
+                        }
+                        self.line(format!("vblendvps {rd}, {r0}, {rd}, {rm}"));
+                    }
+                }
+                Ok((Loc::VReg(d), Type::Vec(elem)))
+            }
+            "vstore" => {
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (Loc::VReg(vv), _) = self.lower_expr(&args[1], Some(Type::Vec(elem)))? else {
+                    unreachable!()
+                };
+                let rv = self.vreg(vv);
+                self.line(format!("mov rax, [rbp - {p}]"));
+                self.line(format!("vmovups [rax], {rv}"));
+                Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
+            }
+            "vstore_masked" => {
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (Loc::VReg(vv), _) = self.lower_expr(&args[1], Some(Type::Vec(elem)))? else {
+                    unreachable!()
+                };
+                let (mloc, _) = self.lower_expr(&args[2], Some(Type::Mask))?;
+                let rv = self.vreg(vv);
+                self.line(format!("mov rax, [rbp - {p}]"));
+                if self.is_avx512() {
+                    let Loc::Slot(ms) = mloc else { unreachable!() };
+                    self.line(format!("mov ecx, [rbp - {ms}]"));
+                    self.line("kmovw k1, ecx");
+                    self.line(format!("vmovups [rax]{{k1}}, {rv}"));
+                } else {
+                    let Loc::VReg(mv) = mloc else { unreachable!() };
+                    let rm = self.vreg(mv);
+                    self.line(format!("vmaskmovps [rax], {rm}, {rv}"));
+                }
+                Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
+            }
+            "fma" => {
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                let (bloc, _) = self.lower_expr(&args[1], Some(ty))?;
+                let (cloc, _) = self.lower_expr(&args[2], Some(ty))?;
+                match ty {
+                    Type::Vec(ScalarType::F32) => {
+                        let (Loc::VReg(av), Loc::VReg(bv), Loc::VReg(cv)) = (aloc, bloc, cloc) else {
+                            unreachable!()
+                        };
+                        let d = self.alloc_temp_v()?;
+                        let (rd, ra, rb, rc) =
+                            (self.vreg(d), self.vreg(av), self.vreg(bv), self.vreg(cv));
+                        self.line(format!("vmovups {rd}, {rc}"));
+                        self.line(format!("vfmadd231ps {rd}, {ra}, {rb}"));
+                        Ok((Loc::VReg(d), ty))
+                    }
+                    Type::Scalar(ScalarType::F32) => {
+                        let (Loc::Slot(a), Loc::Slot(b), Loc::Slot(c)) = (aloc, bloc, cloc) else {
+                            unreachable!()
+                        };
+                        let d = self.alloc_temp_slot();
+                        self.line(format!("vmovss xmm0, [rbp - {c}]"));
+                        self.line(format!("vmovss xmm1, [rbp - {a}]"));
+                        self.line(format!("vmovss xmm2, [rbp - {b}]"));
+                        self.line("vfmadd231ss xmm0, xmm1, xmm2");
+                        self.line(format!("vmovss [rbp - {d}], xmm0"));
+                        Ok((Loc::Slot(d), ty))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "min" | "max" => {
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                let (bloc, _) = self.lower_expr(&args[1], Some(ty))?;
+                let is_max = name == "max";
+                match ty {
+                    Type::Vec(elem) => {
+                        let (Loc::VReg(av), Loc::VReg(bv)) = (aloc, bloc) else { unreachable!() };
+                        let d = self.alloc_temp_v()?;
+                        let (rd, ra, rb) = (self.vreg(d), self.vreg(av), self.vreg(bv));
+                        let op = match (is_max, elem) {
+                            (true, ScalarType::F32) => "vmaxps",
+                            (false, ScalarType::F32) => "vminps",
+                            (true, ScalarType::I32) => "vpmaxsd",
+                            (false, ScalarType::I32) => "vpminsd",
+                            (true, _) => "vpmaxud",
+                            (false, _) => "vpminud",
+                        };
+                        self.line(format!("{op} {rd}, {ra}, {rb}"));
+                        Ok((Loc::VReg(d), ty))
+                    }
+                    Type::Scalar(ScalarType::F32) => {
+                        let (Loc::Slot(a), Loc::Slot(b)) = (aloc, bloc) else { unreachable!() };
+                        let d = self.alloc_temp_slot();
+                        self.line(format!("vmovss xmm0, [rbp - {a}]"));
+                        self.line(format!("vmovss xmm1, [rbp - {b}]"));
+                        self.line(format!(
+                            "{} xmm0, xmm0, xmm1",
+                            if is_max { "vmaxss" } else { "vminss" }
+                        ));
+                        self.line(format!("vmovss [rbp - {d}], xmm0"));
+                        Ok((Loc::Slot(d), ty))
+                    }
+                    Type::Scalar(elem) => {
+                        let (Loc::Slot(a), Loc::Slot(b)) = (aloc, bloc) else { unreachable!() };
+                        let d = self.alloc_temp_slot();
+                        let (ra, rc) = if elem.is_64bit() { ("rax", "rcx") } else { ("eax", "ecx") };
+                        self.line(format!("mov {ra}, [rbp - {a}]"));
+                        self.line(format!("mov {rc}, [rbp - {b}]"));
+                        self.line(format!("cmp {ra}, {rc}"));
+                        let cmov = match (is_max, elem.is_signed()) {
+                            (true, true) => "cmovl",
+                            (false, true) => "cmovg",
+                            (true, false) => "cmovb",
+                            (false, false) => "cmova",
+                        };
+                        self.line(format!("{cmov} {ra}, {rc}"));
+                        self.line(format!("mov [rbp - {d}], {ra}"));
+                        Ok((Loc::Slot(d), ty))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "sqrt" | "rsqrt" | "rcp" => {
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                match ty {
+                    Type::Vec(ScalarType::F32) => {
+                        let Loc::VReg(av) = aloc else { unreachable!() };
+                        let d = self.alloc_temp_v()?;
+                        let (rd, ra, r0) = (self.vreg(d), self.vreg(av), self.vreg(0));
+                        match name {
+                            "sqrt" => self.line(format!("vsqrtps {rd}, {ra}")),
+                            "rsqrt" => {
+                                // Full-precision 1.0 / sqrt(x) to match RDNA v_rsq_f32 (< 1 ULP)
+                                self.line("mov eax, 0x3f800000");
+                                self.line("vmovd xmm0, eax");
+                                self.line(format!("vbroadcastss {r0}, xmm0"));
+                                self.line(format!("vsqrtps {rd}, {ra}"));
+                                self.line(format!("vdivps {rd}, {r0}, {rd}"));
+                            }
+                            _ => {
+                                self.line("mov eax, 0x3f800000");
+                                self.line("vmovd xmm0, eax");
+                                self.line(format!("vbroadcastss {r0}, xmm0"));
+                                self.line(format!("vdivps {rd}, {r0}, {ra}"));
+                            }
+                        }
+                        Ok((Loc::VReg(d), ty))
+                    }
+                    Type::Scalar(ScalarType::F32) => {
+                        let Loc::Slot(a) = aloc else { unreachable!() };
+                        let d = self.alloc_temp_slot();
+                        self.line(format!("vmovss xmm0, [rbp - {a}]"));
+                        match name {
+                            "sqrt" => self.line("vsqrtss xmm0, xmm0, xmm0"),
+                            "rsqrt" => {
+                                self.line("vsqrtss xmm0, xmm0, xmm0");
+                                self.line("mov eax, 0x3f800000");
+                                self.line("vmovd xmm1, eax");
+                                self.line("vdivss xmm0, xmm1, xmm0");
+                            }
+                            _ => {
+                                self.line("mov eax, 0x3f800000");
+                                self.line("vmovd xmm1, eax");
+                                self.line("vdivss xmm0, xmm1, xmm0");
+                            }
+                        }
+                        self.line(format!("vmovss [rbp - {d}], xmm0"));
+                        Ok((Loc::Slot(d), ty))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "select" => {
+                let (mloc, _) = self.lower_expr(&args[0], Some(Type::Mask))?;
+                let (Loc::VReg(av), ty) = self.lower_expr(&args[1], None)? else { unreachable!() };
+                let (Loc::VReg(bv), _) = self.lower_expr(&args[2], Some(ty))? else { unreachable!() };
+                let d = self.alloc_temp_v()?;
+                let (rd, ra, rb) = (self.vreg(d), self.vreg(av), self.vreg(bv));
+                if self.is_avx512() {
+                    let Loc::Slot(ms) = mloc else { unreachable!() };
+                    self.line(format!("mov ecx, [rbp - {ms}]"));
+                    self.line("kmovw k1, ecx");
+                    self.line(format!("vmovups {rd}, {rb}"));
+                    self.line(format!("vmovups {rd}{{k1}}, {ra}"));
+                } else {
+                    let Loc::VReg(mv) = mloc else { unreachable!() };
+                    let rm = self.vreg(mv);
+                    // vblendvps dst, false_val, true_val, mask
+                    self.line(format!("vblendvps {rd}, {rb}, {ra}, {rm}"));
+                }
+                Ok((Loc::VReg(d), ty))
+            }
+            "reduce_sum" | "reduce_max" | "reduce_min" => {
+                let (Loc::VReg(vv), _) =
+                    self.lower_expr(&args[0], Some(Type::Vec(ScalarType::F32)))?
+                else {
+                    unreachable!()
+                };
+                let op = match name {
+                    "reduce_sum" => "vaddps",
+                    "reduce_max" => "vmaxps",
+                    _ => "vminps",
+                };
+                let d = self.alloc_temp_slot();
+                let rv = self.vreg(vv);
+                let r0 = self.vreg(0);
+                self.line(format!("vmovups {r0}, {rv}"));
+                if self.is_avx512() {
+                    self.line("vextractf32x8 ymm1, zmm0, 1");
+                    self.line(format!("{op} ymm0, ymm0, ymm1"));
+                }
+                if self.is_avx512() || self.is_avx2() {
+                    self.line("vextractf128 xmm1, ymm0, 1");
+                    self.line(format!("{op} xmm0, xmm0, xmm1"));
+                }
+                // Works identically for vaddps, vmaxps, vminps across 4 lanes of xmm0!
+                self.line("vshufps xmm1, xmm0, xmm0, 0x4e");
+                self.line(format!("{op} xmm0, xmm0, xmm1"));
+                self.line("vshufps xmm1, xmm0, xmm0, 0xb1");
+                self.line(format!("{op} xmm0, xmm0, xmm1"));
+                self.line(format!("vmovss [rbp - {d}], xmm0"));
+                Ok((Loc::Slot(d), Type::Scalar(ScalarType::F32)))
+            }
+            _ => Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("unsupported builtin '{name}' on x86-64"),
+            )),
+        }
+    }
+}

@@ -14,10 +14,11 @@ fn usage() -> ! {
         "spasm — Silicon Primitives Assembler\n\
          \n\
          Usage:\n\
-           spasm asm <input.spasm> -o <output.spmb> [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
+           spasm asm <input.spasm|input.spcl> -o <output.spmb> [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
            spasm asm -E <input.spasm> [-o <output.spasm>] [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
+           spasm emit <input.spcl> --arch <target> [-o <output.spasm>] [-D KEY=VAL...]\n\
            spasm disasm <input.spmb>\n\
-           spasm check <input.spasm> [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
+           spasm check <input.spasm|input.spcl> [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
            spasm preprocess <input.spasm> [-o <output.spasm>] [-I <dir>...] [-D KEY=VAL...] [--arch <target>]\n\
            spasm pack <kernels_dir> -o <output.sppk> [--raw] [--no-strip]\n"
     );
@@ -119,6 +120,45 @@ fn run_preprocess(
     }
 }
 
+fn parse_raw_defines(raw_defs: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for d in raw_defs {
+        let parsed = parse_defines(d).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(1);
+        });
+        out.extend(parsed);
+    }
+    out
+}
+
+fn assemble_input(
+    input: &str,
+    src: &str,
+    arch: Option<Arch>,
+    inc_dirs: &[PathBuf],
+    raw_defs: &[String],
+) -> Vec<u8> {
+    if input.ends_with(".spcl") {
+        let target = arch.unwrap_or_else(|| {
+            eprintln!("error: compiling .spcl requires --arch <target>");
+            process::exit(1);
+        });
+        let defs = parse_raw_defines(raw_defs);
+        spasm_lang::compile_to_bytecode(src, target, &defs).unwrap_or_else(|e| {
+            eprintln!("{input}:{e}");
+            process::exit(1);
+        })
+    } else {
+        let defs = combine_defines(arch, raw_defs);
+        assemble_with_options(src, arch, &defs, make_fs_resolver(input, inc_dirs, arch))
+            .unwrap_or_else(|e| {
+                eprintln!("{}", e.format_with_root(input));
+                process::exit(1);
+            })
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -181,17 +221,64 @@ fn main() {
                 eprintln!("error: failed to read '{input}': {e}");
                 process::exit(1);
             });
-            let defs = combine_defines(arch, &raw_defs);
-            let bc = assemble_with_options(&src, arch, &defs, make_fs_resolver(&input, &inc_dirs, arch))
-                .unwrap_or_else(|e| {
-                    eprintln!("{}", e.format_with_root(&input));
-                    process::exit(1);
-                });
+            let bc = assemble_input(&input, &src, arch, &inc_dirs, &raw_defs);
             fs::write(&out_path, &bc).unwrap_or_else(|e| {
                 eprintln!("error: failed to write '{out_path}': {e}");
                 process::exit(1);
             });
             eprintln!("assembled {input} -> {out_path} ({} bytes bytecode)", bc.len());
+        }
+        "emit" => {
+            let input = &args[2];
+            let mut output: Option<String> = None;
+            let mut arch: Option<Arch> = None;
+            let mut raw_defs: Vec<String> = Vec::new();
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" | "--output" => {
+                        i += 1;
+                        output = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                    }
+                    "-D" | "--define" => {
+                        i += 1;
+                        raw_defs.push(args.get(i).cloned().unwrap_or_else(|| usage()));
+                    }
+                    s if s.starts_with("-D") && s.len() > 2 => {
+                        raw_defs.push(s[2..].to_owned());
+                    }
+                    "--arch" => {
+                        i += 1;
+                        arch = Some(parse_arch(args.get(i).map(String::as_str).unwrap_or("")));
+                    }
+                    other => {
+                        eprintln!("error: unexpected argument '{other}'");
+                        usage();
+                    }
+                }
+                i += 1;
+            }
+            let target = arch.unwrap_or_else(|| {
+                eprintln!("error: `spasm emit` requires --arch <target>");
+                process::exit(1);
+            });
+            let src = fs::read_to_string(input).unwrap_or_else(|e| {
+                eprintln!("error: failed to read '{input}': {e}");
+                process::exit(1);
+            });
+            let defs = parse_raw_defines(&raw_defs);
+            let emitted = spasm_lang::compile_to_spasm(&src, target, &defs).unwrap_or_else(|e| {
+                eprintln!("{input}:{e}");
+                process::exit(1);
+            });
+            if let Some(out_path) = output {
+                fs::write(&out_path, &emitted).unwrap_or_else(|e| {
+                    eprintln!("error: failed to write '{out_path}': {e}");
+                    process::exit(1);
+                });
+            } else {
+                print!("{emitted}");
+            }
         }
         "preprocess" => {
             let input = &args[2];
@@ -276,12 +363,7 @@ fn main() {
                 eprintln!("error: failed to read '{input}': {e}");
                 process::exit(1);
             });
-            let defs = combine_defines(arch, &raw_defs);
-            let bc = assemble_with_options(&src, arch, &defs, make_fs_resolver(input, &inc_dirs, arch))
-                .unwrap_or_else(|e| {
-                    eprintln!("{}", e.format_with_root(input));
-                    process::exit(1);
-                });
+            let bc = assemble_input(input, &src, arch, &inc_dirs, &raw_defs);
             let l = lower_detailed(&bc).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 process::exit(1);

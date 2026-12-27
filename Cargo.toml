@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/spasm-isa",
+    "crates/spasm-lang",
     "crates/spasm-runtime",
     "crates/spasm-capi",
     "crates/spasm-cli",

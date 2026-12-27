@@ -436,7 +436,10 @@ fn collect_files_recursive(root: &Path, dir: &Path, out: &mut Vec<(String, PathB
             collect_files_recursive(root, &path, out)?;
         } else if path.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if ext.eq_ignore_ascii_case("spasm") || ext.eq_ignore_ascii_case("inc") {
+            if ext.eq_ignore_ascii_case("spasm")
+                || ext.eq_ignore_ascii_case("inc")
+                || ext.eq_ignore_ascii_case("spcl")
+            {
                 let rel = path
                     .strip_prefix(root)
                     .map_err(|e| PackError(format!("strip_prefix error: {e}")))?;
@@ -474,7 +477,7 @@ impl Pack {
         Ok(Self(PackInner::Dir(dir)))
     }
 
-    /// Pack all `.spasm` and `.inc` files under `dir` into an `SPPK` v1 byte vector.
+    /// Pack all `.spasm`, `.spcl`, and `.inc` files under `dir` into an `SPPK` v1 byte vector.
     pub fn pack_dir(
         dir: &Path,
         codec: PackCodec,
@@ -497,7 +500,8 @@ impl Pack {
         for (rel_path, full_path) in &files {
             let mut text = fs::read_to_string(full_path)
                 .map_err(|e| PackError(format!("failed to read '{}': {e}", full_path.display())))?;
-            if strip_comments {
+            // Never strip `;` comments on `.spcl` files (`;` is a statement terminator in SPCL).
+            if strip_comments && !rel_path.ends_with(".spcl") {
                 text = strip_comments_preserve_lines(&text);
             }
             let raw_bytes = text.as_bytes();

@@ -390,6 +390,14 @@ fn encode_instruction(
             expect_arity(mnem, ops, 0)?;
             return enc.push_slice(&[0xC5, 0xF8, 0x77]);
         }
+        "cdq" => {
+            expect_arity(mnem, ops, 0)?;
+            return enc.push(0x99);
+        }
+        "cqo" => {
+            expect_arity(mnem, ops, 0)?;
+            return enc.push_slice(&[0x48, 0x99]);
+        }
         "push" => {
             expect_arity(mnem, ops, 1)?;
             let Operand::Gpr(g, GprSize::B64) = ops[0] else {
@@ -533,7 +541,7 @@ fn encode_instruction(
     match mnem {
         "test" => return encode_test(ops, enc),
         "imul" => return encode_imul(ops, enc),
-        "neg" | "not" | "inc" | "dec" => {
+        "neg" | "not" | "inc" | "dec" | "div" | "idiv" => {
             expect_arity(mnem, ops, 1)?;
             let Operand::Gpr(dst, sz) = ops[0] else {
                 return Err(format!("'{mnem}' expects a GPR"));
@@ -541,6 +549,8 @@ fn encode_instruction(
             let (base_op, ext) = match mnem {
                 "not" => (0xF6u8, 2u8),
                 "neg" => (0xF6u8, 3u8),
+                "div" => (0xF6u8, 6u8),
+                "idiv" => (0xF6u8, 7u8),
                 "inc" => (0xFEu8, 0u8),
                 _ => (0xFEu8, 1u8),
             };
@@ -614,6 +624,25 @@ fn encode_instruction(
                 _ => return Err(format!("invalid source operand for '{mnem}'")),
             };
             return emit_gpr_rm(enc, sz, None, &[0x0F, 0x40 | cc], dst.code(), rm, false);
+        }
+    }
+
+    // setcc (sets r/m8 to 1 if condition met, else 0)
+    if let Some(cc_name) = mnem.strip_prefix("set") {
+        if let Some(cc) = parse_cc(cc_name) {
+            expect_arity(mnem, ops, 1)?;
+            let Operand::Gpr(dst, GprSize::B8) = ops[0] else {
+                return Err(format!("'{mnem}' expects an 8-bit GPR (e.g. al)"));
+            };
+            return emit_gpr_rm(
+                enc,
+                GprSize::B8,
+                None,
+                &[0x0F, 0x90 | cc],
+                0,
+                Rm::Reg(dst.code()),
+                needs_rex_8bit(dst, GprSize::B8),
+            );
         }
     }
 
@@ -1220,6 +1249,12 @@ fn encode_vec_inst(
         "vpaddd" => Some((1, 1, 0, 0, 0xFE, false)),
         "vpsubd" => Some((1, 1, 0, 0, 0xFA, false)),
         "vpmulld" => Some((2, 1, 0, 0, 0x40, false)),
+        "vpminsd" => Some((2, 1, 0, 0, 0x39, false)),
+        "vpmaxsd" => Some((2, 1, 0, 0, 0x3D, false)),
+        "vpminud" => Some((2, 1, 0, 0, 0x3B, false)),
+        "vpmaxud" => Some((2, 1, 0, 0, 0x3F, false)),
+        "vpcmpeqd" => Some((1, 1, 0, 0, 0x76, false)),
+        "vpcmpgtd" => Some((1, 1, 0, 0, 0x66, false)),
         "vpand" => Some((1, 1, 0, 0, 0xDB, false)),
         "vpandd" => Some((1, 1, 0, 0, 0xDB, true)),
         "vpor" => Some((1, 1, 0, 0, 0xEB, false)),
@@ -1282,6 +1317,45 @@ fn encode_vec_inst(
                 }
                 _ => return Err("invalid operands for 'vcmpps'".into()),
             }
+        }
+        "vpcmpd" | "vpcmpud" => {
+            expect_arity(mnem, ops, 4)?;
+            let (Operand::K(kd), Operand::Vec(s1), Operand::Imm(imm)) = (ops[0], ops[1], ops[3]) else {
+                return Err(format!("'{mnem}' expects (k, vec, vec/mem, imm8)"));
+            };
+            let rm = vec_or_mem(ops[2], s1.width)?;
+            let dec = merge_dec(decs[0], decs[2])?;
+            let op = if mnem == "vpcmpd" { 0x1F } else { 0x1E };
+            return emit_simd(
+                enc, 3, 1, s1.width, 0, 0, op, kd.0, s1.idx, rm,
+                dec.k_mask, false, dec.broadcast, Some(imm as u8), true,
+            );
+        }
+        "vmaskmovps" => {
+            expect_arity(mnem, ops, 3)?;
+            return match (ops[0], ops[1], ops[2]) {
+                (Operand::Vec(d), Operand::Vec(m), Operand::Mem(mem))
+                    if d.width == m.width && d.width != VecWidth::Zmm =>
+                {
+                    emit_simd(enc, 2, 1, d.width, 0, 0, 0x2C, d.idx, m.idx, Rm::Mem(mem), 0, false, false, None, false)
+                }
+                (Operand::Mem(mem), Operand::Vec(m), Operand::Vec(s))
+                    if s.width == m.width && s.width != VecWidth::Zmm =>
+                {
+                    emit_simd(enc, 2, 1, s.width, 0, 0, 0x2E, s.idx, m.idx, Rm::Mem(mem), 0, false, false, None, false)
+                }
+                _ => Err("'vmaskmovps' expects (xmm/ymm, mask, mem) or (mem, mask, xmm/ymm)".into()),
+            };
+        }
+        "vmovmskps" => {
+            expect_arity(mnem, ops, 2)?;
+            let (Operand::Gpr(d, _), Operand::Vec(s)) = (ops[0], ops[1]) else {
+                return Err("'vmovmskps' expects (gpr32, xmm/ymm)".into());
+            };
+            if s.width == VecWidth::Zmm {
+                return Err("'vmovmskps' does not support zmm".into());
+            }
+            return emit_simd(enc, 1, 0, s.width, 0, 0, 0x50, d.code(), 0, Rm::Reg(s.idx), 0, false, false, None, false);
         }
         "vshufps" | "vshuff32x4" => {
             expect_arity(mnem, ops, 4)?;

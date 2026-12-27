@@ -1196,7 +1196,7 @@ pub unsafe extern "C" fn spasm_kernel_load_pack(
             Ok(v) => v,
             Err(c) => return c,
         };
-        let bc = match (*pack).inner.assemble_kernel(arch, name_str, defs_str) {
+        let bc = match spasm_lang::compile_pack_kernel(&(*pack).inner, arch, name_str, defs_str) {
             Ok(b) => b,
             Err(e) => {
                 set_last_error(e.to_string());

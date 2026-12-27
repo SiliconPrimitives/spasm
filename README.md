@@ -11,6 +11,7 @@ No ROCm, HIP, LLVM, Vulkan, or external Rust crate dependencies are required at 
 ## Workspace Layout
 
 - `crates/spasm-isa` - RDNA 3.5 (`gfx1150`–`gfx1153`), RDNA4 (`gfx1200`/`gfx1201`), and x86-64 (scalar + AVX2/FMA/F16C + AVX-512F/BW/DQ/VL/VNNI/BF16) encoders/assemblers/disassemblers, macro preprocessor (`.include`, `.macro`, `.for`, `.rfor`, `.if`/`.setstr`, external `-D KEY=VAL` defines), `SPPACK` (`SPPK` v1) LZ4-compressed kernel archive with hierarchical target overlays, flat bytecode format, and machine-code lowering.
+- `crates/spasm-lang` - Compiler for `.spcl` (*SPASM Common Language*): a minimal, explicit-SIMD portable kernel language that lowers directly to readable `.spasm` assembly and bytecode across AMD RDNA GPUs and x86-64 CPUs, with inline `@asm` handovers and `SPPACK` whole-kernel `.spasm` overrides (see `docs/spcl.md`).
 - `crates/spasm-runtime` - Linux `/dev/kfd` GPU topology discovery & PM4/AQL/SDMA runtime, plus host x86-64 W^X JIT loader and zero-dependency multi-core workgroup thread pool (`CpuQueue`), unified semantic memory management (`Device`, `DeviceVisible`, `HostCoherent`, `HostCached`), command-buffer replay, and timeline events.
 - `crates/spasm-capi` - Slim, zero-exposed-struct C11 ABI library (`libspasm.so` and `libspasm.a`) with 100% opaque handles defined in `include/spasm/spasm.h`.
 - `crates/spasm-cli` - Command-line assembler, preprocessor, disassembler, verifier, and `SPPACK` archiver (`spasm`).
@@ -41,7 +42,10 @@ cargo test -p spasm-isa
 ## CLI Usage
 
 ```sh
-# Assemble text source to flat bytecode (.spmb) with optional preprocessor defines
+# Inspect the `.spasm` emitted from a portable `.spcl` kernel
+./target/release/spasm emit kernel.spcl --arch x86_64_avx512 -D HAS_WEIGHT=1
+
+# Assemble `.spasm` or `.spcl` source to flat bytecode (.spmb)
 ./target/release/spasm asm examples/vector_add.spasm -o vector_add.spmb --arch gfx1201 -D TILE_N=64
 
 # Pack a kernel directory tree into an LZ4-compressed SPPACK archive (.sppk)
