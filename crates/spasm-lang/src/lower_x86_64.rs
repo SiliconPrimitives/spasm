@@ -1701,6 +1701,48 @@ impl<'a> X86Lower<'a> {
                 self.line(format!("mov [rbp - {d}], rax"));
                 Ok((Loc::Slot(d), Type::Scalar(ScalarType::U64)))
             }
+            "mul_hi" => {
+                let saved_temp_v = self.temp_v;
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                let (bloc, _) = self.lower_expr(&args[1], Some(ty))?;
+                match ty {
+                    Type::Scalar(ScalarType::U32) => {
+                        let (Loc::Slot(a), Loc::Slot(b)) = (aloc, bloc) else { unreachable!() };
+                        let d = self.alloc_temp_slot();
+                        self.line(format!("mov eax, [rbp - {a}]"));
+                        self.line(format!("mov ecx, [rbp - {b}]"));
+                        self.line("imul rax, rcx");
+                        self.line("shr rax, 32");
+                        self.line(format!("mov [rbp - {d}], eax"));
+                        Ok((Loc::Slot(d), ty))
+                    }
+                    Type::Vec(ScalarType::U32) => {
+                        let (Loc::VReg(av), Loc::VReg(bv)) = (aloc, bloc) else { unreachable!() };
+                        let (ra, rb) = (self.vreg(av), self.vreg(bv));
+                        let mov_int = self.vmov_int();
+                        self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ra}"));
+                        self.line(format!("{mov_int} [rbp - {SLOT_GATHER_VAL}], {rb}"));
+                        let lbl = self.new_label("vmulhi");
+                        let w = self.width();
+                        self.line("xor ecx, ecx");
+                        self.raw(format!("{lbl}:"));
+                        self.line(format!("mov eax, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                        self.line(format!("mov edx, [rbp - {SLOT_GATHER_VAL} + rcx*4]"));
+                        self.line("imul rax, rdx");
+                        self.line("shr rax, 32");
+                        self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                        self.line("inc ecx");
+                        self.line(format!("cmp ecx, {w}"));
+                        self.line(format!("jl {lbl}"));
+                        self.temp_v = saved_temp_v;
+                        let d = self.alloc_temp_v()?;
+                        let rd = self.vreg(d);
+                        self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                        Ok((Loc::VReg(d), ty))
+                    }
+                    _ => unreachable!(),
+                }
+            }
             "byte_offset" => {
                 let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
                 let (Loc::Slot(o), oty) =
@@ -1828,7 +1870,19 @@ impl<'a> X86Lower<'a> {
                 let d = self.alloc_temp_v()?;
                 let rd = self.vreg(d);
                 self.line(format!("mov rax, [rbp - {p}]"));
-                if elem.size_bytes() == 2 {
+                if elem.size_bytes() == 1 {
+                    let w = self.width();
+                    let lbl = self.new_label("bload");
+                    let ext = if elem == ScalarType::I8 { "movsx" } else { "movzx" };
+                    self.line("xor ecx, ecx");
+                    self.raw(format!("{lbl}:"));
+                    self.line(format!("{ext} edx, byte ptr [rax + rcx]"));
+                    self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], edx"));
+                    self.line("inc ecx");
+                    self.line(format!("cmp ecx, {w}"));
+                    self.line(format!("jl {lbl}"));
+                    self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                } else if elem.size_bytes() == 2 {
                     let rh = self.half_vreg(0);
                     let mov16 = if self.is_avx512() { "vmovdqu16" } else { "vmovdqu" };
                     self.line(format!("{mov16} {rh}, [rax]"));
@@ -1839,7 +1893,7 @@ impl<'a> X86Lower<'a> {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("x86-64 vload supports f32/u32/i32/f16/bf16/u16/i16, got '{elem}'"),
+                        format!("x86-64 vload supports 8/16/32-bit element types, got '{elem}'"),
                     ));
                 }
                 Ok((Loc::VReg(d), Type::Vec(elem.value_type())))
@@ -1860,6 +1914,35 @@ impl<'a> X86Lower<'a> {
                 ) || matches!(args[2].kind, ExprKind::IntLit(0));
 
                 self.line(format!("mov rax, [rbp - {p}]"));
+                if elem.size_bytes() == 1 {
+                    self.line(format!("vpbroadcastd {rd}, [rbp - {fb}]"));
+                    self.line(format!("vmovups [rbp - {SLOT_GATHER_VAL}], {rd}"));
+                    if self.is_avx512() {
+                        let Loc::Slot(ms) = mloc else { unreachable!() };
+                        self.line(format!("mov r10d, [rbp - {ms}]"));
+                    } else {
+                        let Loc::VReg(mv) = mloc else { unreachable!() };
+                        let rm = self.vreg(mv);
+                        self.line(format!("vmovmskps r10d, {rm}"));
+                    }
+                    let lbl_loop = self.new_label("bloadm");
+                    let lbl_skip = self.new_label("bloadm_skip");
+                    let ext = if elem == ScalarType::I8 { "movsx" } else { "movzx" };
+                    let w = self.width();
+                    self.line("xor ecx, ecx");
+                    self.raw(format!("{lbl_loop}:"));
+                    self.line("test r10d, 1");
+                    self.line(format!("jz {lbl_skip}"));
+                    self.line(format!("{ext} edx, byte ptr [rax + rcx]"));
+                    self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], edx"));
+                    self.raw(format!("{lbl_skip}:"));
+                    self.line("shr r10d, 1");
+                    self.line("inc ecx");
+                    self.line(format!("cmp ecx, {w}"));
+                    self.line(format!("jl {lbl_loop}"));
+                    self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                    return Ok((Loc::VReg(d), Type::Vec(val_ty)));
+                }
                 if elem.size_bytes() == 2 {
                     if self.is_avx512() {
                         let Loc::Slot(ms) = mloc else { unreachable!() };
@@ -1960,7 +2043,19 @@ impl<'a> X86Lower<'a> {
                     unreachable!()
                 };
                 self.line(format!("mov rax, [rbp - {p}]"));
-                if elem.size_bytes() == 2 {
+                if elem.size_bytes() == 1 {
+                    let rv = self.vreg(vv);
+                    self.line(format!("vmovups [rbp - {SLOT_GATHER_VAL}], {rv}"));
+                    let lbl = self.new_label("bstore");
+                    let w = self.width();
+                    self.line("xor ecx, ecx");
+                    self.raw(format!("{lbl}:"));
+                    self.line(format!("mov edx, [rbp - {SLOT_GATHER_VAL} + rcx*4]"));
+                    self.line("mov [rax + rcx], dl");
+                    self.line("inc ecx");
+                    self.line(format!("cmp ecx, {w}"));
+                    self.line(format!("jl {lbl}"));
+                } else if elem.size_bytes() == 2 {
                     self.emit_narrow_half_x86(0, vv, elem);
                     let rh = self.half_vreg(0);
                     let mov16 = if self.is_avx512() { "vmovdqu16" } else { "vmovdqu" };
@@ -1980,6 +2075,34 @@ impl<'a> X86Lower<'a> {
                     unreachable!()
                 };
                 let (mloc, _) = self.lower_expr(&args[2], Some(Type::Mask))?;
+                if elem.size_bytes() == 1 {
+                    let rv = self.vreg(vv);
+                    self.line(format!("vmovups [rbp - {SLOT_GATHER_VAL}], {rv}"));
+                    self.line(format!("mov rax, [rbp - {p}]"));
+                    if self.is_avx512() {
+                        let Loc::Slot(ms) = mloc else { unreachable!() };
+                        self.line(format!("mov r10d, [rbp - {ms}]"));
+                    } else {
+                        let Loc::VReg(mv) = mloc else { unreachable!() };
+                        let rm = self.vreg(mv);
+                        self.line(format!("vmovmskps r10d, {rm}"));
+                    }
+                    let lbl_loop = self.new_label("bstorem");
+                    let lbl_skip = self.new_label("bstorem_skip");
+                    let w = self.width();
+                    self.line("xor ecx, ecx");
+                    self.raw(format!("{lbl_loop}:"));
+                    self.line("test r10d, 1");
+                    self.line(format!("jz {lbl_skip}"));
+                    self.line(format!("mov edx, [rbp - {SLOT_GATHER_VAL} + rcx*4]"));
+                    self.line("mov [rax + rcx], dl");
+                    self.raw(format!("{lbl_skip}:"));
+                    self.line("shr r10d, 1");
+                    self.line("inc ecx");
+                    self.line(format!("cmp ecx, {w}"));
+                    self.line(format!("jl {lbl_loop}"));
+                    return Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)));
+                }
                 if elem.size_bytes() == 2 {
                     self.emit_narrow_half_x86(0, vv, elem);
                     self.line(format!("mov rax, [rbp - {p}]"));
@@ -2029,11 +2152,11 @@ impl<'a> X86Lower<'a> {
                 let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
                 let Type::Ptr(elem) = pty else { unreachable!() };
                 let val_ty = elem.value_type();
-                if elem.size_bytes() != 4 && elem.size_bytes() != 2 {
+                if elem.size_bytes() > 4 {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("x86-64 vgather_masked requires 32-bit or 16-bit element type, got '{elem}'"),
+                        format!("x86-64 vgather_masked requires 8/16/32-bit element type, got '{elem}'"),
                     ));
                 }
                 let (Loc::VReg(ov), _) =
@@ -2073,6 +2196,14 @@ impl<'a> X86Lower<'a> {
                 self.line(format!("jz {lbl_skip}"));
                 self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
                 match elem {
+                    ScalarType::U8 | ScalarType::Bool => {
+                        self.line("movzx eax, byte ptr [r9 + rdx]");
+                        self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                    }
+                    ScalarType::I8 => {
+                        self.line("movsx eax, byte ptr [r9 + rdx]");
+                        self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                    }
                     ScalarType::F16 => {
                         self.line("movzx eax, word ptr [r9 + rdx]");
                         self.line("vmovd xmm0, eax");
@@ -2108,11 +2239,11 @@ impl<'a> X86Lower<'a> {
             "vscatter_masked" => {
                 let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
                 let Type::Ptr(elem) = pty else { unreachable!() };
-                if elem.size_bytes() != 4 && elem.size_bytes() != 2 {
+                if elem.size_bytes() > 4 {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("x86-64 vscatter_masked requires 32-bit or 16-bit element type, got '{elem}'"),
+                        format!("x86-64 vscatter_masked requires 8/16/32-bit element type, got '{elem}'"),
                     ));
                 }
                 let (Loc::VReg(ov), _) =
@@ -2154,7 +2285,10 @@ impl<'a> X86Lower<'a> {
                 self.line("test r10d, 1");
                 self.line(format!("jz {lbl_skip}"));
                 self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
-                if elem.size_bytes() == 2 {
+                if elem.size_bytes() == 1 {
+                    self.line(format!("mov eax, [rbp - {SLOT_GATHER_VAL} + rcx*4]"));
+                    self.line("mov [r9 + rdx], al");
+                } else if elem.size_bytes() == 2 {
                     self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_VAL} + rcx*2]"));
                     self.line("mov [r9 + rdx], ax");
                 } else {

@@ -39,14 +39,20 @@ Tracks backend lowering optimizations in `crates/spasm-lang` (`lower_rdna.rs` an
    - **Fix:** Maintain an induced 64-bit base pointer incremented by `stride * sizeof(T)` (`s_add_u32` + `s_addc_u32`, 2 SALU ops) or detect `ptr + loop_var` patterns.
 4. **RDNA `s_load_b512` for ≥64-byte kernargs**
    - **Fix:** Add `rem >= 16 && (r % 4 == 0)` arm in kernarg coalescing (1 load instead of 2 `s_load_b256`s for 64B+ kernarg structs like `glu_ext`, `rms_norm_back`).
+5. **RDNA scalar K$ (`s_load_b32` / `s_load_b64`) for read-only uniform `load()`**
+   - **Symptom:** Index lookups shared across many workgroups (e.g., `get_rows_b16` loading `row_src_idx` from `ptr_idx`) emit `global_load_b32` + `s_waitcnt vmcnt(0)` + `v_readfirstlane_b32` instead of `s_load_b32` + `s_waitcnt lgkmcnt(0)` (~11% gap on `GET_ROWS f16 r=2048`: `371 -> 418 us`).
+   - **Fix:** Emit `s_load_b32`/`s_load_b64` + `emit_wait_km()` when no store has been issued in the kernel yet (or via a `readonly` / `sload_global` hint).
+6. **RDNA power-of-2 integer multiply strength reduction & scalar compare-branch fusion**
+   - **Symptom:** `idx * splat(4)` in `vgather_masked`/`vscatter_masked` emits `v_mov_b32 + v_mul_lo_u32` (4-cycle MUL) instead of `v_lshlrev_b32 2` (1-cycle VALU); uniform `if a < b` emits `s_cmp + s_cselect 1,0 + s_cmp_eq 0 + s_cbranch_scc1` (4 SALU) instead of `s_cmp + s_cbranch_scc0` (2 SALU) — adds ~0.6–0.8 µs on short L2-resident kernels like `roll_f32`.
+   - **Fix:** Strength-reduce `mul` by power-of-2 literal to shift; lower `if <cmp>` directly to `s_cmp_*` + `s_cbranch_scc0/1`.
 
 ### Medium / Structural (When Porting Hot Bandwidth/Compute Kernels)
-5. **Wide `global_load_b128` / `global_store_b128` (4× elements/lane) for 16-byte-aligned contiguous loops**
+7. **Wide `global_load_b128` / `global_store_b128` (4× elements/lane) for 16-byte-aligned contiguous loops**
    - Needed to match hand-rolled single-pass register-cached `rms_norm_f32` (4096/8192 floats held in VGPRs) and high-throughput `cpy` / `binop` / `soft_max` fast paths.
    - Could be exposed either via a compiler auto-vectorization pass on `@unroll(4)` contiguous loads or an explicit `vec4<f32>` / `vload4` intrinsic.
-6. **RDNA shared `exec_lo` mask regions**
+8. **RDNA shared `exec_lo` mask regions**
    - When consecutive statements in a straight-line block share the same `mask` SSA variable (`let x = vload_masked(s, m, 0.0); vstore_masked(d, f(x), m);`), emit one `s_and_saveexec_b32` / `s_mov_b32 exec_lo` pair around the region instead of two.
-7. **x86-64 scalar register allocation (avoid stack-slot bounce)**
+9. **x86-64 scalar register allocation (avoid stack-slot bounce)**
    - Currently all x86-64 uniform scalars live in `[rbp - slot]` stack slots; keeping loop counters and base pointers in callee-saved GPRs (`rbx`, `r13`–`r15`) would reduce L1 store-forwarding traffic on tight CPU loops.
-8. **x86-64 `vexp2` / `vtanh` fast-path reuse & constant pool hoisting**
-   - Hoist repeated `vbroadcastss` float constants out of loops into dedicated `zmm`/`ymm` registers when register pressure permits.
+10. **x86-64 `vexp2` / `vtanh` fast-path reuse & constant pool hoisting**
+    - Hoist repeated `vbroadcastss` float constants out of loops into dedicated `zmm`/`ymm` registers when register pressure permits.

@@ -72,6 +72,7 @@ fn is_builtin_fn(name: &str) -> bool {
             | "svstore"
             | "splat"
             | "mul_wide"
+            | "mul_hi"
             | "byte_offset"
             | "is_null"
             | "load"
@@ -1472,6 +1473,22 @@ impl<'a> CheckCtx<'a> {
                     ));
                 }
                 Ok((make_call(vec![a0, a1]), Type::Scalar(ScalarType::U64)))
+            }
+            "mul_hi" => {
+                expect_n(2)?;
+                let (a0, a) = self.check_and_inline_expr(&args[0], None)?;
+                let (a1, b) = self.check_and_inline_expr(&args[1], Some(a))?;
+                match (a, b) {
+                    (Type::Scalar(ScalarType::U32), Type::Scalar(ScalarType::U32))
+                    | (Type::Vec(ScalarType::U32), Type::Vec(ScalarType::U32)) => {
+                        Ok((make_call(vec![a0, a1]), a))
+                    }
+                    _ => Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`mul_hi` expects (u32, u32) or (vec<u32>, vec<u32>), got ({a}, {b})"),
+                    )),
+                }
             }
             "byte_offset" => {
                 expect_n(2)?;

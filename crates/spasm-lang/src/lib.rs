@@ -787,4 +787,31 @@ mod tests {
             assert!(!bc.is_empty());
         }
     }
+
+    #[test]
+    fn u8_i8_and_mul_hi_all_targets() {
+        let src = r#"
+            kernel k(a: ptr<u8>, b: ptr<i8>, out_u: ptr<u8>, out_i: ptr<i8>, n: u32, recip: u32) {
+                let q0 = mul_hi(gid.x, recip);
+                let idx = (gid.x + q0 - q0) * W;
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(n);
+                let qv = mul_hi(i0, splat(recip));
+                let u = vload_masked(a + idx, m, 0 as u8);
+                vstore_masked(out_u + idx, u, m);
+                let s = vgather_masked(b, i0 + (qv - qv), m, 0 as i8);
+                vscatter_masked(out_i, i0, s, m);
+            }
+        "#;
+        for arch in [
+            Arch::Rdna35Gfx1150,
+            Arch::Rdna4Gfx1201,
+            Arch::X86_64Avx512,
+            Arch::X86_64Avx2,
+        ] {
+            let bc = compile_to_bytecode(src, arch, &[])
+                .unwrap_or_else(|e| panic!("failed u8/i8/mul_hi arch={}: {e}", arch.model()));
+            assert!(!bc.is_empty());
+        }
+    }
 }

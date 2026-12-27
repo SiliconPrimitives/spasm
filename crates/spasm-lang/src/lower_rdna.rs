@@ -1843,6 +1843,29 @@ impl<'a> RdnaLower<'a> {
                 ));
                 Ok((Loc::Sgpr64(d), Type::Scalar(ScalarType::U64)))
             }
+            "mul_hi" => {
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                let (bloc, _) = self.lower_expr(&args[1], Some(ty))?;
+                match ty {
+                    Type::Scalar(ScalarType::U32) => {
+                        let d = self.alloc_temp_s32()?;
+                        self.line(format!("s_mul_hi_u32 s{d}, s{}, s{}", aloc.s32(), bloc.s32()));
+                        Ok((Loc::Sgpr32(d), ty))
+                    }
+                    Type::Vec(ScalarType::U32) => {
+                        self.wait_if_pending_v(aloc.v32());
+                        self.wait_if_pending_v(bloc.v32());
+                        let d = match dst_v_hint {
+                            Some(v) => v,
+                            None => self.alloc_temp_v32()?,
+                        };
+                        self.wait_if_pending_v(d);
+                        self.line(format!("v_mul_hi_u32 v{d}, v{}, v{}", aloc.v32(), bloc.v32()));
+                        Ok((Loc::Vgpr32(d), ty))
+                    }
+                    _ => unreachable!(),
+                }
+            }
             "byte_offset" => {
                 let (ploc, pty) = self.lower_expr(&args[0], None)?;
                 let (oloc, oty) = self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U64)))?;
