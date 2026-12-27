@@ -9,8 +9,11 @@
 //! - `.macro NAME [p1[, p2[=default] ...]]` ... `.endm` (with `\param`, `\param()`, `\@`, and `name=val` kwargs)
 //! - `.rept COUNT` ... `.endr`
 //! - `.for VAR, START, END[, STEP]` ... `.endr` (or `.endfor`)
+//! - `.rfor VAR, ctr=SREG, limit=EXPR|SREG[, start=0, step=1, unroll=1, max=EXPR, guard=0]`
+//!   `[.rinit ... .rbody] ... [.rstep ...] [.rfini ...] .endrfor` (runtime / partially-unrolled loop)
 //! - `.irp VAR, item1, item2, ...` ... `.endr`
 //! - Inline integer expression evaluation `$(expr)` (and hex `$(expr:x)` / `$(expr:X)`)
+//! - Automatic `__GFX11__` / `__GFX12__` symbols defined on `.arch gfx11*` / `.arch gfx12*`
 //! - Full source-location tracking (`file:line` + include/macro expansion stack traces)
 
 use crate::asm::{AsmError, SourceLoc};
@@ -72,6 +75,8 @@ struct Preprocessor<'a, F> {
     include_depth: usize,
     macro_depth: usize,
     macro_counter: u64,
+    rfor_counter: u64,
+    arch_gen: Option<u8>,
     out: String,
     line_map: Vec<ExpandedOrigin>,
     warnings: Vec<AsmError>,
@@ -123,6 +128,12 @@ pub(crate) fn needs_preprocessing(source: &str) -> bool {
             || dir.eq_ignore_ascii_case(".endmacro")
             || dir.eq_ignore_ascii_case(".rept")
             || dir.eq_ignore_ascii_case(".for")
+            || dir.eq_ignore_ascii_case(".rfor")
+            || dir.eq_ignore_ascii_case(".rinit")
+            || dir.eq_ignore_ascii_case(".rbody")
+            || dir.eq_ignore_ascii_case(".rstep")
+            || dir.eq_ignore_ascii_case(".rfini")
+            || dir.eq_ignore_ascii_case(".endrfor")
             || dir.eq_ignore_ascii_case(".irp")
             || dir.eq_ignore_ascii_case(".endr")
             || dir.eq_ignore_ascii_case(".endrep")
@@ -206,6 +217,8 @@ where
         include_depth: 0,
         macro_depth: 0,
         macro_counter: 0,
+        rfor_counter: 0,
+        arch_gen: None,
         out: String::with_capacity(source.len()),
         line_map: Vec::with_capacity(lines.len()),
         warnings: Vec::new(),
@@ -1013,6 +1026,26 @@ fn is_loop_close(dir: &str) -> bool {
         || dir.eq_ignore_ascii_case(".endfor")
 }
 
+fn is_sgpr_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 2 || !(b[0] == b's' || b[0] == b'S') {
+        return false;
+    }
+    b[1..].iter().all(|c| c.is_ascii_digit()) && s[1..].parse::<u32>().is_ok_and(|n| n <= 127)
+}
+
+enum RforLimit {
+    Const(i64),
+    Sgpr(String),
+}
+
+struct RforSections {
+    init: Vec<SourceLine>,
+    body: Vec<SourceLine>,
+    step: Vec<SourceLine>,
+    fini: Vec<SourceLine>,
+}
+
 impl<'a, F> Preprocessor<'a, F>
 where
     F: FnMut(&str) -> Result<String, String>,
@@ -1102,6 +1135,110 @@ where
             "loop (.rept/.for/.irp) without matching .endr/.endfor"
         };
         Err(self.make_error(open_src, what))
+    }
+
+    fn s_add_mnemonic(&self) -> &'static str {
+        if self.arch_gen == Some(11) {
+            "s_add_u32"
+        } else {
+            "s_add_co_u32"
+        }
+    }
+
+    fn collect_rfor_sections(
+        &self,
+        lines: &[SourceLine],
+        start_idx: usize,
+        open_src: &SourceLine,
+    ) -> Result<(RforSections, usize), AsmError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Sec {
+            DefaultBody,
+            Init,
+            Body,
+            Step,
+            Fini,
+        }
+        let mut secs = RforSections {
+            init: Vec::new(),
+            body: Vec::new(),
+            step: Vec::new(),
+            fini: Vec::new(),
+        };
+        let mut cur = Sec::DefaultBody;
+        let mut saw_init = false;
+        let mut saw_body = false;
+        let mut saw_step = false;
+        let mut saw_fini = false;
+        let mut depth = 1usize;
+        let mut idx = start_idx;
+
+        while idx < lines.len() {
+            let sl = &lines[idx];
+            let s = strip_comment_respecting_quotes(&sl.text);
+            if s.starts_with('.') {
+                let (dir, _) = split_directive(s);
+                if dir.eq_ignore_ascii_case(".rfor") {
+                    depth += 1;
+                } else if dir.eq_ignore_ascii_case(".endrfor") {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok((secs, idx + 1));
+                    }
+                } else if depth == 1 {
+                    if dir.eq_ignore_ascii_case(".rinit") {
+                        if saw_init || saw_body || saw_step || saw_fini || !secs.body.is_empty() {
+                            return Err(self.make_error(
+                                sl,
+                                ".rinit must appear at the start of .rfor before body/.rstep/.rfini",
+                            ));
+                        }
+                        saw_init = true;
+                        cur = Sec::Init;
+                        idx += 1;
+                        continue;
+                    } else if dir.eq_ignore_ascii_case(".rbody") {
+                        if saw_body || saw_step || saw_fini {
+                            return Err(self.make_error(
+                                sl,
+                                "duplicate or misplaced .rbody inside .rfor",
+                            ));
+                        }
+                        saw_body = true;
+                        cur = Sec::Body;
+                        idx += 1;
+                        continue;
+                    } else if dir.eq_ignore_ascii_case(".rstep") {
+                        if saw_step || saw_fini {
+                            return Err(self.make_error(
+                                sl,
+                                "duplicate or misplaced .rstep inside .rfor",
+                            ));
+                        }
+                        saw_step = true;
+                        cur = Sec::Step;
+                        idx += 1;
+                        continue;
+                    } else if dir.eq_ignore_ascii_case(".rfini") {
+                        if saw_fini {
+                            return Err(self.make_error(sl, "duplicate .rfini inside .rfor"));
+                        }
+                        saw_fini = true;
+                        cur = Sec::Fini;
+                        idx += 1;
+                        continue;
+                    }
+                }
+            }
+            match cur {
+                Sec::DefaultBody | Sec::Body => secs.body.push(sl.clone()),
+                Sec::Init => secs.init.push(sl.clone()),
+                Sec::Step => secs.step.push(sl.clone()),
+                Sec::Fini => secs.fini.push(sl.clone()),
+            }
+            idx += 1;
+        }
+        Err(self.make_error(open_src, ".rfor without matching .endrfor"))
     }
 
     fn process_lines(&mut self, lines: &[SourceLine]) -> Result<(), AsmError> {
@@ -1508,6 +1645,372 @@ where
                     continue;
                 }
 
+                if dir.eq_ignore_ascii_case(".rfor") {
+                    let args = split_args(rest);
+                    if args.len() < 3 {
+                        return Err(self.make_error(
+                            src_line,
+                            ".rfor expects `VAR, ctr=SREG, limit=EXPR|SREG[, start=0, step=1, unroll=1, max=EXPR, guard=0]`",
+                        ));
+                    }
+                    let var = &args[0];
+                    if !is_valid_ident(var) {
+                        return Err(self.make_error(
+                            src_line,
+                            format!("invalid .rfor variable name '{var}'"),
+                        ));
+                    }
+
+                    // Parse remaining args: positional order (ctr, start, limit, step, unroll, max, guard) or kwargs.
+                    let param_names = ["ctr", "start", "limit", "step", "unroll", "max", "guard"];
+                    let mut slots: [Option<String>; 7] = Default::default();
+                    let mut saw_kw = false;
+                    let mut pos = 0usize;
+                    for a in &args[1..] {
+                        if let Some((k, v)) = split_kwarg(a) {
+                            saw_kw = true;
+                            let k_low = k.to_ascii_lowercase();
+                            let pi = param_names
+                                .iter()
+                                .position(|&p| p == k_low)
+                                .ok_or_else(|| {
+                                    self.make_error(
+                                        src_line,
+                                        format!("unknown .rfor argument '{k}' (expected ctr/start/limit/step/unroll/max/guard)"),
+                                    )
+                                })?;
+                            if slots[pi].is_some() {
+                                return Err(self.make_error(
+                                    src_line,
+                                    format!(".rfor received duplicate argument '{k}'"),
+                                ));
+                            }
+                            slots[pi] = Some(v.to_owned());
+                        } else {
+                            if saw_kw {
+                                return Err(self.make_error(
+                                    src_line,
+                                    ".rfor positional argument cannot follow keyword argument",
+                                ));
+                            }
+                            if pos >= param_names.len() {
+                                return Err(self.make_error(src_line, "too many arguments to .rfor"));
+                            }
+                            slots[pos] = Some(a.clone());
+                            pos += 1;
+                        }
+                    }
+
+                    let ctr_raw = slots[0].as_deref().ok_or_else(|| {
+                        self.make_error(src_line, ".rfor missing required `ctr` SGPR")
+                    })?;
+                    let ctr = expand_inline_exprs(ctr_raw, &self.symbols)
+                        .map_err(|e| self.make_error(src_line, e))?;
+                    let ctr = ctr.trim().to_ascii_lowercase();
+                    if !is_sgpr_name(&ctr) {
+                        return Err(self.make_error(
+                            src_line,
+                            format!(".rfor `ctr` must be an SGPR (e.g. s91), got '{ctr}'"),
+                        ));
+                    }
+
+                    let start = match slots[1].as_deref() {
+                        Some(s) => {
+                            let exp = expand_inline_exprs(s, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?;
+                            eval_expr(&exp, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?
+                        }
+                        None => 0,
+                    };
+
+                    let lim_raw = slots[2].as_deref().ok_or_else(|| {
+                        self.make_error(src_line, ".rfor missing required `limit`")
+                    })?;
+                    let lim_exp = expand_inline_exprs(lim_raw, &self.symbols)
+                        .map_err(|e| self.make_error(src_line, e))?;
+                    let lim_trim = lim_exp.trim();
+                    let limit = if is_sgpr_name(lim_trim) {
+                        RforLimit::Sgpr(lim_trim.to_ascii_lowercase())
+                    } else {
+                        RforLimit::Const(
+                            eval_expr(lim_trim, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?,
+                        )
+                    };
+
+                    let step = match slots[3].as_deref() {
+                        Some(s) => {
+                            let exp = expand_inline_exprs(s, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?;
+                            eval_expr(&exp, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?
+                        }
+                        None => 1,
+                    };
+                    if step <= 0 {
+                        return Err(self.make_error(
+                            src_line,
+                            format!(".rfor `step` must be > 0, got {step}"),
+                        ));
+                    }
+
+                    let unroll = match slots[4].as_deref() {
+                        Some(s) => {
+                            let exp = expand_inline_exprs(s, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?;
+                            eval_expr(&exp, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?
+                        }
+                        None => 1,
+                    };
+                    if !(1..=MAX_LOOP_ITERS).contains(&unroll) {
+                        return Err(self.make_error(
+                            src_line,
+                            format!(".rfor `unroll` {unroll} out of range (1..={MAX_LOOP_ITERS})"),
+                        ));
+                    }
+
+                    let max_bound = match slots[5].as_deref() {
+                        Some(s) => {
+                            let exp = expand_inline_exprs(s, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?;
+                            Some(
+                                eval_expr(&exp, &self.symbols)
+                                    .map_err(|e| self.make_error(src_line, e))?,
+                            )
+                        }
+                        None => None,
+                    };
+
+                    let guard = match slots[6].as_deref() {
+                        Some(s) => {
+                            let exp = expand_inline_exprs(s, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?;
+                            eval_expr(&exp, &self.symbols)
+                                .map_err(|e| self.make_error(src_line, e))?
+                                != 0
+                        }
+                        None => false,
+                    };
+
+                    let (secs, next_idx) =
+                        self.collect_rfor_sections(lines, idx + 1, src_line)?;
+
+                    let eff_total: Option<i64> = match (&limit, max_bound) {
+                        (RforLimit::Const(lim), _) => {
+                            if *lim <= start {
+                                Some(0)
+                            } else {
+                                Some((*lim - start + step - 1) / step)
+                            }
+                        }
+                        (RforLimit::Sgpr(_), Some(m)) => {
+                            if m <= start {
+                                Some(0)
+                            } else {
+                                Some((m - start + step - 1) / step)
+                            }
+                        }
+                        (RforLimit::Sgpr(_), None) => None,
+                    };
+
+                    if eff_total == Some(0) {
+                        idx = next_idx;
+                        continue;
+                    }
+
+                    let need_runtime = match eff_total {
+                        Some(tot) => unroll < tot,
+                        None => true,
+                    };
+
+                    let prev = self.symbols.get(var).copied();
+                    let s_add = self.s_add_mnemonic();
+
+                    if !need_runtime {
+                        let tot = eff_total.unwrap();
+                        if tot > MAX_LOOP_ITERS {
+                            return Err(self.make_error(
+                                src_line,
+                                format!(".rfor exceeded {MAX_LOOP_ITERS} unrolled iterations"),
+                            ));
+                        }
+                        match &limit {
+                            RforLimit::Const(_) => {
+                                for u in 0..tot {
+                                    self.symbols.insert(var.clone(), u);
+                                    self.process_lines(&secs.body)?;
+                                }
+                            }
+                            RforLimit::Sgpr(lim_reg) => {
+                                self.rfor_counter += 1;
+                                let id = self.rfor_counter;
+                                let done_lbl = format!("__rfor_{id}_done");
+                                if guard {
+                                    self.emit_line(
+                                        src_line,
+                                        &format!("s_cmp_lt_u32 {start}, {lim_reg}"),
+                                    );
+                                    self.emit_line(
+                                        src_line,
+                                        &format!("s_cbranch_scc0 {done_lbl}"),
+                                    );
+                                }
+                                for u in 0..tot {
+                                    if u > 0 {
+                                        let cur_val = start + u * step;
+                                        self.emit_line(
+                                            src_line,
+                                            &format!("s_cmp_ge_u32 {cur_val}, {lim_reg}"),
+                                        );
+                                        self.emit_line(
+                                            src_line,
+                                            &format!("s_cbranch_scc1 {done_lbl}"),
+                                        );
+                                    }
+                                    self.symbols.insert(var.clone(), u);
+                                    self.process_lines(&secs.body)?;
+                                }
+                                if tot > 1 || guard {
+                                    self.emit_line(src_line, &format!("{done_lbl}:"));
+                                }
+                            }
+                        }
+                    } else {
+                        self.rfor_counter += 1;
+                        let id = self.rfor_counter;
+                        let loop_lbl = format!("__rfor_{id}_loop");
+                        let done_lbl = format!("__rfor_{id}_done");
+                        let exit_lbl = format!("__rfor_{id}_exit");
+
+                        if guard {
+                            if let RforLimit::Sgpr(lim_reg) = &limit {
+                                self.emit_line(
+                                    src_line,
+                                    &format!("s_cmp_lt_u32 {start}, {lim_reg}"),
+                                );
+                                self.emit_line(
+                                    src_line,
+                                    &format!("s_cbranch_scc0 {exit_lbl}"),
+                                );
+                            }
+                        }
+
+                        if !secs.init.is_empty() {
+                            self.process_lines(&secs.init)?;
+                        }
+                        self.emit_line(src_line, &format!("s_mov_b32 {ctr}, {start}"));
+                        self.emit_line(src_line, &format!("{loop_lbl}:"));
+
+                        let lim_str = match &limit {
+                            RforLimit::Const(c) => c.to_string(),
+                            RforLimit::Sgpr(r) => r.clone(),
+                        };
+                        let exact_const = match (&limit, eff_total) {
+                            (RforLimit::Const(_), Some(tot)) => tot % unroll == 0,
+                            _ => false,
+                        };
+
+                        if unroll == 1 || exact_const {
+                            for u in 0..unroll {
+                                self.symbols.insert(var.clone(), u);
+                                self.process_lines(&secs.body)?;
+                            }
+                            match prev {
+                                Some(v) => {
+                                    self.symbols.insert(var.clone(), v);
+                                }
+                                None => {
+                                    self.symbols.remove(var);
+                                }
+                            }
+                            let stride = step * unroll;
+                            self.emit_line(
+                                src_line,
+                                &format!("{s_add} {ctr}, {ctr}, {stride}"),
+                            );
+                            self.emit_line(
+                                src_line,
+                                &format!("s_cmp_lt_u32 {ctr}, {lim_str}"),
+                            );
+                            if secs.step.is_empty() {
+                                self.emit_line(
+                                    src_line,
+                                    &format!("s_cbranch_scc1 {loop_lbl}"),
+                                );
+                            } else {
+                                self.emit_line(
+                                    src_line,
+                                    &format!("s_cbranch_scc0 {done_lbl}"),
+                                );
+                                self.process_lines(&secs.step)?;
+                                self.emit_line(src_line, &format!("s_branch {loop_lbl}"));
+                                self.emit_line(src_line, &format!("{done_lbl}:"));
+                            }
+                        } else {
+                            for u in 0..unroll {
+                                self.symbols.insert(var.clone(), u);
+                                self.process_lines(&secs.body)?;
+                                self.emit_line(
+                                    src_line,
+                                    &format!("{s_add} {ctr}, {ctr}, {step}"),
+                                );
+                                self.emit_line(
+                                    src_line,
+                                    &format!("s_cmp_lt_u32 {ctr}, {lim_str}"),
+                                );
+                                self.emit_line(
+                                    src_line,
+                                    &format!("s_cbranch_scc0 {done_lbl}"),
+                                );
+                            }
+                            match prev {
+                                Some(v) => {
+                                    self.symbols.insert(var.clone(), v);
+                                }
+                                None => {
+                                    self.symbols.remove(var);
+                                }
+                            }
+                            if !secs.step.is_empty() {
+                                self.process_lines(&secs.step)?;
+                            }
+                            self.emit_line(src_line, &format!("s_branch {loop_lbl}"));
+                            self.emit_line(src_line, &format!("{done_lbl}:"));
+                        }
+
+                        if !secs.fini.is_empty() {
+                            self.process_lines(&secs.fini)?;
+                        }
+                        if guard && matches!(limit, RforLimit::Sgpr(_)) {
+                            self.emit_line(src_line, &format!("{exit_lbl}:"));
+                        }
+                    }
+
+                    match prev {
+                        Some(v) => {
+                            self.symbols.insert(var.clone(), v);
+                        }
+                        None => {
+                            self.symbols.remove(var);
+                        }
+                    }
+                    idx = next_idx;
+                    continue;
+                }
+
+                if dir.eq_ignore_ascii_case(".rinit")
+                    || dir.eq_ignore_ascii_case(".rbody")
+                    || dir.eq_ignore_ascii_case(".rstep")
+                    || dir.eq_ignore_ascii_case(".rfini")
+                    || dir.eq_ignore_ascii_case(".endrfor")
+                {
+                    return Err(
+                        self.make_error(src_line, format!("{dir} without matching .rfor"))
+                    );
+                }
+
                 if is_loop_close(dir) {
                     return Err(self.make_error(
                         src_line,
@@ -1520,6 +2023,18 @@ where
                 let expanded = expand_inline_exprs(stripped, &self.symbols)
                     .map_err(|e| self.make_error(src_line, e))?;
                 let final_dir = substitute_bare_symbols_in_directive(&expanded, &self.symbols);
+                if dir.eq_ignore_ascii_case(".arch") {
+                    let arch_tok = final_dir[dir.len()..].trim().to_ascii_lowercase();
+                    if arch_tok.starts_with("gfx11") {
+                        self.arch_gen = Some(11);
+                        self.symbols.insert("__GFX11__".to_owned(), 1);
+                        self.symbols.remove("__GFX12__");
+                    } else if arch_tok.starts_with("gfx12") {
+                        self.arch_gen = Some(12);
+                        self.symbols.insert("__GFX12__".to_owned(), 1);
+                        self.symbols.remove("__GFX11__");
+                    }
+                }
                 self.emit_line(src_line, &final_dir);
                 idx += 1;
                 continue;
@@ -2026,5 +2541,114 @@ lbl_\@:
         let formatted = err.format_with_root("kernels/test.spasm");
         assert!(formatted.contains("inc/bad.inc:4: unknown instruction 'v_nonexistent_op'"));
         assert!(formatted.contains("from kernels/test.spasm:4 (in macro 'BAD_MACRO')"));
+    }
+
+    #[test]
+    fn rfor_rolled_partial_and_full_collapse_gfx11_and_gfx12() {
+        // 1) GFX11 rolled (unroll=1) with dynamic SGPR limit and .rinit/.rstep/.rfini
+        let src_r11 = r#"
+.arch gfx1150
+.ifdef __GFX11__
+    s_nop 1
+.endif
+.rfor u, ctr=s91, start=0, limit=s84, step=32, unroll=1, max=256
+.rinit
+    s_mov_b64 s[86:87], s[6:7]
+.rbody
+    global_load_u16 v40, v6, s[6:7] offset:$(34 * u)
+.rstep
+    s_add_u32 s6, s6, 34
+    s_addc_u32 s7, s7, 0
+.rfini
+    s_mov_b64 s[6:7], s[86:87]
+.endrfor
+    s_endpgm
+"#;
+        let out_r11 = preprocess(src_r11).unwrap();
+        assert!(out_r11.contains("s_nop 1\n"));
+        assert!(out_r11.contains("s_mov_b64 s[86:87], s[6:7]\n"));
+        assert!(out_r11.contains("s_mov_b32 s91, 0\n"));
+        assert!(out_r11.contains("s_add_u32 s91, s91, 32\n"));
+        assert!(out_r11.contains("s_cmp_lt_u32 s91, s84\n"));
+        assert!(out_r11.contains("s_mov_b64 s[6:7], s[86:87]\n"));
+        assert!(!crate::assemble(src_r11, None).unwrap().is_empty());
+
+        // 2) GFX12 partial unroll (unroll=2) with dynamic SGPR limit + guard=1
+        let src_p12 = r#"
+.arch gfx1201
+.ifdef __GFX12__
+    s_nop 2
+.endif
+.rfor u, ctr=s91, limit=s84, step=32, unroll=2, max=256, guard=1
+.rinit
+    s_mov_b64 s[86:87], s[6:7]
+.rbody
+    global_load_u16 v40, v6, s[6:7], offset:$(34 * u) scope:SCOPE_CU
+.rstep
+    s_add_co_u32 s6, s6, 68
+    s_add_co_ci_u32 s7, s7, 0
+.rfini
+    s_mov_b64 s[6:7], s[86:87]
+.endrfor
+    s_endpgm
+"#;
+        let out_p12 = preprocess(src_p12).unwrap();
+        assert!(out_p12.contains("s_nop 2\n"));
+        assert!(out_p12.contains("s_cmp_lt_u32 0, s84\n"));
+        assert!(out_p12.contains("offset:0 scope:SCOPE_CU\n"));
+        assert!(out_p12.contains("offset:34 scope:SCOPE_CU\n"));
+        assert_eq!(out_p12.matches("s_add_co_u32 s91, s91, 32").count(), 2);
+        assert!(!crate::assemble(src_p12, None).unwrap().is_empty());
+
+        // 3) Full compile-time collapse (unroll=8, step=32, max=256): omits init/ctr/step/fini!
+        let src_full = r#"
+.arch gfx1150
+.rfor u, ctr=s91, limit=s84, step=32, unroll=8, max=256
+.rinit
+    s_mov_b64 s[86:87], s[6:7]
+.rbody
+    global_load_u16 v40, v6, s[6:7] offset:$(34 * u)
+.rstep
+    s_add_u32 s6, s6, 272
+.rfini
+    s_mov_b64 s[6:7], s[86:87]
+.endrfor
+    s_endpgm
+"#;
+        let out_full = preprocess(src_full).unwrap();
+        assert!(!out_full.contains("s91"));
+        assert!(!out_full.contains("s[86:87]"));
+        assert!(!out_full.contains("272"));
+        assert!(out_full.contains("offset:238\n"));
+        assert_eq!(out_full.matches("s_cmp_ge_u32").count(), 7);
+        assert!(!crate::assemble(src_full, None).unwrap().is_empty());
+
+        // 4) Constant exact multiple (limit=4, step=1, unroll=2): single stride add, no mid-checks
+        let src_const = r#"
+.arch gfx1150
+.rfor u, ctr=s42, limit=4, step=1, unroll=2
+    v_mov_b32 v$(u), $(u)
+.rstep
+    s_nop 0
+.endrfor
+    s_endpgm
+"#;
+        let out_const = preprocess(src_const).unwrap();
+        assert_eq!(out_const.matches("s_add_u32 s42, s42, 2").count(), 1);
+        assert_eq!(out_const.matches("s_cmp_lt_u32 s42, 4").count(), 1);
+        assert!(!crate::assemble(src_const, None).unwrap().is_empty());
+
+        // 5) Constant non-multiple (limit=5, step=1, unroll=2): per-slot check avoids overshoot
+        let src_nonmult = r#"
+.arch gfx1150
+.rfor u, ctr=s42, limit=5, step=1, unroll=2
+    v_mov_b32 v$(u), $(u)
+.endrfor
+    s_endpgm
+"#;
+        let out_nonmult = preprocess(src_nonmult).unwrap();
+        assert_eq!(out_nonmult.matches("s_add_u32 s42, s42, 1").count(), 2);
+        assert_eq!(out_nonmult.matches("s_cmp_lt_u32 s42, 5").count(), 2);
+        assert!(!crate::assemble(src_nonmult, None).unwrap().is_empty());
     }
 }
