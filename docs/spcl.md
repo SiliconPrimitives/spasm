@@ -110,6 +110,7 @@ fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
 - `shared<T>` parameters alias the caller's `shared` array with zero runtime overhead.
 - Recursive calls and early `return` inside runtime control flow are compile-time errors (`if const { return ...; }` is supported).
 - Shared helper libraries can be pulled in with top-level `include "inc/helpers.spcl";` (automatic include-once deduplication and cycle detection; resolved relative to the current file, `-I` search paths, or inside `SPPACK` archives).
+- Compile-time string constants (`const OP: str = "scale";`) can be overridden via `-D OP=silu` and compared in `if const OP == "silu"` / `!=` (zero runtime cost; string constants cannot be used in runtime expressions).
 
 ---
 
@@ -127,6 +128,7 @@ fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
 | `mul_wide(a, b)` | `(u32, u32) -> u64` | Full 64-bit unsigned product |
 | `p + idx` | `(ptr<T>, int) -> ptr<T>` | Element-scaled pointer offset (`idx * sizeof(T)`) |
 | `byte_offset(p, bytes)` | `(ptr<T>, int) -> ptr<T>` | Raw byte pointer offset (for packed/quantized structs) |
+| `is_null(p)` | `(ptr<T>) -> bool` | Uniform null-pointer check (`p == 0`) for optional bias/mask/add buffers |
 | `load(p)` | `(ptr<T>) -> T` | Uniform scalar load |
 | `store(p, s)` | `(ptr<T>, T)` | Uniform scalar store (guaranteed once-per-workgroup; lane-0 masked on RDNA) |
 | `vload(p)` | `(ptr<T>) -> vec<T>` | Contiguous `W`-lane vector load |
@@ -138,6 +140,7 @@ fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
 | `fma(a, b, c)` | `a * b + c` | Fused multiply-add (`f32` or `vec<f32>`) |
 | `min(a, b)`, `max(a, b)` | `(T, T) -> T` | Scalar or vector min/max |
 | `sqrt(x)`, `rsqrt(x)`, `rcp(x)`, `abs(x)` | `f32` or `vec<f32>` | Square root, reciprocal sqrt, reciprocal, absolute value |
+| `floor(x)`, `ceil(x)`, `trunc(x)` | `f32` or `vec<f32>` | Hardware rounding (`v_floor/ceil/trunc_f32` on RDNA; `vrndscaleps`/`vroundps` on x86-64) |
 | `exp2(x)`, `exp(x)`, `log2(x)`, `tanh(x)`, `sin(x)`, `cos(x)` | `f32` or `vec<f32>` | Transcendental math (hardware VOP1 on RDNA; branchless minimax SIMD on x86-64) |
 | `select(m, a, b)` | `(mask, vec<T>, vec<T>) -> vec<T>` | Per-lane ternary (`m ? a : b`) |
 | `reduce_sum(v)`, `reduce_max(v)`, `reduce_min(v)` | `(vec<f32>) -> f32` | Horizontal cross-lane reduction to uniform `f32` |

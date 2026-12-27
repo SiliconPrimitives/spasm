@@ -51,7 +51,7 @@ pub struct CheckedProgram {
     pub kernel_name: String,
     pub params: Vec<ParamLayout>,
     pub kernarg_size: u32,
-    pub consts: HashMap<String, (ScalarType, ConstVal)>,
+    pub consts: HashMap<String, (ConstType, ConstVal)>,
     pub wg_dims: u8,
     pub num_waves: u32,
     pub shared_bufs: Vec<SharedLayout>,
@@ -73,6 +73,7 @@ fn is_builtin_fn(name: &str) -> bool {
             | "splat"
             | "mul_wide"
             | "byte_offset"
+            | "is_null"
             | "load"
             | "store"
             | "vload"
@@ -94,6 +95,9 @@ fn is_builtin_fn(name: &str) -> bool {
             | "tanh"
             | "sin"
             | "cos"
+            | "floor"
+            | "ceil"
+            | "trunc"
             | "select"
             | "reduce_sum"
             | "reduce_max"
@@ -106,11 +110,14 @@ pub fn check_program(
     target: TargetProps,
     defines: &[(String, String)],
 ) -> Result<CheckedProgram, LangError> {
-    let mut consts: HashMap<String, (ScalarType, ConstVal)> = HashMap::new();
+    let mut consts: HashMap<String, (ConstType, ConstVal)> = HashMap::new();
     // Built-in compile-time constant `W` (lane width)
     consts.insert(
         "W".to_owned(),
-        (ScalarType::U32, ConstVal::Int(target.lane_width as i64)),
+        (
+            ConstType::Scalar(ScalarType::U32),
+            ConstVal::Int(target.lane_width as i64),
+        ),
     );
 
     let def_map: HashMap<&str, &str> = defines
@@ -122,7 +129,7 @@ pub fn check_program(
         let val = if let Some(&raw) = def_map.get(c.name.as_str()) {
             parse_define_val(raw, c.ty, c.span)?
         } else {
-            validate_const_val(c.default_val, c.ty, c.span)?
+            validate_const_val(c.default_val.clone(), c.ty, c.span)?
         };
         consts.insert(c.name.clone(), (c.ty, val));
     }
@@ -193,7 +200,10 @@ pub fn check_program(
     let num_waves = if target.arch.is_cpu() { 1 } else { req_waves };
     consts.insert(
         "NUM_WAVES".to_owned(),
-        (ScalarType::U32, ConstVal::Int(num_waves as i64)),
+        (
+            ConstType::Scalar(ScalarType::U32),
+            ConstVal::Int(num_waves as i64),
+        ),
     );
 
     // Compute C-struct kernarg layout
@@ -262,10 +272,17 @@ pub fn check_program(
     })
 }
 
-fn parse_define_val(raw: &str, ty: ScalarType, sp: Span) -> Result<ConstVal, LangError> {
+fn parse_define_val(raw: &str, ty: ConstType, sp: Span) -> Result<ConstVal, LangError> {
     let s = raw.trim();
     match ty {
-        ScalarType::Bool => match s.to_ascii_lowercase().as_str() {
+        ConstType::Str => {
+            let unquoted = s
+                .strip_prefix('"')
+                .and_then(|r| r.strip_suffix('"'))
+                .unwrap_or(s);
+            Ok(ConstVal::Str(unquoted.to_owned()))
+        }
+        ConstType::Scalar(ScalarType::Bool) => match s.to_ascii_lowercase().as_str() {
             "1" | "true" => Ok(ConstVal::Bool(true)),
             "0" | "false" => Ok(ConstVal::Bool(false)),
             _ => Err(LangError::new(
@@ -274,23 +291,24 @@ fn parse_define_val(raw: &str, ty: ScalarType, sp: Span) -> Result<ConstVal, Lan
                 format!("invalid bool define '{s}' (expected 0/1/true/false)"),
             )),
         },
-        ScalarType::F32 => s
+        ConstType::Scalar(ScalarType::F32) => s
             .parse::<f32>()
             .map(ConstVal::Float)
             .map_err(|_| LangError::new(sp.line, sp.col, format!("invalid f32 define '{s}'"))),
-        _ => s
+        ConstType::Scalar(_) => s
             .parse::<i64>()
             .map(ConstVal::Int)
             .map_err(|_| LangError::new(sp.line, sp.col, format!("invalid int define '{s}'"))),
     }
 }
 
-fn validate_const_val(v: ConstVal, ty: ScalarType, sp: Span) -> Result<ConstVal, LangError> {
-    match (ty, v) {
-        (ScalarType::Bool, ConstVal::Bool(_)) => Ok(v),
-        (ScalarType::F32, ConstVal::Float(_)) => Ok(v),
-        (ScalarType::F32, ConstVal::Int(i)) => Ok(ConstVal::Float(i as f32)),
-        (t, ConstVal::Int(_)) if t.is_int() => Ok(v),
+fn validate_const_val(v: ConstVal, ty: ConstType, sp: Span) -> Result<ConstVal, LangError> {
+    match (ty, &v) {
+        (ConstType::Str, ConstVal::Str(_)) => Ok(v),
+        (ConstType::Scalar(ScalarType::Bool), ConstVal::Bool(_)) => Ok(v),
+        (ConstType::Scalar(ScalarType::F32), ConstVal::Float(_)) => Ok(v),
+        (ConstType::Scalar(ScalarType::F32), ConstVal::Int(i)) => Ok(ConstVal::Float(*i as f32)),
+        (ConstType::Scalar(t), ConstVal::Int(_)) if t.is_int() => Ok(v),
         _ => Err(LangError::new(
             sp.line,
             sp.col,
@@ -300,7 +318,7 @@ fn validate_const_val(v: ConstVal, ty: ScalarType, sp: Span) -> Result<ConstVal,
 }
 
 struct CheckCtx<'a> {
-    consts: &'a HashMap<String, (ScalarType, ConstVal)>,
+    consts: &'a HashMap<String, (ConstType, ConstVal)>,
     fns: &'a HashMap<String, &'a FnDecl>,
     inline_stack: Vec<String>,
     inline_counter: u32,
@@ -317,7 +335,7 @@ struct CheckCtx<'a> {
 }
 
 fn eval_const_int_map(
-    consts: &HashMap<String, (ScalarType, ConstVal)>,
+    consts: &HashMap<String, (ConstType, ConstVal)>,
     e: &Expr,
 ) -> Result<i64, LangError> {
     match &e.kind {
@@ -455,6 +473,33 @@ impl<'a> CheckCtx<'a> {
         }
     }
 
+    fn is_const_str_expr(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::StrLit(_) => true,
+            ExprKind::Ident(n) => matches!(self.consts.get(n), Some((ConstType::Str, _))),
+            _ => false,
+        }
+    }
+
+    fn eval_const_str<'b>(&'b self, e: &'b Expr) -> Result<&'b str, LangError> {
+        match &e.kind {
+            ExprKind::StrLit(s) => Ok(s.as_str()),
+            ExprKind::Ident(n) => match self.consts.get(n) {
+                Some((_, ConstVal::Str(s))) => Ok(s.as_str()),
+                _ => Err(LangError::new(
+                    e.span.line,
+                    e.span.col,
+                    format!("'{n}' is not a compile-time `str` constant"),
+                )),
+            },
+            _ => Err(LangError::new(
+                e.span.line,
+                e.span.col,
+                "expected compile-time string expression",
+            )),
+        }
+    }
+
     fn eval_const_bool(&self, e: &Expr) -> Result<bool, LangError> {
         match &e.kind {
             ExprKind::BoolLit(b) => Ok(*b),
@@ -474,6 +519,11 @@ impl<'a> CheckCtx<'a> {
             ExprKind::Binary { op, lhs, rhs } => match op {
                 BinOp::LogAnd => Ok(self.eval_const_bool(lhs)? && self.eval_const_bool(rhs)?),
                 BinOp::LogOr => Ok(self.eval_const_bool(lhs)? || self.eval_const_bool(rhs)?),
+                BinOp::Eq | BinOp::Ne if self.is_const_str_expr(lhs) || self.is_const_str_expr(rhs) => {
+                    let a = self.eval_const_str(lhs)?;
+                    let b = self.eval_const_str(rhs)?;
+                    Ok(if *op == BinOp::Eq { a == b } else { a != b })
+                }
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     let a = self.eval_const_int(lhs)?;
                     let b = self.eval_const_int(rhs)?;
@@ -1004,12 +1054,24 @@ impl<'a> CheckCtx<'a> {
             }
             ExprKind::FloatLit(_) => Ok((e.clone(), Type::Scalar(ScalarType::F32))),
             ExprKind::BoolLit(_) => Ok((e.clone(), Type::Scalar(ScalarType::Bool))),
+            ExprKind::StrLit(_) => Err(LangError::new(
+                sp.line,
+                sp.col,
+                "string literals can only be used in `const` declarations and `if const` conditions",
+            )),
             ExprKind::Ident(name) => {
                 if let Some((ty, _)) = self.lookup_var(name) {
                     return Ok((e.clone(), ty));
                 }
-                if let Some(&(cty, _)) = self.consts.get(name) {
-                    return Ok((e.clone(), Type::Scalar(cty)));
+                if let Some((cty, _)) = self.consts.get(name) {
+                    return match cty {
+                        ConstType::Scalar(s) => Ok((e.clone(), Type::Scalar(*s))),
+                        ConstType::Str => Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("`str` constant '{name}' can only be used in `if const` conditions"),
+                        )),
+                    };
                 }
                 Err(LangError::new(
                     sp.line,
@@ -1432,6 +1494,18 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok((make_call(vec![a0, a1]), Type::Ptr(elem)))
             }
+            "is_null" => {
+                expect_n(1)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
+                if !p.is_ptr() {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`is_null` expects `ptr<T>`, got '{p}'"),
+                    ));
+                }
+                Ok((make_call(vec![a0]), Type::Scalar(ScalarType::Bool)))
+            }
             "load" => {
                 expect_n(1)?;
                 let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
@@ -1677,7 +1751,8 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok((make_call(vec![a0, a1]), a))
             }
-            "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos" => {
+            "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos"
+            | "floor" | "ceil" | "trunc" => {
                 expect_n(1)?;
                 let (a0, a) = self.check_and_inline_expr(&args[0], None)?;
                 if !matches!(a, Type::Scalar(ScalarType::F32) | Type::Vec(ScalarType::F32)) {

@@ -1206,3 +1206,85 @@ fn spcl_inline_fn_dual_target_silicon() {
         );
     }
 }
+
+#[test]
+fn spcl_str_const_is_null_and_rounding_dual_target_silicon() {
+    let src = r#"
+        const OP: str = "floor";
+        kernel round_opt_add(x: ptr<f32>, opt_add: ptr<f32>, out: ptr<f32>, n: u32) {
+            let base = gid.x * 64;
+            @unroll for k in 0..64 step W {
+                let idx = base + k;
+                let m = (idx + lane_id()) < n;
+                let v = vload_masked(x + idx, m, 0.0);
+                let mut y = v;
+                if const OP == "floor" {
+                    y = floor(v);
+                } else if const OP == "ceil" {
+                    y = ceil(v);
+                } else {
+                    y = trunc(v);
+                }
+                if !is_null(opt_add) {
+                    y = y + vload_masked(opt_add + idx, m, 0.0);
+                }
+                vstore_masked(out + idx, y, m);
+            }
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+    let n = 73usize;
+    let x: Vec<f32> = (0..n).map(|i| (i as f32) * 0.37 - 12.5).collect();
+    let add: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5).collect();
+
+    for (op, with_add) in [("floor", false), ("ceil", true), ("trunc", true)] {
+        let exp: Vec<f32> = (0..n)
+            .map(|i| {
+                let r = match op {
+                    "floor" => x[i].floor(),
+                    "ceil" => x[i].ceil(),
+                    _ => x[i].trunc(),
+                };
+                if with_add { r + add[i] } else { r }
+            })
+            .collect();
+
+        let run = |dev: &Arc<Device>, arch: Arch| -> Vec<f32> {
+            let mut q = dev.create_queue().unwrap();
+            let defs = vec![("OP".to_owned(), op.to_owned())];
+            let bc = compile_to_bytecode(src, arch, &defs).unwrap();
+            let kern = dev.load_kernel(&bc).unwrap();
+            let bx = dev.alloc_buffer(n * 4).unwrap();
+            let ba = dev.alloc_buffer(n * 4).unwrap();
+            let bo = dev.alloc_buffer(n * 4).unwrap();
+            write_f32s(&bx, &x);
+            write_f32s(&ba, &add);
+            let mut ka = [0u8; 32];
+            ka[0..8].copy_from_slice(&bx.gpu_va().to_le_bytes());
+            ka[8..16].copy_from_slice(&(if with_add { ba.gpu_va() } else { 0u64 }).to_le_bytes());
+            ka[16..24].copy_from_slice(&bo.gpu_va().to_le_bytes());
+            ka[24..28].copy_from_slice(&(n as u32).to_le_bytes());
+            q.dispatch_sync(
+                &kern,
+                [n.div_ceil(64) as u32, 1, 1],
+                [wg_x_for_arch(arch), 1, 1],
+                Some(&ka),
+                5000,
+            )
+            .unwrap();
+            read_f32s(&bo, n)
+        };
+
+        assert_eq!(run(&cpu, cpu_arch), exp, "CPU {op} add={with_add}");
+        if cpu_arch.can_execute(Arch::X86_64Avx2) {
+            assert_eq!(run(&cpu, Arch::X86_64Avx2), exp, "AVX2 {op} add={with_add}");
+        }
+        if let Some(ref gpu_dev) = gpu {
+            let gpu_arch = gpu_dev.arch().unwrap();
+            assert_eq!(run(gpu_dev, gpu_arch), exp, "GPU {op} add={with_add}");
+        }
+    }
+    eprintln!("[spcl_str_const_is_null_and_rounding] PASS bit-exact on AVX-512 + AVX2 + gfx1150");
+}

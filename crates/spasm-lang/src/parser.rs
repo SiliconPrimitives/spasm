@@ -144,7 +144,7 @@ impl Parser {
         let sp = self.bump().span; // const
         let (name, _) = self.expect_ident()?;
         self.expect(&TokKind::Colon, "':'")?;
-        let ty = self.parse_scalar_type()?;
+        let ty = self.parse_const_type()?;
         self.expect(&TokKind::Eq, "'='")?;
         let default_val = self.parse_const_val()?;
         self.expect(&TokKind::Semi, "';'")?;
@@ -154,6 +154,14 @@ impl Parser {
             default_val,
             span: sp,
         })
+    }
+
+    fn parse_const_type(&mut self) -> Result<ConstType, LangError> {
+        if matches!(&self.cur().kind, TokKind::Ident(s) if s == "str") {
+            self.bump();
+            return Ok(ConstType::Str);
+        }
+        Ok(ConstType::Scalar(self.parse_scalar_type()?))
     }
 
     fn parse_const_val(&mut self) -> Result<ConstVal, LangError> {
@@ -179,6 +187,10 @@ impl Parser {
             TokKind::KwFalse if !neg => {
                 self.bump();
                 Ok(ConstVal::Bool(false))
+            }
+            TokKind::Str(s) if !neg => {
+                self.bump();
+                Ok(ConstVal::Str(s))
             }
             _ => Err(self.err("expected constant literal")),
         }
@@ -730,6 +742,13 @@ impl Parser {
                 self.bump();
                 Ok(Expr {
                     kind: ExprKind::BoolLit(false),
+                    span: sp,
+                })
+            }
+            TokKind::Str(s) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::StrLit(s),
                     span: sp,
                 })
             }

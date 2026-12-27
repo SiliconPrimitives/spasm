@@ -726,4 +726,40 @@ mod tests {
         .unwrap_err();
         assert!(cyc_err.message.contains("cyclic"), "got: {}", cyc_err.message);
     }
+
+    #[test]
+    fn str_const_is_null_and_rounding_all_targets() {
+        let src = r#"
+            const OP: str = "floor";
+            kernel k(x: ptr<f32>, opt_add: ptr<f32>, out: ptr<f32>, n: u32) {
+                let m = lane_id() < n;
+                let v = vload_masked(x, m, 0.0);
+                let mut y = v;
+                if const OP == "floor" {
+                    y = floor(v);
+                } else if const OP == "ceil" {
+                    y = ceil(v);
+                } else {
+                    y = trunc(v);
+                }
+                if !is_null(opt_add) {
+                    y = y + vload_masked(opt_add, m, 0.0);
+                }
+                vstore_masked(out, y, m);
+            }
+        "#;
+        for op in ["floor", "ceil", "trunc"] {
+            let defs = vec![("OP".to_owned(), op.to_owned())];
+            for arch in [
+                Arch::Rdna35Gfx1150,
+                Arch::Rdna4Gfx1201,
+                Arch::X86_64Avx512,
+                Arch::X86_64Avx2,
+            ] {
+                let bc = compile_to_bytecode(src, arch, &defs)
+                    .unwrap_or_else(|e| panic!("failed op={op} arch={}: {e}", arch.model()));
+                assert!(!bc.is_empty());
+            }
+        }
+    }
 }

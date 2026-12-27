@@ -1184,6 +1184,23 @@ fn encode_vec_inst(
                 decs[0].k_mask, decs[0].zeroing, false, None, false,
             );
         }
+        "vroundps" | "vrndscaleps" => {
+            // VEX.66.0F3A.WIG 08 /r ib (vroundps) / EVEX.66.0F3A.W0 08 /r ib (vrndscaleps)
+            expect_arity(mnem, ops, 3)?;
+            let (Operand::Vec(d), Operand::Imm(imm)) = (ops[0], ops[2]) else {
+                return Err(format!("'{mnem}' expects (vec, vec/mem, imm8)"));
+            };
+            let rm = match ops[1] {
+                Operand::Vec(s) => Rm::Reg(s.idx),
+                Operand::Mem(m) => Rm::Mem(m),
+                _ => return Err(format!("invalid source for '{mnem}'")),
+            };
+            return emit_simd(
+                enc, 3, 1, d.width, 0, 0, 0x08, d.idx, 0, rm,
+                decs[0].k_mask, decs[0].zeroing, false, Some(imm as u8),
+                mnem == "vrndscaleps",
+            );
+        }
         "vcvtps2ph" => {
             expect_arity(mnem, ops, 3)?;
             let (Operand::Vec(s), Operand::Imm(imm)) = (ops[1], ops[2]) else {

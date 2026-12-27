@@ -7,6 +7,7 @@ pub enum TokKind {
     Ident(String),
     Int(i64),
     Float(f32),
+    Str(String),
     RawBlock(String),
     // Keywords
     KwKernel,
@@ -267,6 +268,40 @@ impl<'a> Lexer<'a> {
                 _ => TokKind::Ident(word.to_owned()),
             };
             return Ok(Token { kind, span });
+        }
+
+        // String literal `"..."` (used in `const OP: str = "...";` and `if const OP == "..."`)
+        if b == b'"' {
+            self.bump();
+            let mut s = String::new();
+            while let Some(c) = self.peek() {
+                if c == b'"' {
+                    self.bump();
+                    return Ok(Token {
+                        kind: TokKind::Str(s),
+                        span,
+                    });
+                }
+                if c == b'\\' {
+                    self.bump();
+                    let Some(esc) = self.bump() else {
+                        return Err((span, "unterminated string literal".into()));
+                    };
+                    match esc {
+                        b'"' => s.push('"'),
+                        b'\\' => s.push('\\'),
+                        b'n' => s.push('\n'),
+                        b't' => s.push('\t'),
+                        other => s.push(other as char),
+                    }
+                } else if c == b'\n' {
+                    return Err((span, "unterminated string literal".into()));
+                } else {
+                    self.bump();
+                    s.push(c as char);
+                }
+            }
+            return Err((span, "unterminated string literal".into()));
         }
 
         // Numbers (decimal, hex, float)

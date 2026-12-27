@@ -327,7 +327,9 @@ impl<'a> RdnaLower<'a> {
             ExprKind::IntLit(v) if (-16..=64).contains(v) => Some(v.to_string()),
             ExprKind::FloatLit(f) => rdna_inline_f32_lit(*f).map(str::to_owned),
             ExprKind::Ident(n) => match self.prog.consts.get(n) {
-                Some((ty, ConstVal::Int(v))) if !ty.is_64bit() && (-16..=64).contains(v) => {
+                Some((ConstType::Scalar(ty), ConstVal::Int(v)))
+                    if !ty.is_64bit() && (-16..=64).contains(v) =>
+                {
                     Some(v.to_string())
                 }
                 Some((_, ConstVal::Float(f))) => rdna_inline_f32_lit(*f).map(str::to_owned),
@@ -342,7 +344,7 @@ impl<'a> RdnaLower<'a> {
         let v = match &e.kind {
             ExprKind::IntLit(v) => *v,
             ExprKind::Ident(n) => match self.prog.consts.get(n) {
-                Some((ty, ConstVal::Int(v))) if !ty.is_64bit() => *v,
+                Some((ConstType::Scalar(ty), ConstVal::Int(v))) if !ty.is_64bit() => *v,
                 _ => return None,
             },
             _ => return None,
@@ -431,6 +433,9 @@ impl<'a> RdnaLower<'a> {
                 self.line(format!("v_mul_f32 v1, 0x3e22f983, v{v_src}"));
                 self.line(format!("v_cos_f32 v{v_dst}, v1"));
             }
+            "floor" => self.line(format!("v_floor_f32 v{v_dst}, v{v_src}")),
+            "ceil" => self.line(format!("v_ceil_f32 v{v_dst}, v{v_src}")),
+            "trunc" => self.line(format!("v_trunc_f32 v{v_dst}, v{v_src}")),
             _ => unreachable!(),
         }
     }
@@ -869,6 +874,7 @@ impl<'a> RdnaLower<'a> {
                             ConstVal::Int(i) => i.to_string(),
                             ConstVal::Float(f) => format!("0x{:08x}", f.to_bits()),
                             ConstVal::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
+                            ConstVal::Str(s) => s.clone(),
                         };
                         subs.entry(k.clone()).or_insert(val_s);
                     }
@@ -963,13 +969,16 @@ impl<'a> RdnaLower<'a> {
                 self.line(format!("s_mov_b32 s{r}, {}", if *b { 1 } else { 0 }));
                 Ok((Loc::Sgpr32(r), Type::Scalar(ScalarType::Bool)))
             }
+            ExprKind::StrLit(_) => unreachable!("string literals are compile-time only"),
             ExprKind::Ident(name) => {
                 if let Some(pair) = self.lookup(name) {
                     return Ok(pair);
                 }
-                if let Some(&(cty, cv)) = self.prog.consts.get(name) {
+                if let Some((ConstType::Scalar(cty), cv)) = self.prog.consts.get(name) {
+                    let cty = *cty;
                     return match cv {
                         ConstVal::Int(v) => {
+                            let v = *v;
                             if cty.is_64bit() {
                                 let r = self.alloc_temp_s64()?;
                                 self.line(format!("s_mov_b32 s{r}, 0x{:x}", (v as u64) as u32));
@@ -992,9 +1001,10 @@ impl<'a> RdnaLower<'a> {
                         }
                         ConstVal::Bool(b) => {
                             let r = self.alloc_temp_s32()?;
-                            self.line(format!("s_mov_b32 s{r}, {}", if b { 1 } else { 0 }));
+                            self.line(format!("s_mov_b32 s{r}, {}", if *b { 1 } else { 0 }));
                             Ok((Loc::Sgpr32(r), Type::Scalar(ScalarType::Bool)))
                         }
+                        ConstVal::Str(_) => unreachable!(),
                     };
                 }
                 Err(LangError::new(
@@ -1796,7 +1806,10 @@ impl<'a> RdnaLower<'a> {
                     let st = match &args[0].kind {
                         ExprKind::FloatLit(_) => ScalarType::F32,
                         ExprKind::IntLit(_) => ScalarType::U32,
-                        ExprKind::Ident(n) => self.prog.consts[n].0,
+                        ExprKind::Ident(n) => match self.prog.consts[n].0 {
+                            ConstType::Scalar(s) => s,
+                            ConstType::Str => unreachable!(),
+                        },
                         _ => unreachable!(),
                     };
                     let d = match dst_v_hint {
@@ -1836,6 +1849,15 @@ impl<'a> RdnaLower<'a> {
                 let Type::Scalar(ost) = oty else { unreachable!() };
                 let d = self.emit_ptr_add_bytes(ploc.s64(), oloc, ost)?;
                 Ok((Loc::Sgpr64(d), pty))
+            }
+            "is_null" => {
+                let (ploc, _) = self.lower_expr(&args[0], None)?;
+                let p = ploc.s64();
+                let d = self.alloc_temp_s32()?;
+                self.line(format!("s_or_b32 s2, s{p}, s{}", p + 1));
+                self.line("s_cmp_eq_u32 s2, 0");
+                self.line(format!("s_cselect_b32 s{d}, 1, 0"));
+                Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::Bool)))
             }
             "load" => {
                 self.wait_vstores_for_ptr(&args[0]);
@@ -2164,7 +2186,8 @@ impl<'a> RdnaLower<'a> {
                     _ => unreachable!(),
                 }
             }
-            "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos" => {
+            "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos"
+            | "floor" | "ceil" | "trunc" => {
                 // Fold `exp(-x)` into a single `v_mul_f32 v1, 0xbfb8aa3b, v_x; v_exp_f32`!
                 if name == "exp" {
                     if let ExprKind::Unary {

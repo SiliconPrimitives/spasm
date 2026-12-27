@@ -356,6 +356,19 @@ impl<'a> X86Lower<'a> {
                 }
                 self.line(format!("vmulps {rd}, {rd}, {r0}"));
             }
+            "floor" | "ceil" | "trunc" => {
+                let imm = match name {
+                    "floor" => 0x09,
+                    "ceil" => 0x0A,
+                    _ => 0x0B,
+                };
+                let op = if self.is_avx512() {
+                    "vrndscaleps"
+                } else {
+                    "vroundps"
+                };
+                self.line(format!("{op} {rd}, {ra}, {imm}"));
+            }
             _ => unreachable!(),
         }
     }
@@ -881,6 +894,7 @@ impl<'a> X86Lower<'a> {
                 ConstVal::Int(i) => i.to_string(),
                 ConstVal::Float(f) => format!("0x{:08x}", f.to_bits()),
                 ConstVal::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
+                ConstVal::Str(s) => s.clone(),
             };
             subs.entry(k.clone()).or_insert(val_s);
         }
@@ -942,6 +956,7 @@ impl<'a> X86Lower<'a> {
                 self.line(format!("mov dword ptr [rbp - {slot}], {}", if *b { 1 } else { 0 }));
                 Ok((Loc::Slot(slot), Type::Scalar(ScalarType::Bool)))
             }
+            ExprKind::StrLit(_) => unreachable!("string literals are compile-time only"),
             ExprKind::Ident(name) => {
                 if let Some((loc, ty)) = self.lookup(name) {
                     if let Loc::VSlot(slot) = loc {
@@ -952,15 +967,16 @@ impl<'a> X86Lower<'a> {
                     }
                     return Ok((loc, ty));
                 }
-                if let Some(&(cty, cv)) = self.prog.consts.get(name) {
+                if let Some((ConstType::Scalar(cty), cv)) = self.prog.consts.get(name) {
+                    let cty = *cty;
                     let slot = self.alloc_temp_slot();
                     match cv {
                         ConstVal::Int(v) if cty.is_64bit() => {
-                            self.line(format!("mov rax, 0x{:x}", v as u64));
+                            self.line(format!("mov rax, 0x{:x}", *v as u64));
                             self.line(format!("mov [rbp - {slot}], rax"));
                         }
                         ConstVal::Int(v) => {
-                            self.line(format!("mov eax, 0x{:x}", v as u32));
+                            self.line(format!("mov eax, 0x{:x}", *v as u32));
                             self.line(format!("mov [rbp - {slot}], eax"));
                         }
                         ConstVal::Float(f) => {
@@ -968,8 +984,12 @@ impl<'a> X86Lower<'a> {
                             self.line(format!("mov [rbp - {slot}], eax"));
                         }
                         ConstVal::Bool(b) => {
-                            self.line(format!("mov dword ptr [rbp - {slot}], {}", if b { 1 } else { 0 }));
+                            self.line(format!(
+                                "mov dword ptr [rbp - {slot}], {}",
+                                if *b { 1 } else { 0 }
+                            ));
                         }
+                        ConstVal::Str(_) => unreachable!(),
                     }
                     return Ok((Loc::Slot(slot), Type::Scalar(cty)));
                 }
@@ -1683,6 +1703,16 @@ impl<'a> X86Lower<'a> {
                 self.line(format!("mov [rbp - {d}], rax"));
                 Ok((Loc::Slot(d), pty))
             }
+            "is_null" => {
+                let (Loc::Slot(p), _) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let d = self.alloc_temp_slot();
+                self.line(format!("mov rax, [rbp - {p}]"));
+                self.line("test rax, rax");
+                self.line("sete al");
+                self.line("movzx eax, al");
+                self.line(format!("mov [rbp - {d}], eax"));
+                Ok((Loc::Slot(d), Type::Scalar(ScalarType::Bool)))
+            }
             "load" => {
                 let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
                 let Type::Ptr(elem) = pty else { unreachable!() };
@@ -2192,7 +2222,8 @@ impl<'a> X86Lower<'a> {
                     _ => unreachable!(),
                 }
             }
-            "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos" => {
+            "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos"
+            | "floor" | "ceil" | "trunc" => {
                 let saved_temp_v = self.temp_v;
                 let (aloc, ty) = self.lower_expr(&args[0], None)?;
                 match ty {

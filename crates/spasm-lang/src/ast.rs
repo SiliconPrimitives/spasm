@@ -141,19 +141,35 @@ pub struct Program {
     pub kernel: KernelDecl,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstType {
+    Scalar(ScalarType),
+    Str,
+}
+
+impl fmt::Display for ConstType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Scalar(s) => write!(f, "{s}"),
+            Self::Str => f.write_str("str"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConstDecl {
     pub name: String,
-    pub ty: ScalarType,
+    pub ty: ConstType,
     pub default_val: ConstVal,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ConstVal {
     Int(i64),
     Float(f32),
     Bool(bool),
+    Str(String),
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +299,7 @@ pub enum ExprKind {
     IntLit(i64),
     FloatLit(f32),
     BoolLit(bool),
+    StrLit(String),
     Ident(String),
     Field {
         base: String,
