@@ -1,8 +1,10 @@
 //! Macro assembler preprocessor for `spasm` assembly sources.
 //!
 //! Supports:
-//! - `.equ NAME, EXPR` / `.set NAME, EXPR` / `.undef NAME` (usable in `$(expr)` and bare immediates/offsets)
-//! - `.include "path"` (include-relative with fallback to root resolver) and `.once`
+//! - `.equ NAME, EXPR` / `.set NAME, EXPR` / `.setstr NAME, VALUE` / `.undef NAME`
+//! - `.vreserve START[, COUNT]` / `.valloc NAME, COUNT[, align=1, min=0]` / `.vfree NAME` / `.vreset`
+//! - `.sreserve START[, COUNT]` / `.salloc NAME, COUNT[, align=auto, min=0]` / `.sfree NAME` / `.sreset`
+//! - `.include "path"` (supports `$(STR)` interpolation, include-relative with fallback) and `.once`
 //! - `.if EXPR` / `.ifdef NAME` / `.ifndef NAME` / `.ifeqs A, B` / `.ifnes A, B`
 //!   `.elif` (or `.elseif`) / `.elifdef` / `.elifndef` / `.elifeqs` / `.elifnes` / `.else` / `.endif`
 //! - `.error "msg"` / `.warning "msg"`
@@ -65,10 +67,20 @@ struct CondFrame {
     saw_else: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegKind {
+    Vgpr,
+    Sgpr,
+}
+
 struct Preprocessor<'a, F> {
     symbols: HashMap<String, i64>,
+    str_symbols: HashMap<String, String>,
     macros: HashMap<String, MacroDef>,
     once_files: HashSet<String>,
+    vgpr_used: [bool; 256],
+    sgpr_used: [bool; 106],
+    reg_allocs: HashMap<String, (RegKind, usize, usize)>,
     resolver: &'a mut F,
     cur_file: Option<String>,
     call_stack: Vec<SourceLoc>,
@@ -140,7 +152,16 @@ pub(crate) fn needs_preprocessing(source: &str) -> bool {
             || dir.eq_ignore_ascii_case(".endfor")
             || dir.eq_ignore_ascii_case(".equ")
             || dir.eq_ignore_ascii_case(".set")
+            || dir.eq_ignore_ascii_case(".setstr")
             || dir.eq_ignore_ascii_case(".undef")
+            || dir.eq_ignore_ascii_case(".vreserve")
+            || dir.eq_ignore_ascii_case(".sreserve")
+            || dir.eq_ignore_ascii_case(".valloc")
+            || dir.eq_ignore_ascii_case(".salloc")
+            || dir.eq_ignore_ascii_case(".vfree")
+            || dir.eq_ignore_ascii_case(".sfree")
+            || dir.eq_ignore_ascii_case(".vreset")
+            || dir.eq_ignore_ascii_case(".sreset")
             || is_if_open(dir)
             || is_elif_dir(dir)
             || dir.eq_ignore_ascii_case(".else")
@@ -209,8 +230,12 @@ where
         .collect();
     let mut pp = Preprocessor {
         symbols: HashMap::new(),
+        str_symbols: HashMap::new(),
         macros: HashMap::new(),
         once_files: HashSet::new(),
+        vgpr_used: [false; 256],
+        sgpr_used: [false; 106],
+        reg_allocs: HashMap::new(),
         resolver,
         cur_file: None,
         call_stack: Vec::new(),
@@ -939,8 +964,12 @@ fn eval_expr(s: &str, syms: &HashMap<String, i64>) -> Result<i64, String> {
     ExprParser::new(s, syms).parse_all()
 }
 
-/// Expand all `$(expr)` and `$(expr:x)` / `$(expr:X)` occurrences in `line`.
-fn expand_inline_exprs(line: &str, syms: &HashMap<String, i64>) -> Result<String, String> {
+/// Expand all `$(expr)`, `$(expr:x)` / `$(expr:X)`, and `$(STR_SYM)` occurrences in `line`.
+fn expand_inline_exprs(
+    line: &str,
+    syms: &HashMap<String, i64>,
+    str_syms: &HashMap<String, String>,
+) -> Result<String, String> {
     if !line.contains("$(") {
         return Ok(line.to_owned());
     }
@@ -966,6 +995,12 @@ fn expand_inline_exprs(line: &str, syms: &HashMap<String, i64>) -> Result<String
                 return Err("unclosed '$(' in expression".to_string());
             }
             let inner = &line[expr_start..j];
+            let inner_trim = inner.trim();
+            if let Some(sval) = str_syms.get(inner_trim) {
+                out.push_str(sval);
+                i = j + 1;
+                continue;
+            }
             // Optional `:x` / `:X` format suffix when not part of ternary `? :`.
             let (expr_str, fmt_mode) = if !inner.contains('?') {
                 if let Some(base) = inner.strip_suffix(":x") {
@@ -994,7 +1029,11 @@ fn expand_inline_exprs(line: &str, syms: &HashMap<String, i64>) -> Result<String
     Ok(out)
 }
 
-fn eval_str_eq(rest: &str, syms: &HashMap<String, i64>) -> Result<bool, String> {
+fn eval_str_eq(
+    rest: &str,
+    syms: &HashMap<String, i64>,
+    str_syms: &HashMap<String, String>,
+) -> Result<bool, String> {
     let args = split_args(rest);
     if args.len() != 2 {
         return Err(format!(
@@ -1002,8 +1041,8 @@ fn eval_str_eq(rest: &str, syms: &HashMap<String, i64>) -> Result<bool, String> 
             args.len()
         ));
     }
-    let lhs = expand_inline_exprs(&args[0], syms)?;
-    let rhs = expand_inline_exprs(&args[1], syms)?;
+    let lhs = expand_inline_exprs(&args[0], syms, str_syms)?;
+    let rhs = expand_inline_exprs(&args[1], syms, str_syms)?;
     Ok(unquote_opt(&lhs) == unquote_opt(&rhs))
 }
 
@@ -1064,26 +1103,229 @@ where
         });
     }
 
+    fn expand_inline(&self, s: &str) -> Result<String, String> {
+        expand_inline_exprs(s, &self.symbols, &self.str_symbols)
+    }
+
+    fn eval_int(&self, src: &SourceLine, s: &str) -> Result<i64, AsmError> {
+        let exp = self.expand_inline(s).map_err(|e| self.make_error(src, e))?;
+        eval_expr(&exp, &self.symbols).map_err(|e| self.make_error(src, e))
+    }
+
+    fn handle_reg_reserve(
+        &mut self,
+        src: &SourceLine,
+        kind: RegKind,
+        rest: &str,
+    ) -> Result<(), AsmError> {
+        let dir = if kind == RegKind::Vgpr { ".vreserve" } else { ".sreserve" };
+        let limit = if kind == RegKind::Vgpr { 256usize } else { 106usize };
+        let args = split_args(rest);
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(src, format!("{dir} expects `START[, COUNT]`")));
+        }
+        let start = self.eval_int(src, &args[0])?;
+        let count = if args.len() == 2 {
+            self.eval_int(src, &args[1])?
+        } else {
+            1
+        };
+        if start < 0 || count < 0 || (start as usize) + (count as usize) > limit {
+            return Err(self.make_error(
+                src,
+                format!("{dir} range [{start}..{}) out of bounds (0..{limit})", start + count),
+            ));
+        }
+        let table: &mut [bool] = match kind {
+            RegKind::Vgpr => &mut self.vgpr_used,
+            RegKind::Sgpr => &mut self.sgpr_used,
+        };
+        for r in (start as usize)..((start + count) as usize) {
+            table[r] = true;
+        }
+        Ok(())
+    }
+
+    fn handle_reg_alloc(
+        &mut self,
+        src: &SourceLine,
+        kind: RegKind,
+        rest: &str,
+    ) -> Result<(), AsmError> {
+        let dir = if kind == RegKind::Vgpr { ".valloc" } else { ".salloc" };
+        let limit = if kind == RegKind::Vgpr { 256usize } else { 106usize };
+        let args = split_args(rest);
+        if args.is_empty() {
+            return Err(self.make_error(
+                src,
+                format!("{dir} expects `NAME[, COUNT[, align=ALIGN, min=MIN]]`"),
+            ));
+        }
+        let name = args[0].clone();
+        if !is_valid_ident(&name) {
+            return Err(self.make_error(src, format!("invalid {dir} name '{name}'")));
+        }
+        if self.reg_allocs.contains_key(&name) {
+            return Err(self.make_error(
+                src,
+                format!("{dir} '{name}' is already allocated (call .vfree/.sfree first)"),
+            ));
+        }
+        let mut count_opt: Option<i64> = None;
+        let mut align_opt: Option<i64> = None;
+        let mut min_opt: Option<i64> = None;
+        let mut saw_kw = false;
+        let mut pos = 0usize;
+        for a in &args[1..] {
+            if let Some((k, v)) = split_kwarg(a) {
+                saw_kw = true;
+                let val = self.eval_int(src, v)?;
+                match k.to_ascii_lowercase().as_str() {
+                    "count" => count_opt = Some(val),
+                    "align" => align_opt = Some(val),
+                    "min" => min_opt = Some(val),
+                    _ => {
+                        return Err(self.make_error(
+                            src,
+                            format!("unknown {dir} argument '{k}' (expected count/align/min)"),
+                        ));
+                    }
+                }
+            } else {
+                if saw_kw {
+                    return Err(self.make_error(
+                        src,
+                        format!("{dir} positional argument cannot follow keyword argument"),
+                    ));
+                }
+                let val = self.eval_int(src, a)?;
+                match pos {
+                    0 => count_opt = Some(val),
+                    1 => align_opt = Some(val),
+                    2 => min_opt = Some(val),
+                    _ => return Err(self.make_error(src, format!("too many arguments to {dir}"))),
+                }
+                pos += 1;
+            }
+        }
+        let count = count_opt.unwrap_or(1);
+        if count <= 0 || (count as usize) > limit {
+            return Err(self.make_error(src, format!("{dir} count {count} out of range (1..={limit})")));
+        }
+        let count_u = count as usize;
+        let default_align = if kind == RegKind::Sgpr {
+            if count_u >= 4 && count_u % 4 == 0 {
+                4
+            } else if count_u == 2 {
+                2
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        let align = align_opt.unwrap_or(default_align);
+        if align <= 0 {
+            return Err(self.make_error(src, format!("{dir} align must be > 0, got {align}")));
+        }
+        let align_u = align as usize;
+        let min_r = min_opt.unwrap_or(0);
+        if min_r < 0 || (min_r as usize) >= limit {
+            return Err(self.make_error(src, format!("{dir} min {min_r} out of range")));
+        }
+        let mut base = ((min_r as usize) + align_u - 1) / align_u * align_u;
+        let found = {
+            let table: &[bool] = match kind {
+                RegKind::Vgpr => &self.vgpr_used,
+                RegKind::Sgpr => &self.sgpr_used,
+            };
+            let mut found = None;
+            while base + count_u <= limit {
+                if table[base..base + count_u].iter().all(|&used| !used) {
+                    found = Some(base);
+                    break;
+                }
+                base += align_u;
+            }
+            found
+        };
+        let base = found.ok_or_else(|| {
+            self.make_error(
+                src,
+                format!("{dir} '{name}': no {count_u} contiguous free registers (align={align_u}, min={min_r})"),
+            )
+        })?;
+        let table: &mut [bool] = match kind {
+            RegKind::Vgpr => &mut self.vgpr_used,
+            RegKind::Sgpr => &mut self.sgpr_used,
+        };
+        for r in base..base + count_u {
+            table[r] = true;
+        }
+        self.reg_allocs.insert(name.clone(), (kind, base, count_u));
+        self.symbols.insert(name, base as i64);
+        Ok(())
+    }
+
+    fn handle_reg_free(
+        &mut self,
+        src: &SourceLine,
+        kind: RegKind,
+        rest: &str,
+    ) -> Result<(), AsmError> {
+        let dir = if kind == RegKind::Vgpr { ".vfree" } else { ".sfree" };
+        let args = split_args(rest);
+        if args.is_empty() {
+            return Err(self.make_error(src, format!("{dir} expects `NAME[, NAME2, ...]`")));
+        }
+        for name in args {
+            let Some(&(akind, base, count)) = self.reg_allocs.get(&name) else {
+                return Err(self.make_error(
+                    src,
+                    format!("{dir}: '{name}' is not an active register allocation"),
+                ));
+            };
+            if akind != kind {
+                return Err(self.make_error(
+                    src,
+                    format!("{dir}: '{name}' was allocated with the opposite register class"),
+                ));
+            }
+            let table: &mut [bool] = match kind {
+                RegKind::Vgpr => &mut self.vgpr_used,
+                RegKind::Sgpr => &mut self.sgpr_used,
+            };
+            for r in base..base + count {
+                table[r] = false;
+            }
+            self.reg_allocs.remove(&name);
+            self.symbols.remove(&name);
+        }
+        Ok(())
+    }
+
     fn eval_cond(&self, src: &SourceLine, dir: &str, rest: &str) -> Result<bool, AsmError> {
         let lower = dir.to_ascii_lowercase();
         match lower.as_str() {
             ".if" | ".elif" | ".elseif" => {
-                let exp = expand_inline_exprs(rest, &self.symbols)
+                let exp = self
+                    .expand_inline(rest)
                     .map_err(|e| self.make_error(src, e))?;
                 let v = eval_expr(&exp, &self.symbols).map_err(|e| self.make_error(src, e))?;
                 Ok(v != 0)
             }
-            ".ifdef" | ".elifdef" | ".elseifdef" => {
-                Ok(self.symbols.contains_key(rest) || self.macros.contains_key(rest))
-            }
-            ".ifndef" | ".elifndef" | ".elseifndef" => {
-                Ok(!self.symbols.contains_key(rest) && !self.macros.contains_key(rest))
-            }
+            ".ifdef" | ".elifdef" | ".elseifdef" => Ok(self.symbols.contains_key(rest)
+                || self.str_symbols.contains_key(rest)
+                || self.macros.contains_key(rest)),
+            ".ifndef" | ".elifndef" | ".elseifndef" => Ok(!self.symbols.contains_key(rest)
+                && !self.str_symbols.contains_key(rest)
+                && !self.macros.contains_key(rest)),
             ".ifeqs" | ".elifeqs" | ".elseifeqs" => {
-                eval_str_eq(rest, &self.symbols).map_err(|e| self.make_error(src, e))
+                eval_str_eq(rest, &self.symbols, &self.str_symbols)
+                    .map_err(|e| self.make_error(src, e))
             }
             ".ifnes" | ".elifnes" | ".elseifnes" => {
-                eval_str_eq(rest, &self.symbols)
+                eval_str_eq(rest, &self.symbols, &self.str_symbols)
                     .map(|eq| !eq)
                     .map_err(|e| self.make_error(src, e))
             }
@@ -1330,7 +1572,8 @@ where
                 }
 
                 if dir.eq_ignore_ascii_case(".error") {
-                    let exp = expand_inline_exprs(rest, &self.symbols)
+                    let exp = self
+                        .expand_inline(rest)
                         .map_err(|e| self.make_error(src_line, e))?;
                     let msg = unquote_opt(&exp);
                     let text = if msg.is_empty() {
@@ -1342,7 +1585,8 @@ where
                 }
 
                 if dir.eq_ignore_ascii_case(".warning") {
-                    let exp = expand_inline_exprs(rest, &self.symbols)
+                    let exp = self
+                        .expand_inline(rest)
                         .map_err(|e| self.make_error(src_line, e))?;
                     let msg = unquote_opt(&exp);
                     let w = self.make_error(
@@ -1374,11 +1618,34 @@ where
                             self.make_error(src_line, format!("invalid symbol name '{name}'"))
                         );
                     }
-                    let exp = expand_inline_exprs(&args[1], &self.symbols)
+                    let exp = self
+                        .expand_inline(&args[1])
                         .map_err(|e| self.make_error(src_line, e))?;
                     let val = eval_expr(&exp, &self.symbols)
                         .map_err(|e| self.make_error(src_line, e))?;
                     self.symbols.insert(name.clone(), val);
+                    idx += 1;
+                    continue;
+                }
+
+                if dir.eq_ignore_ascii_case(".setstr") {
+                    let args = split_args(rest);
+                    if args.len() != 2 {
+                        return Err(
+                            self.make_error(src_line, ".setstr expects `NAME, VALUE`")
+                        );
+                    }
+                    let name = &args[0];
+                    if !is_valid_ident(name) {
+                        return Err(
+                            self.make_error(src_line, format!("invalid string symbol name '{name}'"))
+                        );
+                    }
+                    let exp = self
+                        .expand_inline(&args[1])
+                        .map_err(|e| self.make_error(src_line, e))?;
+                    self.str_symbols
+                        .insert(name.clone(), unquote_opt(&exp).to_owned());
                     idx += 1;
                     continue;
                 }
@@ -1390,15 +1657,76 @@ where
                         );
                     }
                     self.symbols.remove(rest);
+                    self.str_symbols.remove(rest);
+                    idx += 1;
+                    continue;
+                }
+
+                if dir.eq_ignore_ascii_case(".vreserve") {
+                    self.handle_reg_reserve(src_line, RegKind::Vgpr, rest)?;
+                    idx += 1;
+                    continue;
+                }
+                if dir.eq_ignore_ascii_case(".sreserve") {
+                    self.handle_reg_reserve(src_line, RegKind::Sgpr, rest)?;
+                    idx += 1;
+                    continue;
+                }
+                if dir.eq_ignore_ascii_case(".valloc") {
+                    self.handle_reg_alloc(src_line, RegKind::Vgpr, rest)?;
+                    idx += 1;
+                    continue;
+                }
+                if dir.eq_ignore_ascii_case(".salloc") {
+                    self.handle_reg_alloc(src_line, RegKind::Sgpr, rest)?;
+                    idx += 1;
+                    continue;
+                }
+                if dir.eq_ignore_ascii_case(".vfree") {
+                    self.handle_reg_free(src_line, RegKind::Vgpr, rest)?;
+                    idx += 1;
+                    continue;
+                }
+                if dir.eq_ignore_ascii_case(".sfree") {
+                    self.handle_reg_free(src_line, RegKind::Sgpr, rest)?;
+                    idx += 1;
+                    continue;
+                }
+                if dir.eq_ignore_ascii_case(".vreset") {
+                    self.vgpr_used = [false; 256];
+                    self.reg_allocs.retain(|k, &mut (kind, _, _)| {
+                        if kind == RegKind::Vgpr {
+                            self.symbols.remove(k);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    idx += 1;
+                    continue;
+                }
+                if dir.eq_ignore_ascii_case(".sreset") {
+                    self.sgpr_used = [false; 106];
+                    self.reg_allocs.retain(|k, &mut (kind, _, _)| {
+                        if kind == RegKind::Sgpr {
+                            self.symbols.remove(k);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     idx += 1;
                     continue;
                 }
 
                 if dir.eq_ignore_ascii_case(".include") {
-                    let path = rest
+                    let inc_rest = self
+                        .expand_inline(rest)
+                        .map_err(|e| self.make_error(src_line, e))?;
+                    let path = inc_rest
                         .strip_prefix('"')
                         .and_then(|s| s.strip_suffix('"'))
-                        .or_else(|| rest.strip_prefix('<').and_then(|s| s.strip_suffix('>')))
+                        .or_else(|| inc_rest.strip_prefix('<').and_then(|s| s.strip_suffix('>')))
                         .ok_or_else(|| {
                             self.make_error(src_line, ".include expects a quoted path \"...\"")
                         })?;
@@ -1533,7 +1861,8 @@ where
                 }
 
                 if dir.eq_ignore_ascii_case(".rept") {
-                    let exp = expand_inline_exprs(rest, &self.symbols)
+                    let exp = self
+                        .expand_inline(rest)
                         .map_err(|e| self.make_error(src_line, e))?;
                     let count = eval_expr(&exp, &self.symbols)
                         .map_err(|e| self.make_error(src_line, e))?;
@@ -1565,16 +1894,19 @@ where
                             format!("invalid .for variable name '{var}'"),
                         ));
                     }
-                    let start_s = expand_inline_exprs(&args[1], &self.symbols)
+                    let start_s = self
+                        .expand_inline(&args[1])
                         .map_err(|e| self.make_error(src_line, e))?;
-                    let end_s = expand_inline_exprs(&args[2], &self.symbols)
+                    let end_s = self
+                        .expand_inline(&args[2])
                         .map_err(|e| self.make_error(src_line, e))?;
                     let start = eval_expr(&start_s, &self.symbols)
                         .map_err(|e| self.make_error(src_line, e))?;
                     let end = eval_expr(&end_s, &self.symbols)
                         .map_err(|e| self.make_error(src_line, e))?;
                     let step = if args.len() == 4 {
-                        let step_s = expand_inline_exprs(&args[3], &self.symbols)
+                        let step_s = self
+                            .expand_inline(&args[3])
                             .map_err(|e| self.make_error(src_line, e))?;
                         eval_expr(&step_s, &self.symbols)
                             .map_err(|e| self.make_error(src_line, e))?
@@ -1628,7 +1960,8 @@ where
                     }
                     let (body, next_idx) = self.collect_block(lines, idx + 1, src_line, false)?;
                     for item in &args[1..] {
-                        let exp_item = expand_inline_exprs(item, &self.symbols)
+                        let exp_item = self
+                            .expand_inline(item)
                             .map_err(|e| self.make_error(src_line, e))?;
                         let map = [(var.as_str(), exp_item.as_str())];
                         let inst_body: Vec<SourceLine> = body
@@ -1704,7 +2037,8 @@ where
                     let ctr_raw = slots[0].as_deref().ok_or_else(|| {
                         self.make_error(src_line, ".rfor missing required `ctr` SGPR")
                     })?;
-                    let ctr = expand_inline_exprs(ctr_raw, &self.symbols)
+                    let ctr = self
+                        .expand_inline(ctr_raw)
                         .map_err(|e| self.make_error(src_line, e))?;
                     let ctr = ctr.trim().to_ascii_lowercase();
                     if !is_sgpr_name(&ctr) {
@@ -1715,19 +2049,15 @@ where
                     }
 
                     let start = match slots[1].as_deref() {
-                        Some(s) => {
-                            let exp = expand_inline_exprs(s, &self.symbols)
-                                .map_err(|e| self.make_error(src_line, e))?;
-                            eval_expr(&exp, &self.symbols)
-                                .map_err(|e| self.make_error(src_line, e))?
-                        }
+                        Some(s) => self.eval_int(src_line, s)?,
                         None => 0,
                     };
 
                     let lim_raw = slots[2].as_deref().ok_or_else(|| {
                         self.make_error(src_line, ".rfor missing required `limit`")
                     })?;
-                    let lim_exp = expand_inline_exprs(lim_raw, &self.symbols)
+                    let lim_exp = self
+                        .expand_inline(lim_raw)
                         .map_err(|e| self.make_error(src_line, e))?;
                     let lim_trim = lim_exp.trim();
                     let limit = if is_sgpr_name(lim_trim) {
@@ -1740,12 +2070,7 @@ where
                     };
 
                     let step = match slots[3].as_deref() {
-                        Some(s) => {
-                            let exp = expand_inline_exprs(s, &self.symbols)
-                                .map_err(|e| self.make_error(src_line, e))?;
-                            eval_expr(&exp, &self.symbols)
-                                .map_err(|e| self.make_error(src_line, e))?
-                        }
+                        Some(s) => self.eval_int(src_line, s)?,
                         None => 1,
                     };
                     if step <= 0 {
@@ -1756,12 +2081,7 @@ where
                     }
 
                     let unroll = match slots[4].as_deref() {
-                        Some(s) => {
-                            let exp = expand_inline_exprs(s, &self.symbols)
-                                .map_err(|e| self.make_error(src_line, e))?;
-                            eval_expr(&exp, &self.symbols)
-                                .map_err(|e| self.make_error(src_line, e))?
-                        }
+                        Some(s) => self.eval_int(src_line, s)?,
                         None => 1,
                     };
                     if !(1..=MAX_LOOP_ITERS).contains(&unroll) {
@@ -1772,25 +2092,12 @@ where
                     }
 
                     let max_bound = match slots[5].as_deref() {
-                        Some(s) => {
-                            let exp = expand_inline_exprs(s, &self.symbols)
-                                .map_err(|e| self.make_error(src_line, e))?;
-                            Some(
-                                eval_expr(&exp, &self.symbols)
-                                    .map_err(|e| self.make_error(src_line, e))?,
-                            )
-                        }
+                        Some(s) => Some(self.eval_int(src_line, s)?),
                         None => None,
                     };
 
                     let guard = match slots[6].as_deref() {
-                        Some(s) => {
-                            let exp = expand_inline_exprs(s, &self.symbols)
-                                .map_err(|e| self.make_error(src_line, e))?;
-                            eval_expr(&exp, &self.symbols)
-                                .map_err(|e| self.make_error(src_line, e))?
-                                != 0
-                        }
+                        Some(s) => self.eval_int(src_line, s)? != 0,
                         None => false,
                     };
 
@@ -2020,7 +2327,8 @@ where
 
                 // Assembler metadata directive (`.arch`, `.lds`, `.wave64`, etc.):
                 // expand `$(...)` and bare `.set` symbols on numeric directives, then emit.
-                let expanded = expand_inline_exprs(stripped, &self.symbols)
+                let expanded = self
+                    .expand_inline(stripped)
                     .map_err(|e| self.make_error(src_line, e))?;
                 let final_dir = substitute_bare_symbols_in_directive(&expanded, &self.symbols);
                 if dir.eq_ignore_ascii_case(".arch") {
@@ -2051,7 +2359,8 @@ where
             }
 
             // Expand inline `$(...)` before checking for macro invocation or emitting.
-            let expanded = expand_inline_exprs(stripped, &self.symbols)
+            let expanded = self
+                .expand_inline(stripped)
                 .map_err(|e| self.make_error(src_line, e))?;
 
             // Separate optional leading `label:` so `lbl: my_macro a, b` works cleanly.
@@ -2146,7 +2455,8 @@ where
                     if let Some(val) = slots[pi].take() {
                         bound.push((p.name.as_str(), val));
                     } else if let Some(ref def) = p.default {
-                        let exp_def = expand_inline_exprs(def, &self.symbols)
+                        let exp_def = self
+                            .expand_inline(def)
                             .map_err(|e| self.make_error(src_line, e))?;
                         bound.push((p.name.as_str(), exp_def));
                     } else {
@@ -2650,5 +2960,53 @@ lbl_\@:
         assert_eq!(out_nonmult.matches("s_add_u32 s42, s42, 1").count(), 2);
         assert_eq!(out_nonmult.matches("s_cmp_lt_u32 s42, 5").count(), 2);
         assert!(!crate::assemble(src_nonmult, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reg_allocator_and_setstr_dynamic_include() {
+        let trait_inc = "\
+.valloc q_qh, 8
+.salloc q_msk, 1
+.salloc q_pair, 2
+.macro trait_op
+    v_mov_b32 v$(q_qh), s$(q_msk)
+    s_mov_b64 s[$(q_pair):$(q_pair+1)], s[0:1]
+.endm
+";
+        let src = r#"
+.arch gfx1150
+.vreserve 0, 92
+.sreserve 0, 45
+.setstr QUANT, "q5_k"
+.include "inc/quant/$(QUANT).inc"
+    trait_op
+.vfree q_qh
+.valloc q_reused, 4
+    v_mov_b32 v$(q_reused), 0
+.vfree q_reused
+.sfree q_msk, q_pair
+    s_endpgm
+"#;
+        let out = preprocess_with_includes(src, |p| {
+            if p == "inc/quant/q5_k.inc" {
+                Ok(trait_inc.to_owned())
+            } else {
+                Err(format!("unexpected path {p}"))
+            }
+        })
+        .unwrap();
+        // v0..91 reserved -> q_qh gets v92..99; s0..44 reserved -> q_msk gets s45; q_pair (2-aligned) gets s46..47!
+        assert!(out.contains("v_mov_b32 v92, s45\n"), "got:\n{out}");
+        assert!(out.contains("s_mov_b64 s[46:47], s[0:1]\n"), "got:\n{out}");
+        // After freeing q_qh (v92..99), q_reused gets v92!
+        assert!(out.contains("v_mov_b32 v92, 0\n"), "got:\n{out}");
+
+        // Double-alloc and free-unknown errors are caught cleanly.
+        let bad_dup = ".valloc a, 2\n.valloc a, 2\n";
+        assert!(preprocess(bad_dup).unwrap_err().message.contains("already allocated"));
+        let bad_free = ".vfree nope\n";
+        assert!(preprocess(bad_free).unwrap_err().message.contains("not an active"));
+        let bad_cross = ".valloc a, 2\n.sfree a\n";
+        assert!(preprocess(bad_cross).unwrap_err().message.contains("opposite register class"));
     }
 }
