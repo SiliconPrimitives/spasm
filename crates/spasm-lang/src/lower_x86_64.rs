@@ -395,7 +395,7 @@ impl<'a> X86Lower<'a> {
     }
 
     fn alloc_perm(&mut self, ty: Type) -> Result<Loc, LangError> {
-        let perm_v_cap = self.max_vreg.saturating_sub(6);
+        let perm_v_cap = self.max_vreg.saturating_sub(7);
         let loc = match ty {
             Type::Vec(_) => {
                 if self.perm_v < perm_v_cap {
@@ -2103,6 +2103,7 @@ impl<'a> X86Lower<'a> {
                 Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
             }
             "fma" => {
+                let saved_temp_v = self.temp_v;
                 let (aloc, ty) = self.lower_expr(&args[0], None)?;
                 let (bloc, _) = self.lower_expr(&args[1], Some(ty))?;
                 let (cloc, _) = self.lower_expr(&args[2], Some(ty))?;
@@ -2111,14 +2112,18 @@ impl<'a> X86Lower<'a> {
                         let (Loc::VReg(av), Loc::VReg(bv), Loc::VReg(cv)) = (aloc, bloc, cloc) else {
                             unreachable!()
                         };
+                        let (r0, ra, rb, rc) =
+                            (self.vreg(0), self.vreg(av), self.vreg(bv), self.vreg(cv));
+                        self.line(format!("vmovups {r0}, {rc}"));
+                        self.line(format!("vfmadd231ps {r0}, {ra}, {rb}"));
+                        self.temp_v = saved_temp_v;
                         let d = self.alloc_temp_v()?;
-                        let (rd, ra, rb, rc) =
-                            (self.vreg(d), self.vreg(av), self.vreg(bv), self.vreg(cv));
-                        self.line(format!("vmovups {rd}, {rc}"));
-                        self.line(format!("vfmadd231ps {rd}, {ra}, {rb}"));
+                        let rd = self.vreg(d);
+                        self.line(format!("vmovups {rd}, {r0}"));
                         Ok((Loc::VReg(d), ty))
                     }
                     Type::Scalar(ScalarType::F32) => {
+                        self.temp_v = saved_temp_v;
                         let (Loc::Slot(a), Loc::Slot(b), Loc::Slot(c)) = (aloc, bloc, cloc) else {
                             unreachable!()
                         };
@@ -2134,12 +2139,14 @@ impl<'a> X86Lower<'a> {
                 }
             }
             "min" | "max" => {
+                let saved_temp_v = self.temp_v;
                 let (aloc, ty) = self.lower_expr(&args[0], None)?;
                 let (bloc, _) = self.lower_expr(&args[1], Some(ty))?;
                 let is_max = name == "max";
                 match ty {
                     Type::Vec(elem) => {
                         let (Loc::VReg(av), Loc::VReg(bv)) = (aloc, bloc) else { unreachable!() };
+                        self.temp_v = saved_temp_v;
                         let d = self.alloc_temp_v()?;
                         let (rd, ra, rb) = (self.vreg(d), self.vreg(av), self.vreg(bv));
                         let op = match (is_max, elem) {
@@ -2199,37 +2206,44 @@ impl<'a> X86Lower<'a> {
                     Type::Scalar(ScalarType::F32) => {
                         let Loc::Slot(a) = aloc else { unreachable!() };
                         let d = self.alloc_temp_slot();
+                        self.temp_v = saved_temp_v;
                         let tmp_v = self.alloc_temp_v()?;
                         let r3 = self.vreg(3);
                         self.line(format!("vbroadcastss {r3}, [rbp - {a}]"));
                         self.emit_unary_f32_vec(name, tmp_v, 3);
                         self.line(format!("vmovss [rbp - {d}], xmm{tmp_v}"));
+                        self.temp_v = saved_temp_v;
                         Ok((Loc::Slot(d), ty))
                     }
                     _ => unreachable!(),
                 }
             }
             "select" => {
+                let saved_temp_v = self.temp_v;
                 let (mloc, _) = self.lower_expr(&args[0], Some(Type::Mask))?;
                 let (Loc::VReg(av), ty) = self.lower_expr(&args[1], None)? else { unreachable!() };
                 let (Loc::VReg(bv), _) = self.lower_expr(&args[2], Some(ty))? else { unreachable!() };
-                let d = self.alloc_temp_v()?;
-                let (rd, ra, rb) = (self.vreg(d), self.vreg(av), self.vreg(bv));
+                let (r0, ra, rb) = (self.vreg(0), self.vreg(av), self.vreg(bv));
                 if self.is_avx512() {
                     let Loc::Slot(ms) = mloc else { unreachable!() };
                     self.line(format!("mov ecx, [rbp - {ms}]"));
                     self.line("kmovw k1, ecx");
-                    self.line(format!("vmovups {rd}, {rb}"));
-                    self.line(format!("vmovups {rd}{{k1}}, {ra}"));
+                    self.line(format!("vmovups {r0}, {rb}"));
+                    self.line(format!("vmovups {r0}{{k1}}, {ra}"));
                 } else {
                     let Loc::VReg(mv) = mloc else { unreachable!() };
                     let rm = self.vreg(mv);
                     // vblendvps dst, false_val, true_val, mask
-                    self.line(format!("vblendvps {rd}, {rb}, {ra}, {rm}"));
+                    self.line(format!("vblendvps {r0}, {rb}, {ra}, {rm}"));
                 }
+                self.temp_v = saved_temp_v;
+                let d = self.alloc_temp_v()?;
+                let rd = self.vreg(d);
+                self.line(format!("vmovups {rd}, {r0}"));
                 Ok((Loc::VReg(d), ty))
             }
             "reduce_sum" | "reduce_max" | "reduce_min" => {
+                let saved_temp_v = self.temp_v;
                 let (Loc::VReg(vv), _) =
                     self.lower_expr(&args[0], Some(Type::Vec(ScalarType::F32)))?
                 else {
@@ -2244,6 +2258,7 @@ impl<'a> X86Lower<'a> {
                 let rv = self.vreg(vv);
                 let r0 = self.vreg(0);
                 self.line(format!("vmovups {r0}, {rv}"));
+                self.temp_v = saved_temp_v;
                 if self.is_avx512() {
                     self.line("vextractf32x8 ymm1, zmm0, 1");
                     self.line(format!("{op} ymm0, ymm0, ymm1"));
