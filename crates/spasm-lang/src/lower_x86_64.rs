@@ -155,8 +155,8 @@ impl<'a> X86Lower<'a> {
         self.line(format!("vpbroadcastd {rv}, xmm{v_idx}"));
     }
 
-    /// Narrow `f32` vector `src_v` into half-width `half_vreg(dst_half)` as `f16` or `bf16` (RNE).
-    /// May clobber `vreg(0)`, `vreg(1)`, `vreg(2)`.
+    /// Narrow `f32`/`u16`/`i16` vector `src_v` into half-width `half_vreg(dst_half)`.
+    /// May clobber `vreg(0)`, `vreg(1)`, `vreg(2)`, and `SLOT_GATHER_OFF`/`SLOT_GATHER_VAL` on AVX2.
     fn emit_narrow_half_x86(&mut self, dst_half: u8, src_v: u8, elem: ScalarType) {
         let rs = self.vreg(src_v);
         let rh = self.half_vreg(dst_half);
@@ -193,11 +193,29 @@ impl<'a> X86Lower<'a> {
                     self.line(format!("vmovdqu {rh}, [rbp - {SLOT_GATHER_VAL}]"));
                 }
             }
+            ScalarType::U16 | ScalarType::I16 => {
+                if self.is_avx512() {
+                    self.line(format!("vpmovdw {rh}, {rs}"));
+                } else {
+                    let mov_int = self.vmov_int();
+                    self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {rs}"));
+                    let w = self.width();
+                    let lbl = self.new_label("pack_u16");
+                    self.line("xor ecx, ecx");
+                    self.raw(format!("{lbl}:"));
+                    self.line(format!("mov eax, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                    self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*2], ax"));
+                    self.line("inc ecx");
+                    self.line(format!("cmp ecx, {w}"));
+                    self.line(format!("jl {lbl}"));
+                    self.line(format!("vmovdqu {rh}, [rbp - {SLOT_GATHER_VAL}]"));
+                }
+            }
             _ => unreachable!(),
         }
     }
 
-    /// Widen half-width `f16`/`bf16` in `half_vreg(src_half)` to full `f32` vector `vreg(dst_v)`.
+    /// Widen half-width `f16`/`bf16`/`u16`/`i16` in `half_vreg(src_half)` to full 32-bit lanes in `vreg(dst_v)`.
     fn emit_widen_half_x86(&mut self, dst_v: u8, src_half: u8, elem: ScalarType) {
         let rd = self.vreg(dst_v);
         let rh = self.half_vreg(src_half);
@@ -207,6 +225,8 @@ impl<'a> X86Lower<'a> {
                 self.line(format!("vpmovzxwd {rd}, {rh}"));
                 self.line(format!("vpslld {rd}, {rd}, 16"));
             }
+            ScalarType::U16 => self.line(format!("vpmovzxwd {rd}, {rh}")),
+            ScalarType::I16 => self.line(format!("vpmovsxwd {rd}, {rh}")),
             _ => unreachable!(),
         }
     }
@@ -1808,7 +1828,7 @@ impl<'a> X86Lower<'a> {
                 let d = self.alloc_temp_v()?;
                 let rd = self.vreg(d);
                 self.line(format!("mov rax, [rbp - {p}]"));
-                if elem.is_half() {
+                if elem.size_bytes() == 2 {
                     let rh = self.half_vreg(0);
                     let mov16 = if self.is_avx512() { "vmovdqu16" } else { "vmovdqu" };
                     self.line(format!("{mov16} {rh}, [rax]"));
@@ -1819,7 +1839,7 @@ impl<'a> X86Lower<'a> {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("x86-64 vload supports f32/u32/i32/f16/bf16, got '{elem}'"),
+                        format!("x86-64 vload supports f32/u32/i32/f16/bf16/u16/i16, got '{elem}'"),
                     ));
                 }
                 Ok((Loc::VReg(d), Type::Vec(elem.value_type())))
@@ -1840,7 +1860,7 @@ impl<'a> X86Lower<'a> {
                 ) || matches!(args[2].kind, ExprKind::IntLit(0));
 
                 self.line(format!("mov rax, [rbp - {p}]"));
-                if elem.is_half() {
+                if elem.size_bytes() == 2 {
                     if self.is_avx512() {
                         let Loc::Slot(ms) = mloc else { unreachable!() };
                         self.line(format!("mov ecx, [rbp - {ms}]"));
@@ -1850,7 +1870,11 @@ impl<'a> X86Lower<'a> {
                             self.emit_widen_half_x86(d, 0, elem);
                         } else {
                             self.emit_widen_half_x86(1, 0, elem);
-                            self.line(format!("vbroadcastss {rd}, [rbp - {fb}]"));
+                            if val_ty == ScalarType::F32 {
+                                self.line(format!("vbroadcastss {rd}, [rbp - {fb}]"));
+                            } else {
+                                self.line(format!("vpbroadcastd {rd}, [rbp - {fb}]"));
+                            }
                             let r1 = self.vreg(1);
                             self.line(format!("vmovups {rd}{{k1}}, {r1}"));
                         }
@@ -1880,7 +1904,11 @@ impl<'a> X86Lower<'a> {
                         self.emit_widen_half_x86(d, 0, elem);
                         if !is_lit_zero {
                             let r0 = self.vreg(0);
-                            self.line(format!("vbroadcastss {r0}, [rbp - {fb}]"));
+                            if val_ty == ScalarType::F32 {
+                                self.line(format!("vbroadcastss {r0}, [rbp - {fb}]"));
+                            } else {
+                                self.line(format!("vpbroadcastd {r0}, [rbp - {fb}]"));
+                            }
                             self.line(format!("vblendvps {rd}, {r0}, {rd}, {rm}"));
                         }
                     }
@@ -1890,7 +1918,7 @@ impl<'a> X86Lower<'a> {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("x86-64 vload_masked supports f32/u32/i32/f16/bf16, got '{elem}'"),
+                        format!("x86-64 vload_masked supports f32/u32/i32/f16/bf16/u16/i16, got '{elem}'"),
                     ));
                 }
                 if self.is_avx512() {
@@ -1932,7 +1960,7 @@ impl<'a> X86Lower<'a> {
                     unreachable!()
                 };
                 self.line(format!("mov rax, [rbp - {p}]"));
-                if elem.is_half() {
+                if elem.size_bytes() == 2 {
                     self.emit_narrow_half_x86(0, vv, elem);
                     let rh = self.half_vreg(0);
                     let mov16 = if self.is_avx512() { "vmovdqu16" } else { "vmovdqu" };
@@ -1952,7 +1980,7 @@ impl<'a> X86Lower<'a> {
                     unreachable!()
                 };
                 let (mloc, _) = self.lower_expr(&args[2], Some(Type::Mask))?;
-                if elem.is_half() {
+                if elem.size_bytes() == 2 {
                     self.emit_narrow_half_x86(0, vv, elem);
                     self.line(format!("mov rax, [rbp - {p}]"));
                     if self.is_avx512() {
@@ -2001,11 +2029,11 @@ impl<'a> X86Lower<'a> {
                 let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
                 let Type::Ptr(elem) = pty else { unreachable!() };
                 let val_ty = elem.value_type();
-                if elem.size_bytes() != 4 && !elem.is_half() {
+                if elem.size_bytes() != 4 && elem.size_bytes() != 2 {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("x86-64 vgather_masked requires 32-bit or f16/bf16 element type, got '{elem}'"),
+                        format!("x86-64 vgather_masked requires 32-bit or 16-bit element type, got '{elem}'"),
                     ));
                 }
                 let (Loc::VReg(ov), _) =
@@ -2056,6 +2084,14 @@ impl<'a> X86Lower<'a> {
                         self.line("shl eax, 16");
                         self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
                     }
+                    ScalarType::U16 => {
+                        self.line("movzx eax, word ptr [r9 + rdx]");
+                        self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                    }
+                    ScalarType::I16 => {
+                        self.line("movsx eax, word ptr [r9 + rdx]");
+                        self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                    }
                     _ => {
                         self.line("mov eax, [r9 + rdx]");
                         self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
@@ -2072,11 +2108,11 @@ impl<'a> X86Lower<'a> {
             "vscatter_masked" => {
                 let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
                 let Type::Ptr(elem) = pty else { unreachable!() };
-                if elem.size_bytes() != 4 && !elem.is_half() {
+                if elem.size_bytes() != 4 && elem.size_bytes() != 2 {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("x86-64 vscatter_masked requires 32-bit or f16/bf16 element type, got '{elem}'"),
+                        format!("x86-64 vscatter_masked requires 32-bit or 16-bit element type, got '{elem}'"),
                     ));
                 }
                 let (Loc::VReg(ov), _) =
@@ -2092,8 +2128,7 @@ impl<'a> X86Lower<'a> {
                 let (mloc, _) = self.lower_expr(&args[3], Some(Type::Mask))?;
                 let (ro, rv) = (self.vreg(ov), self.vreg(vv));
                 let mov_int = self.vmov_int();
-                self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ro}"));
-                if elem.is_half() {
+                if elem.size_bytes() == 2 {
                     self.emit_narrow_half_x86(0, vv, elem);
                     let rh = self.half_vreg(0);
                     let mov16 = if self.is_avx512() { "vmovdqu16" } else { "vmovdqu" };
@@ -2101,6 +2136,7 @@ impl<'a> X86Lower<'a> {
                 } else {
                     self.line(format!("vmovups [rbp - {SLOT_GATHER_VAL}], {rv}"));
                 }
+                self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ro}"));
                 self.line(format!("mov r9, [rbp - {p}]"));
                 if self.is_avx512() {
                     let Loc::Slot(ms) = mloc else { unreachable!() };
@@ -2118,7 +2154,7 @@ impl<'a> X86Lower<'a> {
                 self.line("test r10d, 1");
                 self.line(format!("jz {lbl_skip}"));
                 self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
-                if elem.is_half() {
+                if elem.size_bytes() == 2 {
                     self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_VAL} + rcx*2]"));
                     self.line("mov [r9 + rdx], ax");
                 } else {

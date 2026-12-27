@@ -762,4 +762,29 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn u16_i16_vector_ops_all_targets() {
+        let src = r#"
+            kernel copy_16(a: ptr<u16>, b: ptr<i16>, out_u: ptr<u16>, out_i: ptr<i16>, n: u32) {
+                let idx = gid.x * W;
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(n);
+                let u = vload_masked(a + idx, m, 0 as u16);
+                vstore_masked(out_u + idx, u, m);
+                let s = vgather_masked(b, i0 * splat(2), m, 0 as i16);
+                vscatter_masked(out_i, i0 * splat(2), s, m);
+            }
+        "#;
+        for arch in [
+            Arch::Rdna35Gfx1150,
+            Arch::Rdna4Gfx1201,
+            Arch::X86_64Avx512,
+            Arch::X86_64Avx2,
+        ] {
+            let bc = compile_to_bytecode(src, arch, &[])
+                .unwrap_or_else(|e| panic!("failed u16/i16 arch={}: {e}", arch.model()));
+            assert!(!bc.is_empty());
+        }
+    }
 }
