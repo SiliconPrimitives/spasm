@@ -132,6 +132,47 @@ fn parse_raw_defines(raw_defs: &[String]) -> Vec<(String, String)> {
     out
 }
 
+fn make_spcl_fs_resolver(
+    input: &str,
+    inc_dirs: &[PathBuf],
+) -> impl FnMut(Option<&str>, &str) -> Result<(String, String), String> {
+    let root_dir = Path::new(input)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dirs: Vec<PathBuf> = inc_dirs.to_vec();
+    move |cur_file, inc_path| {
+        let mut candidates = Vec::new();
+        if let Some(cf) = cur_file {
+            if let Some(parent) = Path::new(cf).parent() {
+                candidates.push(parent.join(inc_path));
+            }
+        }
+        candidates.push(root_dir.join(inc_path));
+        for d in &dirs {
+            candidates.push(d.join(inc_path));
+        }
+        for c in &candidates {
+            if c.is_file() {
+                let canon = fs::canonicalize(c)
+                    .unwrap_or_else(|_| c.clone())
+                    .to_string_lossy()
+                    .into_owned();
+                let text = fs::read_to_string(c).map_err(|e| e.to_string())?;
+                return Ok((canon, text));
+            }
+        }
+        Err(format!(
+            "not found (searched {})",
+            candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
+}
+
 fn assemble_input(
     input: &str,
     src: &str,
@@ -145,7 +186,17 @@ fn assemble_input(
             process::exit(1);
         });
         let defs = parse_raw_defines(raw_defs);
-        spasm_lang::compile_to_bytecode(src, target, &defs).unwrap_or_else(|e| {
+        let root_canon = fs::canonicalize(input)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        spasm_lang::compile_to_bytecode_with_includes(
+            root_canon.as_deref().or(Some(input)),
+            src,
+            target,
+            &defs,
+            make_spcl_fs_resolver(input, inc_dirs),
+        )
+        .unwrap_or_else(|e| {
             eprintln!("{input}:{e}");
             process::exit(1);
         })
@@ -232,6 +283,7 @@ fn main() {
             let input = &args[2];
             let mut output: Option<String> = None;
             let mut arch: Option<Arch> = None;
+            let mut inc_dirs: Vec<PathBuf> = Vec::new();
             let mut raw_defs: Vec<String> = Vec::new();
             let mut i = 3;
             while i < args.len() {
@@ -239,6 +291,10 @@ fn main() {
                     "-o" | "--output" => {
                         i += 1;
                         output = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                    }
+                    "-I" | "--include" => {
+                        i += 1;
+                        inc_dirs.push(PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage())));
                     }
                     "-D" | "--define" => {
                         i += 1;
@@ -267,7 +323,17 @@ fn main() {
                 process::exit(1);
             });
             let defs = parse_raw_defines(&raw_defs);
-            let emitted = spasm_lang::compile_to_spasm(&src, target, &defs).unwrap_or_else(|e| {
+            let root_canon = fs::canonicalize(input)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            let emitted = spasm_lang::compile_to_spasm_with_includes(
+                root_canon.as_deref().or(Some(input)),
+                &src,
+                target,
+                &defs,
+                make_spcl_fs_resolver(input, &inc_dirs),
+            )
+            .unwrap_or_else(|e| {
                 eprintln!("{input}:{e}");
                 process::exit(1);
             });

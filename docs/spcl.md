@@ -109,6 +109,7 @@ fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
 - Supports scalar, `ptr<T>`, `vec<T>`, `mask`, and `shared<T>` parameters, plus typed or void (`fn foo(...) { ... }`) returns.
 - `shared<T>` parameters alias the caller's `shared` array with zero runtime overhead.
 - Recursive calls and early `return` inside runtime control flow are compile-time errors (`if const { return ...; }` is supported).
+- Shared helper libraries can be pulled in with top-level `include "inc/helpers.spcl";` (automatic include-once deduplication and cycle detection; resolved relative to the current file, `-I` search paths, or inside `SPPACK` archives).
 
 ---
 

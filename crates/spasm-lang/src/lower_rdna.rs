@@ -74,6 +74,7 @@ struct RdnaLower<'a> {
     next_label: u32,
     // Deferred VMEM load & store tracking
     pending_vloads: [bool; 256],
+    pending_half_widens: [Option<ScalarType>; 256],
     any_pending_vloads: bool,
     any_pending_vstores: bool,
     pending_store_roots: HashSet<String>,
@@ -96,6 +97,7 @@ pub fn lower_to_rdna(prog: &CheckedProgram, arch: Arch) -> Result<String, LangEr
         s_wave_id: None,
         next_label: 0,
         pending_vloads: [false; 256],
+        pending_half_widens: [None; 256],
         any_pending_vloads: false,
         any_pending_vstores: false,
         pending_store_roots: HashSet::new(),
@@ -228,6 +230,17 @@ impl<'a> RdnaLower<'a> {
         }
         self.pending_vloads = [false; 256];
         self.any_pending_vloads = false;
+        let widens = self.pending_half_widens;
+        self.pending_half_widens = [None; 256];
+        for (v, opt) in widens.iter().enumerate() {
+            if let Some(elem) = opt {
+                match elem {
+                    ScalarType::F16 => self.line(format!("v_cvt_f32_f16 v{v}, v{v}")),
+                    ScalarType::BF16 => self.line(format!("v_lshlrev_b32 v{v}, 16, v{v}")),
+                    _ => {}
+                }
+            }
+        }
     }
 
     fn mark_pending_vload(&mut self, v: u8) {
@@ -527,57 +540,76 @@ impl<'a> RdnaLower<'a> {
             }
         }
 
-        // 2) Load kernarg parameters from s[0:1]
-        let mut any_load = false;
-        let mut sub32_fixups: Vec<(u8, u32, ScalarType)> = Vec::new();
-        for p in &self.prog.params {
-            let loc = self.alloc_perm(p.ty)?;
-            self.bind(&p.name, loc, p.ty);
-            any_load = true;
-            match loc {
-                Loc::Sgpr64(r) => {
-                    self.line(format!(
-                        "s_load_b64 s[{}:{}], s[0:1], 0x{:x}",
-                        r,
-                        r + 1,
-                        p.offset
-                    ));
+        // 2) Coalesced kernarg loads from s[0:1] into a 4-SGPR-aligned contiguous block
+        let n_dwords = (self.prog.kernarg_size / 4) as u8;
+        let mut sub32_fixups: Vec<(u8, u8, u32, ScalarType)> = Vec::new();
+        if n_dwords > 0 {
+            let base_s = (self.perm_s + 3) & !3;
+            if (base_s as u32) + (n_dwords as u32) > 103 {
+                return Err(LangError::new(0, 0, "RDNA SGPR limit exceeded by kernargs"));
+            }
+            self.perm_s = base_s + n_dwords;
+            if self.temp_s < self.perm_s {
+                self.temp_s = self.perm_s;
+            }
+            let mut dw = 0u8;
+            while dw < n_dwords {
+                let rem = n_dwords - dw;
+                let r = base_s + dw;
+                let off = (dw as u32) * 4;
+                if rem >= 8 && (r % 4 == 0) {
+                    self.line(format!("s_load_b256 s[{}:{}], s[0:1], 0x{off:x}", r, r + 7));
+                    dw += 8;
+                } else if rem >= 4 && (r % 4 == 0) {
+                    self.line(format!("s_load_b128 s[{}:{}], s[0:1], 0x{off:x}", r, r + 3));
+                    dw += 4;
+                } else if rem >= 2 && (r % 2 == 0) {
+                    self.line(format!("s_load_b64 s[{}:{}], s[0:1], 0x{off:x}", r, r + 1));
+                    dw += 2;
+                } else {
+                    self.line(format!("s_load_b32 s{r}, s[0:1], 0x{off:x}"));
+                    dw += 1;
                 }
-                Loc::Sgpr32(r) => {
-                    if p.size == 4 {
-                        self.line(format!("s_load_b32 s{r}, s[0:1], 0x{:x}", p.offset));
-                    } else {
-                        let aligned = p.offset & !3;
-                        self.line(format!("s_load_b32 s{r}, s[0:1], 0x{aligned:x}"));
-                        if let Type::Scalar(st) = p.ty {
-                            sub32_fixups.push((r, (p.offset & 3) * 8, st));
-                        }
+            }
+            for p in &self.prog.params {
+                let src_r = base_s + (p.offset / 4) as u8;
+                if p.size == 8 {
+                    self.bind(&p.name, Loc::Sgpr64(src_r), p.ty);
+                } else if p.size == 4 {
+                    self.bind(&p.name, Loc::Sgpr32(src_r), p.ty);
+                } else {
+                    // Sub-32-bit param: extract into its own SGPR so adjacent packed params don't clobber each other
+                    let dst_r = self.alloc_perm(Type::Scalar(ScalarType::U32))?.s32();
+                    self.bind(&p.name, Loc::Sgpr32(dst_r), p.ty);
+                    if let Type::Scalar(st) = p.ty {
+                        sub32_fixups.push((dst_r, src_r, (p.offset & 3) * 8, st));
                     }
                 }
-                Loc::Vgpr32(_) => unreachable!(),
             }
         }
         // Precompute `v4 = lane_id * 4` in the shadow of kernarg s_loads (free on all 32-bit vload/vstore!)
         self.line("v_lshlrev_b32 v4, 2, v0");
-        if any_load {
+        if n_dwords > 0 {
             self.emit_wait_km();
         }
-        for (r, shift, st) in sub32_fixups {
+        for (dst, src, shift, st) in sub32_fixups {
             if shift > 0 {
-                self.line(format!("s_lshr_b32 s{r}, s{r}, {shift}"));
+                self.line(format!("s_lshr_b32 s{dst}, s{src}, {shift}"));
+            } else {
+                self.line(format!("s_mov_b32 s{dst}, s{src}"));
             }
             match st {
                 ScalarType::U8 | ScalarType::Bool => {
-                    self.line(format!("s_and_b32 s{r}, s{r}, 0xff"));
+                    self.line(format!("s_and_b32 s{dst}, s{dst}, 0xff"));
                 }
                 ScalarType::I8 => {
-                    self.line(format!("s_sext_i32_i8 s{r}, s{r}"));
+                    self.line(format!("s_sext_i32_i8 s{dst}, s{dst}"));
                 }
                 ScalarType::U16 => {
-                    self.line(format!("s_and_b32 s{r}, s{r}, 0xffff"));
+                    self.line(format!("s_and_b32 s{dst}, s{dst}, 0xffff"));
                 }
                 ScalarType::I16 => {
-                    self.line(format!("s_sext_i32_i16 s{r}, s{r}"));
+                    self.line(format!("s_sext_i32_i16 s{dst}, s{dst}"));
                 }
                 _ => {}
             }
@@ -1891,7 +1923,7 @@ impl<'a> RdnaLower<'a> {
                 self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}]", p, p + 1));
                 self.mark_pending_vload(d);
                 if elem.is_half() {
-                    self.emit_widen_half_vec(d, elem, None);
+                    self.pending_half_widens[d as usize] = Some(elem);
                 }
                 Ok((Loc::Vgpr32(d), Type::Vec(elem.value_type())))
             }
@@ -1901,18 +1933,18 @@ impl<'a> RdnaLower<'a> {
                 let Type::Ptr(elem) = pty else { unreachable!() };
                 let val_ty = elem.value_type();
                 let (mloc, _) = self.lower_expr(&args[1], Some(Type::Mask))?;
+                let is_lit_zero = matches!(args[2].kind, ExprKind::FloatLit(f) if f.to_bits() == 0)
+                    || matches!(args[2].kind, ExprKind::IntLit(0));
                 let fb_lit = if !elem.is_half() {
                     self.try_inline_val_lit(&args[2])
                 } else {
                     None
                 };
-                let fbloc = if fb_lit.is_none() {
+                let fbloc = if fb_lit.is_none() && !(elem.is_half() && is_lit_zero) {
                     Some(self.lower_expr(&args[2], Some(Type::Scalar(val_ty)))?.0)
                 } else {
                     None
                 };
-                let is_lit_zero = matches!(args[2].kind, ExprKind::FloatLit(f) if f.to_bits() == 0)
-                    || matches!(args[2].kind, ExprKind::IntLit(0));
                 let p = ploc.s64();
                 let d = match dst_v_hint {
                     Some(v) => v,
@@ -1933,11 +1965,15 @@ impl<'a> RdnaLower<'a> {
                 self.line("s_mov_b32 exec_lo, s2");
                 self.mark_pending_vload(d);
                 if elem.is_half() {
-                    self.emit_widen_half_vec(
-                        d,
-                        elem,
-                        Some((mloc.s32(), fbloc.unwrap().s32(), is_lit_zero)),
-                    );
+                    if is_lit_zero {
+                        self.pending_half_widens[d as usize] = Some(elem);
+                    } else {
+                        self.emit_widen_half_vec(
+                            d,
+                            elem,
+                            Some((mloc.s32(), fbloc.unwrap().s32(), false)),
+                        );
+                    }
                 }
                 Ok((Loc::Vgpr32(d), Type::Vec(val_ty)))
             }
@@ -1948,18 +1984,18 @@ impl<'a> RdnaLower<'a> {
                 let val_ty = elem.value_type();
                 let (oloc, _) = self.lower_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
                 let (mloc, _) = self.lower_expr(&args[2], Some(Type::Mask))?;
+                let is_lit_zero = matches!(args[3].kind, ExprKind::FloatLit(f) if f.to_bits() == 0)
+                    || matches!(args[3].kind, ExprKind::IntLit(0));
                 let fb_lit = if !elem.is_half() {
                     self.try_inline_val_lit(&args[3])
                 } else {
                     None
                 };
-                let fbloc = if fb_lit.is_none() {
+                let fbloc = if fb_lit.is_none() && !(elem.is_half() && is_lit_zero) {
                     Some(self.lower_expr(&args[3], Some(Type::Scalar(val_ty)))?.0)
                 } else {
                     None
                 };
-                let is_lit_zero = matches!(args[3].kind, ExprKind::FloatLit(f) if f.to_bits() == 0)
-                    || matches!(args[3].kind, ExprKind::IntLit(0));
                 self.wait_if_pending_v(oloc.v32());
                 let p = ploc.s64();
                 let d = match dst_v_hint.filter(|&v| v != oloc.v32()) {
@@ -1980,11 +2016,15 @@ impl<'a> RdnaLower<'a> {
                 self.line("s_mov_b32 exec_lo, s2");
                 self.mark_pending_vload(d);
                 if elem.is_half() {
-                    self.emit_widen_half_vec(
-                        d,
-                        elem,
-                        Some((mloc.s32(), fbloc.unwrap().s32(), is_lit_zero)),
-                    );
+                    if is_lit_zero {
+                        self.pending_half_widens[d as usize] = Some(elem);
+                    } else {
+                        self.emit_widen_half_vec(
+                            d,
+                            elem,
+                            Some((mloc.s32(), fbloc.unwrap().s32(), false)),
+                        );
+                    }
                 }
                 Ok((Loc::Vgpr32(d), Type::Vec(val_ty)))
             }
@@ -2125,6 +2165,38 @@ impl<'a> RdnaLower<'a> {
                 }
             }
             "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos" => {
+                // Fold `exp(-x)` into a single `v_mul_f32 v1, 0xbfb8aa3b, v_x; v_exp_f32`!
+                if name == "exp" {
+                    if let ExprKind::Unary {
+                        op: UnOp::Neg,
+                        expr: inner,
+                    } = &args[0].kind
+                    {
+                        let (aloc, ty) = self.lower_expr(inner, None)?;
+                        return match ty {
+                            Type::Vec(ScalarType::F32) => {
+                                self.wait_if_pending_v(aloc.v32());
+                                let d = match dst_v_hint {
+                                    Some(v) => v,
+                                    None => self.alloc_temp_v32()?,
+                                };
+                                self.wait_if_pending_v(d);
+                                self.line(format!("v_mul_f32 v1, 0xbfb8aa3b, v{}", aloc.v32()));
+                                self.line(format!("v_exp_f32 v{d}, v1"));
+                                Ok((Loc::Vgpr32(d), ty))
+                            }
+                            Type::Scalar(ScalarType::F32) => {
+                                let d = self.alloc_temp_s32()?;
+                                self.line(format!("v_mov_b32 v1, s{}", aloc.s32()));
+                                self.line("v_mul_f32 v1, 0xbfb8aa3b, v1");
+                                self.line("v_exp_f32 v1, v1");
+                                self.line(format!("v_readfirstlane_b32 s{d}, v1"));
+                                Ok((Loc::Sgpr32(d), ty))
+                            }
+                            _ => unreachable!(),
+                        };
+                    }
+                }
                 let (aloc, ty) = self.lower_expr(&args[0], None)?;
                 match ty {
                     Type::Vec(ScalarType::F32) => {
@@ -2178,28 +2250,16 @@ impl<'a> RdnaLower<'a> {
                 let d = self.alloc_temp_s32()?;
                 // Copy input into v1 scratch so original vector stays untouched
                 self.line(format!("v_mov_b32 v1, v{}", vloc.v32()));
-                // Step 1: stride 1 (quad_perm [1,0,3,2])
-                self.line("v_mov_b32_dpp v2, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf");
-                self.line(format!("{comb} v1, v1, v2"));
-                // Step 2: stride 2 (quad_perm [2,3,0,1])
-                self.line("v_mov_b32_dpp v2, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf");
-                self.line(format!("{comb} v1, v1, v2"));
-                // Step 3: stride 4 (swap 0..3 <-> 4..7 and 8..11 <-> 12..15 within each 16-lane half)
-                self.line("s_mov_b32 s2, 0x32107654");
-                self.line("s_mov_b32 s3, 0xba98fedc");
-                self.line("v_permlane16_b32 v2, v1, s2, s3");
-                self.line(format!("{comb} v1, v1, v2"));
-                // Step 4: stride 8 (swap 0..7 <-> 8..15 within each 16-lane half)
-                self.line("s_mov_b32 s2, 0xfedcba98");
-                self.line("s_mov_b32 s3, 0x76543210");
-                self.line("v_permlane16_b32 v2, v1, s2, s3");
-                self.line(format!("{comb} v1, v1, v2"));
-                // Step 5: stride 16 (cross-half-wave swap 0..15 <-> 16..31)
+                // Fused Wave32 DPP butterfly (strides 1, 2, 4, 8) + cross-half-wave stride 16
+                self.line(format!("{comb}_dpp v1, v1, v1 quad_perm:[1,0,3,2]"));
+                self.line(format!("{comb}_dpp v1, v1, v1 quad_perm:[2,3,0,1]"));
+                self.line(format!("{comb}_dpp v1, v1, v1 row_xmask:4"));
+                self.line(format!("{comb}_dpp v1, v1, v1 row_xmask:8"));
                 self.line("s_mov_b32 s2, 0x76543210");
                 self.line("s_mov_b32 s3, 0xfedcba98");
                 self.line("v_permlanex16_b32 v2, v1, s2, s3");
                 self.line(format!("{comb} v1, v1, v2"));
-                // Step 6: broadcast lane 0 to scalar SGPR
+                // Broadcast lane 0 to scalar SGPR
                 self.line(format!("v_readfirstlane_b32 s{d}, v1"));
                 Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::F32)))
             }

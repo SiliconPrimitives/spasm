@@ -13,6 +13,7 @@ pub mod parser;
 pub mod typeck;
 
 use spasm_isa::{assemble_with_options, build_effective_defines, parse_defines, Arch, Pack};
+use std::collections::HashSet;
 use std::fmt;
 
 #[derive(Debug, Clone)]
@@ -46,13 +47,138 @@ impl fmt::Display for LangError {
 
 impl std::error::Error for LangError {}
 
-/// Compile a `.spcl` source string to target `.spasm` assembly text for `arch`.
-pub fn compile_to_spasm(
+/// Expand top-level `include "path";` directives recursively with automatic include-once
+/// deduplication and cycle detection.
+///
+/// `resolve` maps `(current_file_opt, raw_include_path)` -> `(canonical_key, source_text)`.
+pub fn expand_includes<F>(
+    root_name: Option<&str>,
+    src: &str,
+    mut resolve: F,
+) -> Result<String, LangError>
+where
+    F: FnMut(Option<&str>, &str) -> Result<(String, String), String>,
+{
+    fn recurse<F>(
+        cur_file: Option<&str>,
+        src: &str,
+        resolve: &mut F,
+        seen: &mut HashSet<String>,
+        stack: &mut Vec<String>,
+        out: &mut String,
+    ) -> Result<(), LangError>
+    where
+        F: FnMut(Option<&str>, &str) -> Result<(String, String), String>,
+    {
+        let mut in_block_comment = false;
+        for (idx, line) in src.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = line.trim();
+            if in_block_comment {
+                out.push_str(line);
+                out.push('\n');
+                if trimmed.contains("*/") {
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("/*") && !trimmed.contains("*/") {
+                in_block_comment = true;
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("include") {
+                if rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '"') {
+                    let rest = rest.trim_start();
+                    // Strip trailing `// ...` comment if present outside quotes
+                    if let Some(after_q) = rest.strip_prefix('"') {
+                        if let Some(end_q) = after_q.find('"') {
+                            let inc_path = &after_q[..end_q];
+                            let after_str = after_q[end_q + 1..].trim_start();
+                            if !after_str.starts_with(';') {
+                                return Err(LangError::new(
+                                    line_no,
+                                    1,
+                                    "expected `;` after `include \"...\"`",
+                                ));
+                            }
+                            let (canon, inc_src) =
+                                resolve(cur_file, inc_path).map_err(|msg| {
+                                    LangError::new(
+                                        line_no,
+                                        1,
+                                        format!("failed to include '{inc_path}': {msg}"),
+                                    )
+                                })?;
+                            if stack.iter().any(|s| s == &canon) {
+                                return Err(LangError::new(
+                                    line_no,
+                                    1,
+                                    format!("cyclic include detected for '{inc_path}'"),
+                                ));
+                            }
+                            if seen.insert(canon.clone()) {
+                                stack.push(canon.clone());
+                                recurse(Some(&canon), &inc_src, resolve, seen, stack, out)?;
+                                stack.pop();
+                            }
+                            continue;
+                        }
+                    }
+                    return Err(LangError::new(
+                        line_no,
+                        1,
+                        "expected `include \"path/to/file.spcl\";`",
+                    ));
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        Ok(())
+    }
+
+    let mut seen = HashSet::new();
+    let mut stack = Vec::new();
+    if let Some(r) = root_name {
+        seen.insert(r.to_owned());
+        stack.push(r.to_owned());
+    }
+    let mut out = String::with_capacity(src.len());
+    recurse(root_name, src, &mut resolve, &mut seen, &mut stack, &mut out)?;
+    Ok(out)
+}
+
+/// Normalize a POSIX-style relative path inside a pack (resolving `.` and `..`).
+fn normalize_pack_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Compile a `.spcl` source string to target `.spasm` assembly text for `arch`,
+/// resolving any top-level `include "path";` directives via `resolve`.
+pub fn compile_to_spasm_with_includes<F>(
+    root_name: Option<&str>,
     src: &str,
     arch: Arch,
     defines: &[(String, String)],
-) -> Result<String, LangError> {
-    let prog = parser::parse_program(src)?;
+    resolve: F,
+) -> Result<String, LangError>
+where
+    F: FnMut(Option<&str>, &str) -> Result<(String, String), String>,
+{
+    let expanded = expand_includes(root_name, src, resolve)?;
+    let prog = parser::parse_program(&expanded)?;
     let target = typeck::TargetProps::for_arch(arch);
     let checked = typeck::check_program(&prog, target, defines)?;
     if arch.is_x86_64() {
@@ -68,20 +194,54 @@ pub fn compile_to_spasm(
     }
 }
 
-/// Compile a `.spcl` source string all the way to `SPASM` bytecode for `arch`.
-pub fn compile_to_bytecode(
+/// Compile a `.spcl` source string to target `.spasm` assembly text for `arch`.
+pub fn compile_to_spasm(
     src: &str,
     arch: Arch,
     defines: &[(String, String)],
-) -> Result<Vec<u8>, LangError> {
-    let asm_src = compile_to_spasm(src, arch, defines)?;
+) -> Result<String, LangError> {
+    compile_to_spasm_with_includes(None, src, arch, defines, |_, p| {
+        Err(format!("no include resolver configured for '{p}'"))
+    })
+}
+
+/// Compile a `.spcl` source string all the way to `SPASM` bytecode for `arch`,
+/// resolving any top-level `include "path";` directives via `resolve`.
+pub fn compile_to_bytecode_with_includes<F>(
+    root_name: Option<&str>,
+    src: &str,
+    arch: Arch,
+    defines: &[(String, String)],
+    resolve: F,
+) -> Result<Vec<u8>, LangError>
+where
+    F: FnMut(Option<&str>, &str) -> Result<(String, String), String>,
+{
+    let asm_src = compile_to_spasm_with_includes(root_name, src, arch, defines, resolve)?;
     let mut eff_defs = build_effective_defines(Some(arch), None)
         .map_err(|e| LangError::new(0, 0, e.to_string()))?;
     eff_defs.extend(defines.iter().cloned());
     assemble_with_options(&asm_src, Some(arch), &eff_defs, |inc| {
         Err(format!("unexpected include '{inc}' in compiled .spcl"))
     })
-    .map_err(|e| LangError::new(e.line, 0, format!("assembled .spcl error: {e}\n--- generated .spasm ---\n{asm_src}")))
+    .map_err(|e| {
+        LangError::new(
+            e.line,
+            0,
+            format!("assembled .spcl error: {e}\n--- generated .spasm ---\n{asm_src}"),
+        )
+    })
+}
+
+/// Compile a `.spcl` source string all the way to `SPASM` bytecode for `arch`.
+pub fn compile_to_bytecode(
+    src: &str,
+    arch: Arch,
+    defines: &[(String, String)],
+) -> Result<Vec<u8>, LangError> {
+    compile_to_bytecode_with_includes(None, src, arch, defines, |_, p| {
+        Err(format!("no include resolver configured for '{p}'"))
+    })
 }
 
 /// Resolve and compile a kernel from a `Pack` for `arch`, supporting both `.spasm` and `.spcl`.
@@ -105,9 +265,32 @@ pub fn compile_pack_kernel(
             }
             _ => Vec::new(),
         };
-        compile_to_bytecode(&src, arch, &defs).map_err(|e| {
-            LangError::new(e.line, e.col, format!("{resolved}: {}", e.message))
-        })
+        compile_to_bytecode_with_includes(
+            Some(&resolved),
+            &src,
+            arch,
+            &defs,
+            |cur_file, inc_path| {
+                let mut candidates = Vec::new();
+                if let Some(cur) = cur_file {
+                    if let Some((dir, _)) = cur.rsplit_once('/') {
+                        candidates.push(normalize_pack_path(&format!("{dir}/{inc_path}")));
+                    }
+                }
+                candidates.push(normalize_pack_path(&format!("common/{inc_path}")));
+                candidates.push(normalize_pack_path(inc_path));
+                for cand in &candidates {
+                    if let Some(text) = pack.get_exact(cand).map_err(|e| e.to_string())? {
+                        return Ok((cand.clone(), text));
+                    }
+                }
+                Err(format!(
+                    "not found in pack (tried: {})",
+                    candidates.join(", ")
+                ))
+            },
+        )
+        .map_err(|e| LangError::new(e.line, e.col, format!("{resolved}: {}", e.message)))
     } else {
         pack.assemble_kernel(arch, &resolved, defines_spec)
             .map_err(|e| LangError::new(e.line, 0, e.to_string()))
@@ -498,5 +681,49 @@ mod tests {
         "#;
         let err = compile_to_spasm(early_runtime_ret, Arch::Rdna35Gfx1150, &[]).unwrap_err();
         assert!(err.message.contains("early `return`"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn spcl_includes_diamond_once_and_cycle_detection() {
+        let base_h = "fn double(x: vec<f32>) -> vec<f32> { return x + x; }\n";
+        let a_h = "include \"base.spcl\";\nfn quad(x: vec<f32>) -> vec<f32> { return double(double(x)); }\n";
+        let b_h = "include \"base.spcl\";\nfn plus_double(x: vec<f32>) -> vec<f32> { return x + double(x); }\n";
+        let main = r#"
+            include "a.spcl";
+            include "b.spcl";
+            kernel k(x: ptr<f32>, out: ptr<f32>, n: u32) {
+                let m = lane_id() < n;
+                let v = vload_masked(x, m, 0.0);
+                vstore_masked(out, quad(v) + plus_double(v), m);
+            }
+        "#;
+        let resolver = |_: Option<&str>, path: &str| -> Result<(String, String), String> {
+            match path {
+                "base.spcl" => Ok(("base.spcl".to_owned(), base_h.to_owned())),
+                "a.spcl" => Ok(("a.spcl".to_owned(), a_h.to_owned())),
+                "b.spcl" => Ok(("b.spcl".to_owned(), b_h.to_owned())),
+                other => Err(format!("not found: {other}")),
+            }
+        };
+        for arch in [Arch::Rdna35Gfx1150, Arch::Rdna4Gfx1201, Arch::X86_64Avx512, Arch::X86_64Avx2] {
+            let bc = compile_to_bytecode_with_includes(Some("main.spcl"), main, arch, &[], resolver)
+                .unwrap();
+            assert!(!bc.is_empty());
+        }
+
+        // Cycle check
+        let cyc_err = compile_to_spasm_with_includes(
+            Some("a.spcl"),
+            "include \"b.spcl\";\nkernel k(n: u32) { return; }\n",
+            Arch::Rdna35Gfx1150,
+            &[],
+            |_, p| match p {
+                "a.spcl" => Ok(("a.spcl".to_owned(), "include \"b.spcl\";\n".to_owned())),
+                "b.spcl" => Ok(("b.spcl".to_owned(), "include \"a.spcl\";\n".to_owned())),
+                _ => Err("missing".to_owned()),
+            },
+        )
+        .unwrap_err();
+        assert!(cyc_err.message.contains("cyclic"), "got: {}", cyc_err.message);
     }
 }
