@@ -149,6 +149,14 @@ pub struct Stmt {
 }
 
 #[derive(Debug, Clone)]
+pub enum UnrollHint {
+    None,
+    Full,
+    Factor(Expr),
+    Resolved(u32),
+}
+
+#[derive(Debug, Clone)]
 pub enum StmtKind {
     Let {
         name: String,
@@ -175,6 +183,7 @@ pub enum StmtKind {
         start: Expr,
         end: Expr,
         step: Option<Expr>,
+        unroll: UnrollHint,
         body: Vec<Stmt>,
     },
     While {
@@ -183,6 +192,7 @@ pub enum StmtKind {
     },
     Expr(Expr),
     Asm(AsmBlock),
+    Block(Vec<Stmt>),
     Return,
 }
 

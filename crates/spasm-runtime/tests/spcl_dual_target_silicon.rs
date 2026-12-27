@@ -494,3 +494,141 @@ fn spcl_asm_handover_and_sppack_overlay_dual_target() {
         }
     }
 }
+
+#[test]
+fn spcl_unroll_and_strided_gather_scatter_dual_target() {
+    // Tests: (1) explicit `@unroll` on 0..64 step W, (2) `@unroll(2)` on runtime-bound loop,
+    // (3) `vgather_masked` / `vscatter_masked` with non-contiguous stride (src_nb0 = 8 bytes, dst_nb0 = 12 bytes)
+    let clamp_strided_spcl = r#"
+        kernel clamp_strided(
+            src: ptr<f32>,
+            dst: ptr<f32>,
+            n: u32,
+            src_nb0: u32,
+            dst_nb0: u32,
+            min_val: f32,
+            max_val: f32,
+        ) {
+            let base = gid.x * 64;
+            let vmin = splat(min_val);
+            let vmax = splat(max_val);
+            @unroll for k in 0..64 step W {
+                let idx = base + k;
+                let lanes = idx + lane_id();
+                let m = lanes < n;
+                let soff = lanes * src_nb0;
+                let doff = lanes * dst_nb0;
+                let x = vgather_masked(src, soff, m, 0.0);
+                let y = min(max(x, vmin), vmax);
+                vscatter_masked(dst, doff, y, m);
+            }
+        }
+    "#;
+
+    let runtime_unroll_sum_spcl = r#"
+        kernel sum_unroll2(x: ptr<f32>, out: ptr<f32>, n: u32) {
+            let mut acc = splat(0.0);
+            @unroll(2) for i in 0..n step W {
+                let m = (i + lane_id()) < n;
+                acc = acc + vload_masked(x + i, m, 0.0);
+            }
+            store(out, reduce_sum(acc));
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+
+    // 1) Test strided clamp (src stride = 2 floats = 8B, dst stride = 3 floats = 12B, N = 137)
+    let n = 137usize;
+    let src_stride = 2usize;
+    let dst_stride = 3usize;
+    let src_buf_len = n * src_stride + 16;
+    let dst_buf_len = n * dst_stride + 16;
+    let mut src_data = vec![99.0f32; src_buf_len];
+    for i in 0..n {
+        src_data[i * src_stride] = (i as f32) * 0.1 - 6.0; // spans [-6.0, +7.6]
+    }
+    let min_v = -2.5f32;
+    let max_v = 3.25f32;
+
+    let run_clamp = |dev: &Arc<Device>, arch: Arch| -> Vec<f32> {
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(clamp_strided_spcl, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let bs = dev.alloc_buffer(src_buf_len * 4).unwrap();
+        let bd = dev.alloc_buffer(dst_buf_len * 4).unwrap();
+        write_f32s(&bs, &src_data);
+        write_f32s(&bd, &vec![-777.0f32; dst_buf_len]);
+
+        let mut ka = [0u8; 40];
+        ka[0..8].copy_from_slice(&bs.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bd.gpu_va().to_le_bytes());
+        ka[16..20].copy_from_slice(&(n as u32).to_le_bytes());
+        ka[20..24].copy_from_slice(&((src_stride * 4) as u32).to_le_bytes());
+        ka[24..28].copy_from_slice(&((dst_stride * 4) as u32).to_le_bytes());
+        ka[28..32].copy_from_slice(&min_v.to_le_bytes());
+        ka[32..36].copy_from_slice(&max_v.to_le_bytes());
+
+        q.dispatch_sync(&kern, [n.div_ceil(64) as u32, 1, 1], [wg_x_for_arch(arch), 1, 1], Some(&ka), 5000)
+            .unwrap();
+        read_f32s(&bd, dst_buf_len)
+    };
+
+    let check_clamp = |tag: &str, got: &[f32]| {
+        for i in 0..n {
+            let exp = src_data[i * src_stride].clamp(min_v, max_v);
+            assert!(
+                (got[i * dst_stride] - exp).abs() < 1e-6,
+                "{tag}: clamp mismatch at {i}: got={}, exp={exp}",
+                got[i * dst_stride]
+            );
+            assert_eq!(got[i * dst_stride + 1], -777.0, "{tag}: strided gap clobbered at {i}");
+            assert_eq!(got[i * dst_stride + 2], -777.0, "{tag}: strided gap clobbered at {i}");
+        }
+    };
+
+    check_clamp(cpu_arch.model(), &run_clamp(&cpu, cpu_arch));
+    if cpu_arch.can_execute(Arch::X86_64Avx2) {
+        check_clamp("x86_64_avx2", &run_clamp(&cpu, Arch::X86_64Avx2));
+    }
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        check_clamp(gpu_arch.model(), &run_clamp(gpu_dev, gpu_arch));
+    }
+
+    // 2) Test `@unroll(2)` runtime-bound loop with remainder tail (N = 211)
+    let n2 = 211usize;
+    let x2: Vec<f32> = (0..n2).map(|i| ((i % 17) as f32) * 0.25 - 1.5).collect();
+    let exp_sum: f32 = x2.iter().copied().sum();
+
+    let run_sum = |dev: &Arc<Device>, arch: Arch| -> f32 {
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(runtime_unroll_sum_spcl, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let bx = dev.alloc_buffer(n2 * 4).unwrap();
+        let bo = dev.alloc_buffer(4).unwrap();
+        write_f32s(&bx, &x2);
+        let mut ka = [0u8; 24];
+        ka[0..8].copy_from_slice(&bx.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bo.gpu_va().to_le_bytes());
+        ka[16..20].copy_from_slice(&(n2 as u32).to_le_bytes());
+        q.dispatch_sync(&kern, [1, 1, 1], [wg_x_for_arch(arch), 1, 1], Some(&ka), 5000)
+            .unwrap();
+        read_f32s(&bo, 1)[0]
+    };
+
+    assert!((run_sum(&cpu, cpu_arch) - exp_sum).abs() < 1e-3);
+    if cpu_arch.can_execute(Arch::X86_64Avx2) {
+        assert!((run_sum(&cpu, Arch::X86_64Avx2) - exp_sum).abs() < 1e-3);
+    }
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        assert!((run_sum(gpu_dev, gpu_arch) - exp_sum).abs() < 1e-3);
+        eprintln!(
+            "[spcl_unroll_and_gather_scatter] PASS on CPU ({} + AVX2) + GPU ({})",
+            cpu_arch.model(),
+            gpu_arch.model()
+        );
+    }
+}

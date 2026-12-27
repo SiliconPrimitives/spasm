@@ -287,6 +287,41 @@ impl Parser {
                     span: sp,
                 })
             }
+            TokKind::AtUnroll => {
+                self.bump();
+                let unroll = if self.cur().kind == TokKind::LParen {
+                    self.bump();
+                    let factor = self.parse_expr()?;
+                    self.expect(&TokKind::RParen, "')'")?;
+                    UnrollHint::Factor(factor)
+                } else {
+                    UnrollHint::Full
+                };
+                self.expect(&TokKind::KwFor, "'for' after @unroll")?;
+                let (var, _) = self.expect_ident()?;
+                self.expect(&TokKind::KwIn, "'in'")?;
+                let start = self.parse_expr()?;
+                self.expect(&TokKind::DotDot, "'..'")?;
+                let end = self.parse_expr()?;
+                let step = if self.cur().kind == TokKind::KwStep {
+                    self.bump();
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let body = self.parse_block()?;
+                Ok(Stmt {
+                    kind: StmtKind::For {
+                        var,
+                        start,
+                        end,
+                        step,
+                        unroll,
+                        body,
+                    },
+                    span: sp,
+                })
+            }
             TokKind::KwFor => {
                 self.bump();
                 let (var, _) = self.expect_ident()?;
@@ -307,6 +342,7 @@ impl Parser {
                         start,
                         end,
                         step,
+                        unroll: UnrollHint::None,
                         body,
                     },
                     span: sp,

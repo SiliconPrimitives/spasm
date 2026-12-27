@@ -64,17 +64,22 @@ kernel rms_norm(
 }
 ```
 
-### Target-Independent Host Grids
-For elementwise kernels where the host dispatches a fixed grid across GPU and CPU without querying `W`, iterate a fixed tile size (`64` is divisible by `W = 32, 16, 8, 4`):
+### Target-Independent Host Grids & Explicit Unrolling
+For elementwise kernels where the host dispatches a fixed grid across GPU and CPU without querying `W`, iterate a fixed tile size (`64` is divisible by `W = 32, 16, 8, 4`) with explicit `@unroll`:
 
 ```rust
 let base = gid.x * 64;
-for k in 0..64 step W {
+@unroll for k in 0..64 step W {
     let idx = base + k;
     let m = (idx + lane_id()) < n;
     ...
 }
 ```
+
+- Loops are **rolled by default** (zero surprises in `spasm emit`).
+- `@unroll` fully unrolls a constant-bound `for` loop (compile error if bounds are runtime).
+- `@unroll(N)` (where `N` may be a `const` overridable via `-D`) partially unrolls runtime-bound loops with a rolled remainder tail, and collapses to full unroll when constant `trips <= N`.
+- `@unroll(1)` explicitly forces a rolled loop.
 
 ---
 
@@ -96,6 +101,8 @@ for k in 0..64 step W {
 | `vload_masked(p, m, fallback)` | `(ptr<T>, mask, T) -> vec<T>` | Fault-safe masked load; inactive lanes receive `fallback` |
 | `vstore(p, v)` | `(ptr<T>, vec<T>)` | Contiguous `W`-lane vector store |
 | `vstore_masked(p, v, m)` | `(ptr<T>, vec<T>, mask)` | Fault-safe masked vector store |
+| `vgather_masked(p, byte_offs, m, fallback)` | `(ptr<T>, vec<u32>, mask, T) -> vec<T>` | Fault-safe per-lane byte-offset gather (`global_load` on RDNA, masked lane loop on CPU) |
+| `vscatter_masked(p, byte_offs, v, m)` | `(ptr<T>, vec<u32>, vec<T>, mask)` | Fault-safe per-lane byte-offset scatter |
 | `fma(a, b, c)` | `a * b + c` | Fused multiply-add (`f32` or `vec<f32>`) |
 | `min(a, b)`, `max(a, b)` | `(T, T) -> T` | Scalar or vector min/max |
 | `sqrt(x)`, `rsqrt(x)`, `rcp(x)` | `f32` or `vec<f32>` | Square root, reciprocal sqrt, reciprocal (full FP32 precision) |

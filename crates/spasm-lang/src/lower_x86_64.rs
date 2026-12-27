@@ -39,7 +39,9 @@ const SLOT_GIDZ: u32 = 64;
 const SLOT_GDIMX: u32 = 72;
 const SLOT_GDIMY: u32 = 80;
 const SLOT_LANE_VEC: u32 = 144; // 64 bytes: [rbp - 144 .. rbp - 80]
-const FIRST_LOCAL_SLOT: u32 = 152;
+const SLOT_GATHER_OFF: u32 = 208; // 64 bytes: [rbp - 208 .. rbp - 144]
+const SLOT_GATHER_VAL: u32 = 272; // 64 bytes: [rbp - 272 .. rbp - 208]
+const FIRST_LOCAL_SLOT: u32 = 280;
 
 const ASM_GPRS: &[(&str, &str)] = &[
     ("r8", "r8d"),
@@ -63,6 +65,7 @@ struct X86Lower<'a> {
     // Stack slot watermark (positive offset from rbp, grows by 8)
     perm_slot: u32,
     temp_slot: u32,
+    max_slot: u32,
     // Vector register watermark (4..max_vreg)
     perm_v: u8,
     temp_v: u8,
@@ -80,6 +83,7 @@ pub fn lower_to_x86_64(prog: &CheckedProgram, arch: Arch) -> Result<String, Lang
         body_out: String::with_capacity(4096),
         perm_slot: FIRST_LOCAL_SLOT,
         temp_slot: FIRST_LOCAL_SLOT,
+        max_slot: FIRST_LOCAL_SLOT,
         perm_v: 4,
         temp_v: 4,
         max_vreg,
@@ -168,6 +172,7 @@ impl<'a> X86Lower<'a> {
             _ => {
                 let s = self.perm_slot;
                 self.perm_slot += 8;
+                self.max_slot = self.max_slot.max(self.perm_slot);
                 Loc::Slot(s)
             }
         };
@@ -183,9 +188,7 @@ impl<'a> X86Lower<'a> {
     fn alloc_temp_slot(&mut self) -> u32 {
         let s = self.temp_slot;
         self.temp_slot += 8;
-        if self.temp_slot > self.perm_slot {
-            // Keep track of max frame size via perm_slot? Use a separate max check in assemble_full!
-        }
+        self.max_slot = self.max_slot.max(self.temp_slot);
         s
     }
 
@@ -216,7 +219,7 @@ impl<'a> X86Lower<'a> {
 
     fn assemble_full(&self) -> String {
         let mut out = String::with_capacity(self.body_out.len() + 512);
-        let max_off = self.perm_slot.max(self.temp_slot) + 128; // generous headroom for temps
+        let max_off = self.max_slot.max(self.perm_slot).max(self.temp_slot) + 128;
         // After `push rbp` + 5 callee-saved pushes = 48 bytes from entry rsp (which was 8 mod 16).
         // So rsp is currently 8 mod 16; subtracting `(frame - 40)` rounded so rsp is 16-byte aligned.
         let mut sub_bytes = max_off.saturating_sub(40);
@@ -311,12 +314,17 @@ impl<'a> X86Lower<'a> {
     }
 
     fn lower_block(&mut self, stmts: &[Stmt]) -> Result<(), LangError> {
+        let saved_slot = self.perm_slot;
+        let saved_v = self.perm_v;
         self.scopes.push(HashMap::new());
         for st in stmts {
             self.reset_temps();
             self.lower_stmt(st)?;
         }
         self.scopes.pop();
+        self.perm_slot = saved_slot;
+        self.perm_v = saved_v;
+        self.reset_temps();
         Ok(())
     }
 
@@ -342,6 +350,9 @@ impl<'a> X86Lower<'a> {
 
     fn lower_stmt(&mut self, st: &Stmt) -> Result<(), LangError> {
         match &st.kind {
+            StmtKind::Block(inner) => {
+                self.lower_block(inner)?;
+            }
             StmtKind::Let { name, ty, init, .. } => {
                 let ty = ty.expect("typeck annotates let");
                 let dst = self.alloc_perm(ty)?;
@@ -389,6 +400,7 @@ impl<'a> X86Lower<'a> {
                 start,
                 end,
                 step,
+                unroll,
                 body,
             } => {
                 let (sloc, sty) = self.lower_expr(start, Some(Type::Scalar(ScalarType::U32)))?;
@@ -413,23 +425,66 @@ impl<'a> X86Lower<'a> {
                 let (Loc::Slot(vs), Loc::Slot(es), Loc::Slot(sts)) = (var_loc, end_loc, step_loc) else {
                     unreachable!()
                 };
-                let lbl_loop = self.new_label("for");
-                let lbl_done = self.new_label("endfor");
-                self.raw(format!("{lbl_loop}:"));
-                self.line(format!("mov eax, [rbp - {vs}]"));
-                self.line(format!("cmp eax, [rbp - {es}]"));
-                self.line(format!("{} {lbl_done}", if signed { "jge" } else { "jae" }));
+                let unroll_n = match unroll {
+                    UnrollHint::Resolved(n) => (*n).max(1),
+                    _ => 1,
+                };
+                let done_jcc = if signed { "jge" } else { "jae" };
 
                 self.scopes.push(HashMap::new());
                 self.bind(var, var_loc, sty);
-                self.lower_block(body)?;
-                self.scopes.pop();
 
-                self.line(format!("mov eax, [rbp - {vs}]"));
-                self.line(format!("add eax, [rbp - {sts}]"));
-                self.line(format!("mov [rbp - {vs}], eax"));
-                self.line(format!("jmp {lbl_loop}"));
-                self.raw(format!("{lbl_done}:"));
+                if unroll_n > 1 {
+                    let Loc::Slot(nsts) = self.alloc_perm(sty)? else { unreachable!() };
+                    self.line(format!("mov eax, [rbp - {sts}]"));
+                    self.line(format!("imul eax, eax, {unroll_n}"));
+                    self.line(format!("mov [rbp - {nsts}], eax"));
+
+                    let lbl_main = self.new_label("for_unroll");
+                    let lbl_tail = self.new_label("for_tail");
+                    let lbl_done = self.new_label("endfor");
+                    self.raw(format!("{lbl_main}:"));
+                    self.line(format!("mov eax, [rbp - {vs}]"));
+                    self.line(format!("cmp eax, [rbp - {es}]"));
+                    self.line(format!("{done_jcc} {lbl_done}"));
+                    self.line(format!("mov ecx, [rbp - {es}]"));
+                    self.line("sub ecx, eax");
+                    self.line(format!("cmp ecx, [rbp - {nsts}]"));
+                    self.line(format!("{} {lbl_tail}", if signed { "jl" } else { "jb" }));
+
+                    for _ in 0..unroll_n {
+                        self.lower_block(body)?;
+                        self.line(format!("mov eax, [rbp - {vs}]"));
+                        self.line(format!("add eax, [rbp - {sts}]"));
+                        self.line(format!("mov [rbp - {vs}], eax"));
+                    }
+                    self.line(format!("jmp {lbl_main}"));
+
+                    self.raw(format!("{lbl_tail}:"));
+                    self.line(format!("mov eax, [rbp - {vs}]"));
+                    self.line(format!("cmp eax, [rbp - {es}]"));
+                    self.line(format!("{done_jcc} {lbl_done}"));
+                    self.lower_block(body)?;
+                    self.line(format!("mov eax, [rbp - {vs}]"));
+                    self.line(format!("add eax, [rbp - {sts}]"));
+                    self.line(format!("mov [rbp - {vs}], eax"));
+                    self.line(format!("jmp {lbl_tail}"));
+                    self.raw(format!("{lbl_done}:"));
+                } else {
+                    let lbl_loop = self.new_label("for");
+                    let lbl_done = self.new_label("endfor");
+                    self.raw(format!("{lbl_loop}:"));
+                    self.line(format!("mov eax, [rbp - {vs}]"));
+                    self.line(format!("cmp eax, [rbp - {es}]"));
+                    self.line(format!("{done_jcc} {lbl_done}"));
+                    self.lower_block(body)?;
+                    self.line(format!("mov eax, [rbp - {vs}]"));
+                    self.line(format!("add eax, [rbp - {sts}]"));
+                    self.line(format!("mov [rbp - {vs}], eax"));
+                    self.line(format!("jmp {lbl_loop}"));
+                    self.raw(format!("{lbl_done}:"));
+                }
+                self.scopes.pop();
             }
             StmtKind::While { cond, body } => {
                 let lbl_loop = self.new_label("while");
@@ -850,6 +905,9 @@ impl<'a> X86Lower<'a> {
         rhs: &Expr,
         sp: Span,
     ) -> Result<(Loc, Type), LangError> {
+        if op == BinOp::Add && matches!(rhs.kind, ExprKind::IntLit(0)) {
+            return self.lower_expr(lhs, None);
+        }
         let (lloc, lty) = self.lower_expr(lhs, None)?;
 
         // Pointer + integer element offset
@@ -1375,6 +1433,112 @@ impl<'a> X86Lower<'a> {
                     let rm = self.vreg(mv);
                     self.line(format!("vmaskmovps [rax], {rm}, {rv}"));
                 }
+                Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
+            }
+            "vgather_masked" => {
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                if elem.size_bytes() != 4 {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("x86-64 vgather_masked requires 32-bit element type, got '{elem}'"),
+                    ));
+                }
+                let (Loc::VReg(ov), _) =
+                    self.lower_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?
+                else {
+                    unreachable!()
+                };
+                let (mloc, _) = self.lower_expr(&args[2], Some(Type::Mask))?;
+                let (Loc::Slot(fb), _) = self.lower_expr(&args[3], Some(Type::Scalar(elem)))? else {
+                    unreachable!()
+                };
+                let d = self.alloc_temp_v()?;
+                let (rd, ro) = (self.vreg(d), self.vreg(ov));
+                let mov_int = self.vmov_int();
+                // Pre-fill scratch result buffer with fallback and spill byte offsets
+                if elem == ScalarType::F32 {
+                    self.line(format!("vbroadcastss {rd}, [rbp - {fb}]"));
+                } else {
+                    self.line(format!("vpbroadcastd {rd}, [rbp - {fb}]"));
+                }
+                self.line(format!("vmovups [rbp - {SLOT_GATHER_VAL}], {rd}"));
+                self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ro}"));
+                self.line(format!("mov r9, [rbp - {p}]"));
+                if self.is_avx512() {
+                    let Loc::Slot(ms) = mloc else { unreachable!() };
+                    self.line(format!("mov r10d, [rbp - {ms}]"));
+                } else {
+                    let Loc::VReg(mv) = mloc else { unreachable!() };
+                    let rm = self.vreg(mv);
+                    self.line(format!("vmovmskps r10d, {rm}"));
+                }
+                let lbl_loop = self.new_label("gather");
+                let lbl_skip = self.new_label("gather_skip");
+                let w = self.width();
+                self.line("xor ecx, ecx");
+                self.raw(format!("{lbl_loop}:"));
+                self.line("test r10d, 1");
+                self.line(format!("jz {lbl_skip}"));
+                self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                self.line("mov eax, [r9 + rdx]");
+                self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                self.raw(format!("{lbl_skip}:"));
+                self.line("shr r10d, 1");
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl_loop}"));
+                self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                Ok((Loc::VReg(d), Type::Vec(elem)))
+            }
+            "vscatter_masked" => {
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else { unreachable!() };
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                if elem.size_bytes() != 4 {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("x86-64 vscatter_masked requires 32-bit element type, got '{elem}'"),
+                    ));
+                }
+                let (Loc::VReg(ov), _) =
+                    self.lower_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?
+                else {
+                    unreachable!()
+                };
+                let (Loc::VReg(vv), _) = self.lower_expr(&args[2], Some(Type::Vec(elem)))? else {
+                    unreachable!()
+                };
+                let (mloc, _) = self.lower_expr(&args[3], Some(Type::Mask))?;
+                let (ro, rv) = (self.vreg(ov), self.vreg(vv));
+                let mov_int = self.vmov_int();
+                self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ro}"));
+                self.line(format!("vmovups [rbp - {SLOT_GATHER_VAL}], {rv}"));
+                self.line(format!("mov r9, [rbp - {p}]"));
+                if self.is_avx512() {
+                    let Loc::Slot(ms) = mloc else { unreachable!() };
+                    self.line(format!("mov r10d, [rbp - {ms}]"));
+                } else {
+                    let Loc::VReg(mv) = mloc else { unreachable!() };
+                    let rm = self.vreg(mv);
+                    self.line(format!("vmovmskps r10d, {rm}"));
+                }
+                let lbl_loop = self.new_label("scatter");
+                let lbl_skip = self.new_label("scatter_skip");
+                let w = self.width();
+                self.line("xor ecx, ecx");
+                self.raw(format!("{lbl_loop}:"));
+                self.line("test r10d, 1");
+                self.line(format!("jz {lbl_skip}"));
+                self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                self.line(format!("mov eax, [rbp - {SLOT_GATHER_VAL} + rcx*4]"));
+                self.line("mov [r9 + rdx], eax");
+                self.raw(format!("{lbl_skip}:"));
+                self.line("shr r10d, 1");
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl_loop}"));
                 Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
             }
             "fma" => {

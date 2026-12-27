@@ -241,6 +241,27 @@ impl<'a> CheckCtx<'a> {
                     format!("'{n}' is not a compile-time integer constant"),
                 )),
             },
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => Ok(-self.eval_const_int(expr)?),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let a = self.eval_const_int(lhs)?;
+                let b = self.eval_const_int(rhs)?;
+                match op {
+                    BinOp::Add => Ok(a + b),
+                    BinOp::Sub => Ok(a - b),
+                    BinOp::Mul => Ok(a * b),
+                    BinOp::Div if b != 0 => Ok(a / b),
+                    BinOp::Shl => Ok(a << b),
+                    BinOp::Shr => Ok(a >> b),
+                    _ => Err(LangError::new(
+                        e.span.line,
+                        e.span.col,
+                        "unsupported operator in compile-time integer expression",
+                    )),
+                }
+            }
             _ => Err(LangError::new(
                 e.span.line,
                 e.span.col,
@@ -264,6 +285,25 @@ impl<'a> CheckCtx<'a> {
                     let folded = self.check_block(chosen)?;
                     out.extend(folded);
                 }
+                StmtKind::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    unroll,
+                    body,
+                } => {
+                    let expanded = self.check_for_stmt(
+                        st.span,
+                        var,
+                        start,
+                        end,
+                        step.as_ref(),
+                        unroll,
+                        body,
+                    )?;
+                    out.extend(expanded);
+                }
                 _ => {
                     out.push(self.check_stmt(st)?);
                 }
@@ -271,6 +311,126 @@ impl<'a> CheckCtx<'a> {
         }
         self.scopes.pop();
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_for_stmt(
+        &mut self,
+        sp: Span,
+        var: &str,
+        start: &Expr,
+        end: &Expr,
+        step: Option<&Expr>,
+        unroll: &UnrollHint,
+        body: &[Stmt],
+    ) -> Result<Vec<Stmt>, LangError> {
+        let sty = self.check_expr(start, Some(Type::Scalar(ScalarType::U32)))?;
+        let ety = self.check_expr(end, Some(sty))?;
+        if sty != ety || !matches!(sty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
+            return Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("`for` bounds must be matching u32/i32, got '{sty}' and '{ety}'"),
+            ));
+        }
+        if let Some(se) = step {
+            let stepty = self.check_expr(se, Some(sty))?;
+            if stepty != sty {
+                return Err(LangError::new(
+                    se.span.line,
+                    se.span.col,
+                    format!("`for` step must match loop variable type '{sty}', got '{stepty}'"),
+                ));
+            }
+        }
+
+        let const_bounds = self
+            .eval_const_int(start)
+            .ok()
+            .zip(self.eval_const_int(end).ok())
+            .zip(match step {
+                Some(se) => self.eval_const_int(se).ok(),
+                None => Some(1),
+            });
+
+        let (do_full_unroll, resolved_factor) = match unroll {
+            UnrollHint::None => (false, 1u32),
+            UnrollHint::Full => {
+                if const_bounds.is_none() {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`@unroll` requires compile-time constant `for` bounds and step (use `@unroll(N)` for runtime bounds)",
+                    ));
+                }
+                (true, 1u32)
+            }
+            UnrollHint::Factor(fe) => {
+                let n = self.eval_const_int(fe)?;
+                if !(1..=64).contains(&n) {
+                    return Err(LangError::new(
+                        fe.span.line,
+                        fe.span.col,
+                        format!("`@unroll({n})` factor must be between 1 and 64"),
+                    ));
+                }
+                let n = n as u32;
+                let collapse = if let Some(((s, e), st)) = const_bounds {
+                    st > 0 && e > s && ((e - s + st - 1) / st) <= n as i64
+                } else {
+                    false
+                };
+                (collapse, n)
+            }
+            UnrollHint::Resolved(n) => (false, *n),
+        };
+
+        if do_full_unroll {
+            let ((s, e), st) = const_bounds.unwrap();
+            if st <= 0 {
+                return Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    format!("`@unroll` requires positive step, got {st}"),
+                ));
+            }
+            let trips = if e <= s { 0 } else { (e - s + st - 1) / st };
+            if trips > 64 {
+                return Err(LangError::new(
+                    sp.line,
+                    sp.col,
+                    format!("`@unroll` trip count {trips} exceeds maximum of 64 (use `@unroll(N)` for partial unrolling)"),
+                ));
+            }
+            let mut out = Vec::new();
+            let mut cur = s;
+            while cur < e {
+                let subst_body = subst_ident_stmts(body, var, cur);
+                let checked = self.check_block(&subst_body)?;
+                out.push(Stmt {
+                    kind: StmtKind::Block(checked),
+                    span: sp,
+                });
+                cur += st;
+            }
+            return Ok(out);
+        }
+
+        self.scopes.push(HashMap::new());
+        self.declare(var, sty, false);
+        let checked_body = self.check_block(body)?;
+        self.scopes.pop();
+        Ok(vec![Stmt {
+            kind: StmtKind::For {
+                var: var.to_owned(),
+                start: start.clone(),
+                end: end.clone(),
+                step: step.cloned(),
+                unroll: UnrollHint::Resolved(resolved_factor),
+                body: checked_body,
+            },
+            span: sp,
+        }])
     }
 
     fn check_stmt(&mut self, st: &Stmt) -> Result<Stmt, LangError> {
@@ -352,47 +512,7 @@ impl<'a> CheckCtx<'a> {
                     span: sp,
                 })
             }
-            StmtKind::For {
-                var,
-                start,
-                end,
-                step,
-                body,
-            } => {
-                let sty = self.check_expr(start, Some(Type::Scalar(ScalarType::U32)))?;
-                let ety = self.check_expr(end, Some(sty))?;
-                if sty != ety || !matches!(sty, Type::Scalar(ScalarType::U32 | ScalarType::I32)) {
-                    return Err(LangError::new(
-                        sp.line,
-                        sp.col,
-                        format!("`for` bounds must be matching u32/i32, got '{sty}' and '{ety}'"),
-                    ));
-                }
-                if let Some(se) = step {
-                    let stepty = self.check_expr(se, Some(sty))?;
-                    if stepty != sty {
-                        return Err(LangError::new(
-                            se.span.line,
-                            se.span.col,
-                            format!("`for` step must match loop variable type '{sty}', got '{stepty}'"),
-                        ));
-                    }
-                }
-                self.scopes.push(HashMap::new());
-                self.declare(var, sty, false);
-                let checked_body = self.check_block(body)?;
-                self.scopes.pop();
-                Ok(Stmt {
-                    kind: StmtKind::For {
-                        var: var.clone(),
-                        start: start.clone(),
-                        end: end.clone(),
-                        step: step.clone(),
-                        body: checked_body,
-                    },
-                    span: sp,
-                })
-            }
+            StmtKind::For { .. } | StmtKind::IfConst { .. } => unreachable!(),
             StmtKind::While { cond, body } => {
                 let cty = self.check_expr(cond, Some(Type::Scalar(ScalarType::Bool)))?;
                 if cty != Type::Scalar(ScalarType::Bool) {
@@ -469,8 +589,14 @@ impl<'a> CheckCtx<'a> {
                     span: sp,
                 })
             }
+            StmtKind::Block(inner) => {
+                let checked = self.check_block(inner)?;
+                Ok(Stmt {
+                    kind: StmtKind::Block(checked),
+                    span: sp,
+                })
+            }
             StmtKind::Return => Ok(st.clone()),
-            StmtKind::IfConst { .. } => unreachable!(),
         }
     }
 
@@ -737,6 +863,46 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok(Type::Scalar(ScalarType::U32))
             }
+            "vgather_masked" => {
+                expect_n(4)?;
+                let p = self.check_expr(&args[0], None)?;
+                let Type::Ptr(elem) = p else {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` 1st arg must be `ptr<T>`, got '{p}'")));
+                };
+                let off = self.check_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                if off != Type::Vec(ScalarType::U32) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` 2nd arg (byte offsets) must be `vec<u32>`, got '{off}'")));
+                }
+                let m = self.check_expr(&args[2], Some(Type::Mask))?;
+                if m != Type::Mask {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` 3rd arg must be `mask`, got '{m}'")));
+                }
+                let fb = self.check_expr(&args[3], Some(Type::Scalar(elem)))?;
+                if fb != Type::Scalar(elem) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vgather_masked` fallback must be '{elem}', got '{fb}'")));
+                }
+                Ok(Type::Vec(elem))
+            }
+            "vscatter_masked" => {
+                expect_n(4)?;
+                let p = self.check_expr(&args[0], None)?;
+                let Type::Ptr(elem) = p else {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` 1st arg must be `ptr<T>`, got '{p}'")));
+                };
+                let off = self.check_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                if off != Type::Vec(ScalarType::U32) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` 2nd arg (byte offsets) must be `vec<u32>`, got '{off}'")));
+                }
+                let v = self.check_expr(&args[2], Some(Type::Vec(elem)))?;
+                if v != Type::Vec(elem) {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` value must be `vec<{elem}>`, got '{v}'")));
+                }
+                let m = self.check_expr(&args[3], Some(Type::Mask))?;
+                if m != Type::Mask {
+                    return Err(LangError::new(sp.line, sp.col, format!("`vscatter_masked` 4th arg must be `mask`, got '{m}'")));
+                }
+                Ok(Type::Scalar(ScalarType::U32))
+            }
             "fma" => {
                 expect_n(3)?;
                 let a = self.check_expr(&args[0], None)?;
@@ -787,6 +953,135 @@ impl<'a> CheckCtx<'a> {
             }
             _ => Err(LangError::new(sp.line, sp.col, format!("unknown builtin function '{name}'"))),
         }
+    }
+}
+
+/// Substitute a compile-time unrolled loop variable `var` with `IntLit(val)` in `stmts`,
+/// respecting lexical shadowing.
+fn subst_ident_stmts(stmts: &[Stmt], var: &str, val: i64) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        let kind = match &st.kind {
+            StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                init,
+            } => {
+                let new_init = subst_ident_expr(init, var, val);
+                let res = StmtKind::Let {
+                    name: name.clone(),
+                    mutable: *mutable,
+                    ty: *ty,
+                    init: new_init,
+                };
+                out.push(Stmt {
+                    kind: res,
+                    span: st.span,
+                });
+                if name == var {
+                    // Shadowed for the remainder of this block
+                    out.extend_from_slice(&stmts[out.len()..]);
+                    return out;
+                }
+                continue;
+            }
+            StmtKind::Assign { name, value } => StmtKind::Assign {
+                name: name.clone(),
+                value: subst_ident_expr(value, var, val),
+            },
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => StmtKind::If {
+                cond: subst_ident_expr(cond, var, val),
+                then_body: subst_ident_stmts(then_body, var, val),
+                else_body: subst_ident_stmts(else_body, var, val),
+            },
+            StmtKind::IfConst {
+                cond,
+                then_body,
+                else_body,
+            } => StmtKind::IfConst {
+                cond: subst_ident_expr(cond, var, val),
+                then_body: subst_ident_stmts(then_body, var, val),
+                else_body: subst_ident_stmts(else_body, var, val),
+            },
+            StmtKind::For {
+                var: fvar,
+                start,
+                end,
+                step,
+                unroll,
+                body,
+            } => StmtKind::For {
+                var: fvar.clone(),
+                start: subst_ident_expr(start, var, val),
+                end: subst_ident_expr(end, var, val),
+                step: step.as_ref().map(|e| subst_ident_expr(e, var, val)),
+                unroll: match unroll {
+                    UnrollHint::Factor(e) => UnrollHint::Factor(subst_ident_expr(e, var, val)),
+                    other => other.clone(),
+                },
+                body: if fvar == var {
+                    body.clone()
+                } else {
+                    subst_ident_stmts(body, var, val)
+                },
+            },
+            StmtKind::While { cond, body } => StmtKind::While {
+                cond: subst_ident_expr(cond, var, val),
+                body: subst_ident_stmts(body, var, val),
+            },
+            StmtKind::Expr(e) => StmtKind::Expr(subst_ident_expr(e, var, val)),
+            StmtKind::Asm(ab) => StmtKind::Asm(AsmBlock {
+                inputs: ab.inputs.clone(),
+                inouts: ab.inouts.clone(),
+                scratch_s: ab.scratch_s,
+                scratch_v: ab.scratch_v,
+                targets: ab.targets.clone(),
+                fallback: ab
+                    .fallback
+                    .as_ref()
+                    .map(|fb| subst_ident_stmts(fb, var, val)),
+            }),
+            StmtKind::Block(inner) => StmtKind::Block(subst_ident_stmts(inner, var, val)),
+            StmtKind::Return => StmtKind::Return,
+        };
+        out.push(Stmt {
+            kind,
+            span: st.span,
+        });
+    }
+    out
+}
+
+fn subst_ident_expr(e: &Expr, var: &str, val: i64) -> Expr {
+    let kind = match &e.kind {
+        ExprKind::Ident(n) if n == var => ExprKind::IntLit(val),
+        ExprKind::Unary { op, expr } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(subst_ident_expr(expr, var, val)),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: Box::new(subst_ident_expr(lhs, var, val)),
+            rhs: Box::new(subst_ident_expr(rhs, var, val)),
+        },
+        ExprKind::Cast { expr, ty } => ExprKind::Cast {
+            expr: Box::new(subst_ident_expr(expr, var, val)),
+            ty: *ty,
+        },
+        ExprKind::Call { name, args } => ExprKind::Call {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_ident_expr(a, var, val)).collect(),
+        },
+        other => other.clone(),
+    };
+    Expr {
+        kind,
+        span: e.span,
     }
 }
 

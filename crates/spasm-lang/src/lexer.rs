@@ -27,6 +27,7 @@ pub enum TokKind {
     AtAsm,
     AtTarget,
     AtFallback,
+    AtUnroll,
     // Punctuation
     LParen,
     RParen,
@@ -224,6 +225,7 @@ impl<'a> Lexer<'a> {
                 "asm" => TokKind::AtAsm,
                 "target" => TokKind::AtTarget,
                 "fallback" => TokKind::AtFallback,
+                "unroll" => TokKind::AtUnroll,
                 _ => return Err((span, format!("unknown directive '@{word}'"))),
             };
             return Ok(Token { kind, span });

@@ -330,4 +330,53 @@ mod tests {
         let err = compile_to_spasm(bad, Arch::X86_64Avx512, &[]).unwrap_err();
         assert!(err.message.contains("immutable"), "got: {}", err.message);
     }
+
+    #[test]
+    fn explicit_unroll_and_deferred_wait_load() {
+        let src = r#"
+            kernel fma_unrolled(a: ptr<f32>, b: ptr<f32>, out: ptr<f32>, n: u32, alpha: f32) {
+                let base = gid.x * 64;
+                let va = splat(alpha);
+                @unroll for k in 0..64 step W {
+                    let idx = base + k;
+                    let m = (idx + lane_id()) < n;
+                    let x = vload_masked(a + idx, m, 0.0);
+                    let y = vload_masked(b + idx, m, 0.0);
+                    vstore_masked(out + idx, fma(x, va, y), m);
+                }
+            }
+        "#;
+        let rdna = compile_to_spasm(src, Arch::Rdna35Gfx1150, &[]).unwrap();
+        // Full unroll of 0..64 step 32 -> 2 straight-line chunks, ZERO loop branches!
+        assert!(!rdna.contains(".L_for_"), "expected branchless unroll:\n{rdna}");
+        // 4 global_load_b32 total (2 per chunk), but deferred wait_load emits ONLY 2 vmcnt(0) (1 per chunk)!
+        let loads = rdna.matches("global_load_b32").count();
+        let waits = rdna.matches("s_waitcnt vmcnt(0)").count();
+        assert_eq!(loads, 4, "expected 4 loads:\n{rdna}");
+        assert_eq!(waits, 2, "expected 2 batched wait_loads (1 per pair), got {waits}:\n{rdna}");
+
+        // Must assemble cleanly on all 4 targets (including 8x unroll on AVX2 without exhausting ymm!)
+        for arch in [
+            Arch::Rdna35Gfx1150,
+            Arch::Rdna4Gfx1201,
+            Arch::X86_64Avx512,
+            Arch::X86_64Avx2,
+        ] {
+            let bc = compile_to_bytecode(src, arch, &[]).unwrap();
+            assert!(!bc.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_full_unroll_on_runtime_bound() {
+        let bad = r#"
+            kernel bad(n: u32) {
+                @unroll for i in 0..n step W {
+                    let _m = (i + lane_id()) < n;
+                }
+            }
+        "#;
+        let err = compile_to_spasm(bad, Arch::Rdna35Gfx1150, &[]).unwrap_err();
+        assert!(err.message.contains("compile-time constant"), "got: {}", err.message);
+    }
 }
