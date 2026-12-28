@@ -6,6 +6,7 @@
 //! - `s2..s7`: reserved internal scratch SGPRs (`s[2:3]`, `s[4:5]`, `s[6:7]` even-aligned).
 //! - `v1..v3`: reserved internal scratch VGPRs.
 //! - `v4`:     precomputed `lane_id * 4` byte offset (preserved for the entire kernel).
+//! - `v5`:     precomputed `lane_id * 16` byte offset (when kernel uses `vload4`/`vstore4`).
 //! - `s8..`:   allocated permanent SGPRs (variables, params, gid), followed by per-statement temps.
 //! - `v8..`:   allocated permanent VGPRs (vector variables), followed by per-statement temps.
 
@@ -54,9 +55,279 @@ impl Loc {
     }
 }
 
+struct PtrAnalysis {
+    readonly_roots: HashSet<String>,
+    var_roots: HashMap<String, Option<HashSet<String>>>,
+    uses_b128_lane_off: bool,
+}
+
+impl PtrAnalysis {
+    fn analyze(prog: &CheckedProgram) -> Self {
+        let mut var_roots: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+        let mut param_ptrs: HashSet<String> = HashSet::new();
+        for p in &prog.params {
+            if matches!(p.ty, Type::Ptr(_)) {
+                let mut set = HashSet::new();
+                set.insert(p.name.clone());
+                var_roots.insert(p.name.clone(), Some(set));
+                param_ptrs.insert(p.name.clone());
+            }
+        }
+
+        fn expr_roots(
+            e: &Expr,
+            var_roots: &HashMap<String, Option<HashSet<String>>>,
+        ) -> Option<HashSet<String>> {
+            match &e.kind {
+                ExprKind::Ident(n) => var_roots.get(n).cloned().flatten(),
+                ExprKind::Cast { expr, .. } => expr_roots(expr, var_roots),
+                ExprKind::Binary {
+                    op: BinOp::Add | BinOp::Sub,
+                    lhs,
+                    ..
+                } => expr_roots(lhs, var_roots),
+                ExprKind::Call { name, args } if name == "byte_offset" && !args.is_empty() => {
+                    expr_roots(&args[0], var_roots)
+                }
+                _ => None,
+            }
+        }
+
+        fn merge_var(
+            var_roots: &mut HashMap<String, Option<HashSet<String>>>,
+            name: &str,
+            new_roots: Option<HashSet<String>>,
+        ) -> bool {
+            match (var_roots.get_mut(name), new_roots) {
+                (None, nr) => {
+                    var_roots.insert(name.to_owned(), nr);
+                    true
+                }
+                (Some(None), _) => false,
+                (Some(slot @ Some(_)), None) => {
+                    *slot = None;
+                    true
+                }
+                (Some(Some(existing)), Some(add)) => {
+                    let before = existing.len();
+                    existing.extend(add);
+                    existing.len() != before
+                }
+            }
+        }
+
+        fn walk_prop(
+            stmts: &[Stmt],
+            var_roots: &mut HashMap<String, Option<HashSet<String>>>,
+        ) -> bool {
+            let mut changed = false;
+            for st in stmts {
+                match &st.kind {
+                    StmtKind::Let {
+                        name, ty, init, ..
+                    } => {
+                        if matches!(ty, Some(Type::Ptr(_))) || var_roots.contains_key(name) {
+                            let r = expr_roots(init, var_roots);
+                            changed |= merge_var(var_roots, name, r);
+                        }
+                    }
+                    StmtKind::Assign { name, value } => {
+                        if var_roots.contains_key(name) {
+                            let r = expr_roots(value, var_roots);
+                            changed |= merge_var(var_roots, name, r);
+                        }
+                    }
+                    StmtKind::Block(inner) => changed |= walk_prop(inner, var_roots),
+                    StmtKind::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        changed |= walk_prop(then_body, var_roots);
+                        changed |= walk_prop(else_body, var_roots);
+                    }
+                    StmtKind::For { body, .. } | StmtKind::While { body, .. } => {
+                        changed |= walk_prop(body, var_roots);
+                    }
+                    _ => {}
+                }
+            }
+            changed
+        }
+
+        for _ in 0..8 {
+            if !walk_prop(&prog.body, &mut var_roots) {
+                break;
+            }
+        }
+
+        let mut written_roots: HashSet<String> = HashSet::new();
+        let mut all_written = false;
+        let mut uses_b128_lane_off = false;
+
+        fn scan_expr(
+            e: &Expr,
+            var_roots: &HashMap<String, Option<HashSet<String>>>,
+            written_roots: &mut HashSet<String>,
+            all_written: &mut bool,
+            uses_b128_lane_off: &mut bool,
+        ) {
+            match &e.kind {
+                ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => {
+                    scan_expr(expr, var_roots, written_roots, all_written, uses_b128_lane_off);
+                }
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    scan_expr(lhs, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    scan_expr(rhs, var_roots, written_roots, all_written, uses_b128_lane_off);
+                }
+                ExprKind::Call { name, args } => {
+                    if matches!(
+                        name.as_str(),
+                        "vload4" | "vload4_masked" | "vstore4" | "vstore4_masked"
+                    ) {
+                        *uses_b128_lane_off = true;
+                    }
+                    if matches!(
+                        name.as_str(),
+                        "store"
+                            | "vstore"
+                            | "vstore_masked"
+                            | "vscatter_masked"
+                            | "vscatter_masked_wide"
+                            | "vstore4"
+                            | "vstore4_masked"
+                            | "vscatter4_masked"
+                    ) {
+                        if let Some(roots) = args.first().and_then(|a| expr_roots(a, var_roots)) {
+                            written_roots.extend(roots);
+                        } else {
+                            *all_written = true;
+                        }
+                    }
+                    for a in args {
+                        scan_expr(a, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn scan_stmts(
+            stmts: &[Stmt],
+            var_roots: &HashMap<String, Option<HashSet<String>>>,
+            written_roots: &mut HashSet<String>,
+            all_written: &mut bool,
+            uses_b128_lane_off: &mut bool,
+        ) {
+            for st in stmts {
+                match &st.kind {
+                    StmtKind::Let { init, .. } => {
+                        scan_expr(init, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                    StmtKind::LetQuad { init, .. } => {
+                        scan_expr(init, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                    StmtKind::Assign { value, .. } => {
+                        scan_expr(value, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                    StmtKind::Expr(e) => {
+                        scan_expr(e, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                    StmtKind::Return(Some(e)) => {
+                        scan_expr(e, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                    StmtKind::Block(inner) => {
+                        scan_stmts(inner, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                    StmtKind::If {
+                        cond,
+                        then_body,
+                        else_body,
+                    } => {
+                        scan_expr(cond, var_roots, written_roots, all_written, uses_b128_lane_off);
+                        scan_stmts(then_body, var_roots, written_roots, all_written, uses_b128_lane_off);
+                        scan_stmts(else_body, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                    StmtKind::For {
+                        start,
+                        end,
+                        step,
+                        body,
+                        ..
+                    } => {
+                        scan_expr(start, var_roots, written_roots, all_written, uses_b128_lane_off);
+                        scan_expr(end, var_roots, written_roots, all_written, uses_b128_lane_off);
+                        if let Some(s) = step {
+                            scan_expr(s, var_roots, written_roots, all_written, uses_b128_lane_off);
+                        }
+                        scan_stmts(body, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                    StmtKind::While { cond, body } => {
+                        scan_expr(cond, var_roots, written_roots, all_written, uses_b128_lane_off);
+                        scan_stmts(body, var_roots, written_roots, all_written, uses_b128_lane_off);
+                    }
+                    StmtKind::Asm(_) => {
+                        *all_written = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        scan_stmts(
+            &prog.body,
+            &var_roots,
+            &mut written_roots,
+            &mut all_written,
+            &mut uses_b128_lane_off,
+        );
+
+        let readonly_roots = if all_written {
+            HashSet::new()
+        } else {
+            param_ptrs
+                .into_iter()
+                .filter(|r| !written_roots.contains(r))
+                .collect()
+        };
+
+        Self {
+            readonly_roots,
+            var_roots,
+            uses_b128_lane_off,
+        }
+    }
+
+    fn expr_roots(&self, e: &Expr) -> Option<HashSet<String>> {
+        match &e.kind {
+            ExprKind::Ident(n) => self.var_roots.get(n).cloned().flatten(),
+            ExprKind::Cast { expr, .. } => self.expr_roots(expr),
+            ExprKind::Binary {
+                op: BinOp::Add | BinOp::Sub,
+                lhs,
+                ..
+            } => self.expr_roots(lhs),
+            ExprKind::Call { name, args } if name == "byte_offset" && !args.is_empty() => {
+                self.expr_roots(&args[0])
+            }
+            _ => None,
+        }
+    }
+
+    fn is_readonly_ptr(&self, e: &Expr) -> bool {
+        match self.expr_roots(e) {
+            Some(roots) if !roots.is_empty() => {
+                roots.iter().all(|r| self.readonly_roots.contains(r))
+            }
+            _ => false,
+        }
+    }
+}
+
 struct RdnaLower<'a> {
     arch: Arch,
     prog: &'a CheckedProgram,
+    ptr_analysis: PtrAnalysis,
     out: String,
     // Permanent register watermarks
     perm_s: u8,
@@ -72,10 +343,14 @@ struct RdnaLower<'a> {
     s_gidz: Option<u8>,
     s_wave_id: Option<u8>,
     next_label: u32,
-    // Deferred VMEM load & store tracking
+    // Deferred VMEM load, LDS load, SMEM load & VMEM store tracking
     pending_vloads: [bool; 256],
     pending_half_widens: [Option<ScalarType>; 256],
     any_pending_vloads: bool,
+    pending_ds: [bool; 256],
+    any_pending_ds: bool,
+    pending_sloads: [bool; 128],
+    any_pending_sloads: bool,
     any_pending_vstores: bool,
     pending_store_roots: HashSet<String>,
     pending_store_unknown: bool,
@@ -85,9 +360,11 @@ struct RdnaLower<'a> {
 }
 
 pub fn lower_to_rdna(prog: &CheckedProgram, arch: Arch) -> Result<String, LangError> {
+    let ptr_analysis = PtrAnalysis::analyze(prog);
     let mut ctx = RdnaLower {
         arch,
         prog,
+        ptr_analysis,
         out: String::with_capacity(4096),
         perm_s: 8,
         perm_v: 8,
@@ -102,6 +379,10 @@ pub fn lower_to_rdna(prog: &CheckedProgram, arch: Arch) -> Result<String, LangEr
         pending_vloads: [false; 256],
         pending_half_widens: [None; 256],
         any_pending_vloads: false,
+        pending_ds: [false; 256],
+        any_pending_ds: false,
+        pending_sloads: [false; 128],
+        any_pending_sloads: false,
         any_pending_vstores: false,
         pending_store_roots: HashSet::new(),
         pending_store_unknown: false,
@@ -246,6 +527,8 @@ impl<'a> RdnaLower<'a> {
         } else {
             self.line("s_waitcnt lgkmcnt(0)");
         }
+        self.pending_sloads = [false; 128];
+        self.any_pending_sloads = false;
     }
 
     fn emit_wait_load(&mut self) {
@@ -274,9 +557,28 @@ impl<'a> RdnaLower<'a> {
         self.any_pending_vloads = true;
     }
 
+    fn mark_pending_ds(&mut self, v: u8) {
+        self.pending_ds[v as usize] = true;
+        self.any_pending_ds = true;
+    }
+
+    fn mark_pending_sload(&mut self, s: u8) {
+        self.pending_sloads[s as usize] = true;
+        self.any_pending_sloads = true;
+    }
+
     fn wait_if_pending_v(&mut self, v: u8) {
         if self.pending_vloads[v as usize] {
             self.emit_wait_load();
+        }
+        if self.pending_ds[v as usize] {
+            self.emit_wait_ds();
+        }
+    }
+
+    fn wait_if_pending_s(&mut self, s: u8) {
+        if self.pending_sloads[s as usize] {
+            self.emit_wait_km();
         }
     }
 
@@ -286,16 +588,36 @@ impl<'a> RdnaLower<'a> {
         }
     }
 
+    fn wait_all_pending_ds(&mut self) {
+        if self.any_pending_ds {
+            self.emit_wait_ds();
+        }
+    }
+
+    fn wait_all_pending_sloads(&mut self) {
+        if self.any_pending_sloads {
+            self.emit_wait_km();
+        }
+    }
+
+    fn wait_all_pending_loads(&mut self) {
+        self.wait_all_pending_vloads();
+        self.wait_all_pending_ds();
+        self.wait_all_pending_sloads();
+    }
+
     fn emit_wait_ds(&mut self) {
         if self.is_rdna4() {
             self.line("s_wait_dscnt 0");
         } else {
             self.line("s_waitcnt lgkmcnt(0)");
         }
+        self.pending_ds = [false; 256];
+        self.any_pending_ds = false;
     }
 
     fn emit_barrier(&mut self) {
-        self.wait_all_pending_vloads();
+        self.wait_all_pending_loads();
         self.wait_pending_vstores();
         self.emit_wait_ds();
         if self.is_rdna4() {
@@ -326,7 +648,9 @@ impl<'a> RdnaLower<'a> {
     fn mark_pending_vstore(&mut self, ptr_expr: &Expr) {
         self.any_pending_vstores = true;
         self.has_issued_store = true;
-        if let Some(root) = ptr_root_name(ptr_expr) {
+        if let Some(roots) = self.ptr_analysis.expr_roots(ptr_expr) {
+            self.pending_store_roots.extend(roots);
+        } else if let Some(root) = ptr_root_name(ptr_expr) {
             self.pending_store_roots.insert(root.to_owned());
         } else {
             self.pending_store_unknown = true;
@@ -338,13 +662,94 @@ impl<'a> RdnaLower<'a> {
             return;
         }
         let alias = self.pending_store_unknown
-            || match ptr_root_name(ptr_expr) {
-                Some(root) => self.pending_store_roots.contains(root),
-                None => true,
+            || match self.ptr_analysis.expr_roots(ptr_expr) {
+                Some(roots) if !roots.is_empty() => {
+                    roots.iter().any(|r| self.pending_store_roots.contains(r))
+                }
+                _ => match ptr_root_name(ptr_expr) {
+                    Some(root) => self.pending_store_roots.contains(root),
+                    None => true,
+                },
             };
         if alias {
             self.emit_wait_store();
         }
+    }
+
+    fn try_const_u32(&self, e: &Expr) -> Option<u32> {
+        let v = match &e.kind {
+            ExprKind::IntLit(v) => *v,
+            ExprKind::Ident(n) => match self.prog.consts.get(n) {
+                Some((ConstType::Scalar(ty), ConstVal::Int(v))) if !ty.is_64bit() => *v,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if v >= 0 && v <= u32::MAX as i64 {
+            Some(v as u32)
+        } else {
+            None
+        }
+    }
+
+    /// Lower a pointer expression, folding a trailing constant `+ const_el` or
+    /// `byte_offset(base, const_bytes)` into an immediate byte offset `0..=max_off`.
+    fn lower_ptr_with_offset(
+        &mut self,
+        e: &Expr,
+        max_off: u32,
+    ) -> Result<(u8, ScalarType, u32), LangError> {
+        match &e.kind {
+            ExprKind::Binary {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } => {
+                if let Some(k) = self.try_const_u32(rhs) {
+                    let (ploc, pty) = self.lower_expr(lhs, None)?;
+                    let Type::Ptr(elem) = pty else { unreachable!() };
+                    if let Some(byte_off) = (k as u64).checked_mul(elem.size_bytes() as u64) {
+                        if byte_off <= max_off as u64 {
+                            return Ok((ploc.s64(), elem, byte_off as u32));
+                        }
+                    }
+                    let shift = match elem.size_bytes() {
+                        1 => 0,
+                        2 => 1,
+                        4 => 2,
+                        8 => 3,
+                        _ => unreachable!(),
+                    };
+                    let byte_off64 = (k as u64) << shift;
+                    let tmp = self.alloc_temp_s64()?;
+                    self.line(format!("s_mov_b32 s{tmp}, 0x{:x}", byte_off64 as u32));
+                    self.line(format!(
+                        "s_mov_b32 s{}, 0x{:x}",
+                        tmp + 1,
+                        (byte_off64 >> 32) as u32
+                    ));
+                    let d = self.emit_ptr_add_bytes(
+                        ploc.s64(),
+                        Loc::Sgpr64(tmp),
+                        ScalarType::U64,
+                    )?;
+                    return Ok((d, elem, 0));
+                }
+            }
+            ExprKind::Call { name, args } if name == "byte_offset" && args.len() == 2 => {
+                if let Some(b) = self.try_const_u32(&args[1]) {
+                    if b <= max_off {
+                        let (ploc, pty) = self.lower_expr(&args[0], None)?;
+                        let Type::Ptr(elem) = pty else { unreachable!() };
+                        return Ok((ploc.s64(), elem, b));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let (ploc, pty) = self.lower_expr(e, None)?;
+        let Type::Ptr(elem) = pty else { unreachable!() };
+        Ok((ploc.s64(), elem, 0))
     }
 
     /// If `e` is an RDNA VOP inline constant (`-16..=64` int or `0.0/±0.5/±1.0/±2.0/±4.0` f32),
@@ -765,8 +1170,12 @@ impl<'a> RdnaLower<'a> {
                 }
             }
         }
-        // Precompute `v4 = lane_id * 4` in the shadow of kernarg s_loads (free on all 32-bit vload/vstore!)
+        // Precompute `v4 = lane_id * 4` (and `v5 = lane_id * 16` when b128 is used) in the shadow
+        // of kernarg s_loads!
         self.line("v_lshlrev_b32 v4, 2, v0");
+        if self.ptr_analysis.uses_b128_lane_off {
+            self.line("v_lshlrev_b32 v5, 4, v0");
+        }
         if n_dwords > 0 {
             self.emit_wait_km();
         }
@@ -795,7 +1204,7 @@ impl<'a> RdnaLower<'a> {
 
         // 3) Lower kernel body
         self.lower_block(&self.prog.body)?;
-        self.wait_all_pending_vloads();
+        self.wait_all_pending_loads();
         self.wait_pending_vstores();
         self.line("s_endpgm");
         Ok(())
@@ -810,11 +1219,27 @@ impl<'a> RdnaLower<'a> {
             self.lower_stmt(st)?;
         }
         self.scopes.pop();
-        // If any inner local had a pending load before its VGPR is reclaimed, wait now.
+        // If any inner local had a pending load before its VGPR/SGPR is reclaimed, wait now.
         if self.any_pending_vloads {
             for v in saved_v..self.perm_v {
                 if self.pending_vloads[v as usize] {
                     self.emit_wait_load();
+                    break;
+                }
+            }
+        }
+        if self.any_pending_ds {
+            for v in saved_v..self.perm_v {
+                if self.pending_ds[v as usize] {
+                    self.emit_wait_ds();
+                    break;
+                }
+            }
+        }
+        if self.any_pending_sloads {
+            for s in saved_s..self.perm_s {
+                if self.pending_sloads[s as usize] {
+                    self.emit_wait_km();
                     break;
                 }
             }
@@ -839,11 +1264,7 @@ impl<'a> RdnaLower<'a> {
                 let ty = ty.expect("typeck annotates let");
                 let dst = self.alloc_perm(ty)?;
                 self.reset_temps();
-                let dst_v = match dst {
-                    Loc::Vgpr32(v) => Some(v),
-                    _ => None,
-                };
-                let (src, _) = self.lower_expr_into(init, Some(ty), dst_v)?;
+                let (src, _) = self.lower_expr_into(init, Some(ty), Some(dst))?;
                 self.emit_move(dst, src);
                 self.bind(name, dst, ty);
             }
@@ -860,20 +1281,29 @@ impl<'a> RdnaLower<'a> {
                     unreachable!()
                 };
                 self.wait_vstores_for_ptr(&args[0]);
-                let (ploc, _) = self.lower_expr(&args[0], None)?;
-                let p = ploc.s64();
                 match cname.as_str() {
                     "vload4" => {
-                        self.line("v_lshlrev_b32 v1, 4, v0");
-                        self.line(format!(
-                            "global_load_b128 v[{}:{}], v1, s[{}:{}]",
-                            base_v,
-                            base_v + 3,
-                            p,
-                            p + 1
-                        ));
+                        let (p, _, off) = self.lower_ptr_with_offset(&args[0], 4095)?;
+                        if off > 0 {
+                            self.line(format!(
+                                "global_load_b128 v[{}:{}], v5, s[{}:{}] offset:{off}",
+                                base_v,
+                                base_v + 3,
+                                p,
+                                p + 1
+                            ));
+                        } else {
+                            self.line(format!(
+                                "global_load_b128 v[{}:{}], v5, s[{}:{}]",
+                                base_v,
+                                base_v + 3,
+                                p,
+                                p + 1
+                            ));
+                        }
                     }
                     "vload4_masked" => {
+                        let (p, _, off) = self.lower_ptr_with_offset(&args[0], 4095)?;
                         let (mloc, _) = self.lower_expr(&args[1], Some(Type::Mask))?;
                         let fb_lit = self.try_inline_val_lit(&args[2]);
                         let fbloc = if fb_lit.is_none() {
@@ -892,18 +1322,28 @@ impl<'a> RdnaLower<'a> {
                                 ));
                             }
                         }
-                        self.line("v_lshlrev_b32 v1, 4, v0");
                         self.line(format!("s_and_saveexec_b32 s2, s{}", mloc.s32()));
-                        self.line(format!(
-                            "global_load_b128 v[{}:{}], v1, s[{}:{}]",
-                            base_v,
-                            base_v + 3,
-                            p,
-                            p + 1
-                        ));
+                        if off > 0 {
+                            self.line(format!(
+                                "global_load_b128 v[{}:{}], v5, s[{}:{}] offset:{off}",
+                                base_v,
+                                base_v + 3,
+                                p,
+                                p + 1
+                            ));
+                        } else {
+                            self.line(format!(
+                                "global_load_b128 v[{}:{}], v5, s[{}:{}]",
+                                base_v,
+                                base_v + 3,
+                                p,
+                                p + 1
+                            ));
+                        }
                         self.line("s_mov_b32 exec_lo, s2");
                     }
                     "vgather4_masked" => {
+                        let (p, _, off) = self.lower_ptr_with_offset(&args[0], 4095)?;
                         let (oloc, _) =
                             self.lower_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
                         let (mloc, _) = self.lower_expr(&args[2], Some(Type::Mask))?;
@@ -926,14 +1366,25 @@ impl<'a> RdnaLower<'a> {
                             }
                         }
                         self.line(format!("s_and_saveexec_b32 s2, s{}", mloc.s32()));
-                        self.line(format!(
-                            "global_load_b128 v[{}:{}], v{}, s[{}:{}]",
-                            base_v,
-                            base_v + 3,
-                            oloc.v32(),
-                            p,
-                            p + 1
-                        ));
+                        if off > 0 {
+                            self.line(format!(
+                                "global_load_b128 v[{}:{}], v{}, s[{}:{}] offset:{off}",
+                                base_v,
+                                base_v + 3,
+                                oloc.v32(),
+                                p,
+                                p + 1
+                            ));
+                        } else {
+                            self.line(format!(
+                                "global_load_b128 v[{}:{}], v{}, s[{}:{}]",
+                                base_v,
+                                base_v + 3,
+                                oloc.v32(),
+                                p,
+                                p + 1
+                            ));
+                        }
                         self.line("s_mov_b32 exec_lo, s2");
                     }
                     _ => unreachable!(),
@@ -947,14 +1398,15 @@ impl<'a> RdnaLower<'a> {
                 let (dst, ty) = self.lookup(name).ok_or_else(|| {
                     LangError::new(st.span.line, st.span.col, format!("unknown var '{name}'"))
                 })?;
-                let dst_v = match dst {
-                    Loc::Vgpr32(v) => {
-                        self.wait_if_pending_v(v);
-                        Some(v)
+                match dst {
+                    Loc::Vgpr32(v) => self.wait_if_pending_v(v),
+                    Loc::Sgpr32(s) => self.wait_if_pending_s(s),
+                    Loc::Sgpr64(s) => {
+                        self.wait_if_pending_s(s);
+                        self.wait_if_pending_s(s + 1);
                     }
-                    _ => None,
-                };
-                let (src, _) = self.lower_expr_into(value, Some(ty), dst_v)?;
+                }
+                let (src, _) = self.lower_expr_into(value, Some(ty), Some(dst))?;
                 self.emit_move(dst, src);
             }
             StmtKind::If {
@@ -962,24 +1414,24 @@ impl<'a> RdnaLower<'a> {
                 then_body,
                 else_body,
             } => {
-                self.wait_all_pending_vloads();
+                self.wait_all_pending_loads();
                 let lbl_else = self.new_label("else");
                 let lbl_end = self.new_label("endif");
                 if else_body.is_empty() {
                     self.emit_cond_branch(cond, false, &lbl_end)?;
-                    self.wait_all_pending_vloads();
+                    self.wait_all_pending_loads();
                     self.lower_block(then_body)?;
-                    self.wait_all_pending_vloads();
+                    self.wait_all_pending_loads();
                     self.raw(format!("{lbl_end}:"));
                 } else {
                     self.emit_cond_branch(cond, false, &lbl_else)?;
-                    self.wait_all_pending_vloads();
+                    self.wait_all_pending_loads();
                     self.lower_block(then_body)?;
-                    self.wait_all_pending_vloads();
+                    self.wait_all_pending_loads();
                     self.line(format!("s_branch {lbl_end}"));
                     self.raw(format!("{lbl_else}:"));
                     self.lower_block(else_body)?;
-                    self.wait_all_pending_vloads();
+                    self.wait_all_pending_loads();
                     self.raw(format!("{lbl_end}:"));
                 }
             }
@@ -991,7 +1443,7 @@ impl<'a> RdnaLower<'a> {
                 unroll,
                 body,
             } => {
-                self.wait_all_pending_vloads();
+                self.wait_all_pending_loads();
                 let (sloc, sty) = self.lower_expr(start, Some(Type::Scalar(ScalarType::U32)))?;
                 let signed = matches!(sty, Type::Scalar(ScalarType::I32));
                 let var_loc = self.alloc_perm(sty)?;
@@ -1059,7 +1511,7 @@ impl<'a> RdnaLower<'a> {
                             step_loc.s32()
                         ));
                     }
-                    self.wait_all_pending_vloads();
+                    self.wait_all_pending_loads();
                     self.line(format!("s_branch {lbl_main}"));
 
                     self.raw(format!("{lbl_tail}:"));
@@ -1070,7 +1522,7 @@ impl<'a> RdnaLower<'a> {
                     ));
                     self.line(format!("s_cbranch_scc1 {lbl_done}"));
                     self.lower_block(body)?;
-                    self.wait_all_pending_vloads();
+                    self.wait_all_pending_loads();
                     self.line(format!(
                         "{add_op} s{}, s{}, s{}",
                         var_loc.s32(),
@@ -1090,7 +1542,7 @@ impl<'a> RdnaLower<'a> {
                     ));
                     self.line(format!("s_cbranch_scc1 {lbl_done}"));
                     self.lower_block(body)?;
-                    self.wait_all_pending_vloads();
+                    self.wait_all_pending_loads();
                     self.line(format!(
                         "{add_op} s{}, s{}, s{}",
                         var_loc.s32(),
@@ -1104,17 +1556,17 @@ impl<'a> RdnaLower<'a> {
                 self.scopes.pop();
             }
             StmtKind::While { cond, body } => {
-                self.wait_all_pending_vloads();
+                self.wait_all_pending_loads();
                 let lbl_loop = self.new_label("while");
                 let lbl_done = self.new_label("endwhile");
                 self.raw(format!("{lbl_loop}:"));
                 self.reset_temps();
                 self.emit_cond_branch(cond, false, &lbl_done)?;
-                self.wait_all_pending_vloads();
+                self.wait_all_pending_loads();
                 self.loop_depth += 1;
                 self.lower_block(body)?;
                 self.loop_depth -= 1;
-                self.wait_all_pending_vloads();
+                self.wait_all_pending_loads();
                 self.line(format!("s_branch {lbl_loop}"));
                 self.raw(format!("{lbl_done}:"));
             }
@@ -1122,7 +1574,7 @@ impl<'a> RdnaLower<'a> {
                 let _ = self.lower_expr(e, None)?;
             }
             StmtKind::Asm(ab) => {
-                self.wait_all_pending_vloads();
+                self.wait_all_pending_loads();
                 self.wait_pending_vstores();
                 self.has_issued_store = true;
                 if let Some(raw_asm) = select_asm_target(self.arch, &ab.targets) {
@@ -1179,7 +1631,7 @@ impl<'a> RdnaLower<'a> {
                 }
             }
             StmtKind::Return(_) => {
-                self.wait_all_pending_vloads();
+                self.wait_all_pending_loads();
                 self.wait_pending_vstores();
                 self.line("s_endpgm");
             }
@@ -1191,9 +1643,15 @@ impl<'a> RdnaLower<'a> {
     fn emit_move(&mut self, dst: Loc, src: Loc) {
         match (dst, src) {
             (Loc::Sgpr32(d), Loc::Sgpr32(s)) if d != s => {
+                self.wait_if_pending_s(s);
+                self.wait_if_pending_s(d);
                 self.line(format!("s_mov_b32 s{d}, s{s}"));
             }
             (Loc::Sgpr64(d), Loc::Sgpr64(s)) if d != s => {
+                self.wait_if_pending_s(s);
+                self.wait_if_pending_s(s + 1);
+                self.wait_if_pending_s(d);
+                self.wait_if_pending_s(d + 1);
                 self.line(format!("s_mov_b64 s[{}:{}], s[{}:{}]", d, d + 1, s, s + 1));
             }
             (Loc::Vgpr32(d), Loc::Vgpr32(s)) if d != s => {
@@ -1205,6 +1663,363 @@ impl<'a> RdnaLower<'a> {
         }
     }
 
+    /// True if `e` evaluates to a `vec<f32>`.
+    fn is_vec_f32_expr(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Ident(n) => matches!(self.lookup(n), Some((_, Type::Vec(ScalarType::F32)))),
+            ExprKind::Unary { expr, .. } => self.is_vec_f32_expr(expr),
+            ExprKind::Cast { expr, ty } => {
+                *ty == Type::Vec(ScalarType::F32)
+                    || (*ty == Type::Scalar(ScalarType::F32) && self.is_vec_expr(expr))
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                    && (self.is_vec_f32_expr(lhs) || self.is_vec_f32_expr(rhs))
+            }
+            ExprKind::Call { name, args } => match name.as_str() {
+                "splat" => args.first().is_some_and(|a| self.is_scalar_f32_expr(a)),
+                "bitcast_f32" => args.first().is_some_and(|a| self.is_vec_expr(a)),
+                "fma" | "min" | "max" | "sqrt" | "rsqrt" | "rcp" | "abs" | "exp" | "exp2"
+                | "log2" | "tanh" | "sin" | "cos" | "floor" | "ceil" | "trunc" => {
+                    args.first().is_some_and(|a| self.is_vec_f32_expr(a))
+                }
+                "select" => args.get(1).is_some_and(|a| self.is_vec_f32_expr(a)),
+                "wave_shuffle_xor" => args.first().is_some_and(|a| self.is_vec_f32_expr(a)),
+                "svload" | "svload_at" => {
+                    if let Some(ExprKind::Ident(bname)) = args.first().map(|a| &a.kind) {
+                        self.prog
+                            .shared_bufs
+                            .iter()
+                            .find(|b| b.name == *bname)
+                            .is_some_and(|b| b.elem_ty == ScalarType::F32)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_vec_expr(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Ident(n) => matches!(self.lookup(n), Some((_, Type::Vec(_)))),
+            ExprKind::Unary { expr, .. } => self.is_vec_expr(expr),
+            ExprKind::Cast { expr, ty } => ty.is_vec() || self.is_vec_expr(expr),
+            ExprKind::Binary { lhs, rhs, .. } => self.is_vec_expr(lhs) || self.is_vec_expr(rhs),
+            ExprKind::Call { name, args } => match name.as_str() {
+                "lane_id" | "splat" | "vload" | "vload_masked" | "vgather_masked"
+                | "vgather_masked_wide" | "svload" | "svload_at" | "select"
+                | "wave_shuffle_xor" => true,
+                "fma" | "min" | "max" | "sqrt" | "rsqrt" | "rcp" | "abs" | "exp" | "exp2"
+                | "log2" | "tanh" | "sin" | "cos" | "floor" | "ceil" | "trunc" | "mul_hi"
+                | "bitcast_u32" | "bitcast_f32" => args.first().is_some_and(|a| self.is_vec_expr(a)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// True if `e` evaluates to a scalar `f32`.
+    fn is_scalar_f32_expr(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::FloatLit(_) => true,
+            ExprKind::Ident(n) => {
+                matches!(self.lookup(n), Some((_, Type::Scalar(ScalarType::F32))))
+                    || matches!(self.prog.consts.get(n), Some((_, ConstVal::Float(_))))
+            }
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => self.is_scalar_f32_expr(expr),
+            ExprKind::Cast { expr, ty } => {
+                *ty == Type::Scalar(ScalarType::F32) && !self.is_vec_expr(expr)
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                    && self.is_scalar_f32_expr(lhs)
+                    && !self.is_vec_expr(rhs)
+            }
+            ExprKind::Call { name, args } => match name.as_str() {
+                "fma" | "min" | "max" | "sqrt" | "rsqrt" | "rcp" | "abs" | "exp" | "exp2"
+                | "log2" | "tanh" | "sin" | "cos" | "floor" | "ceil" | "trunc" => {
+                    args.first().is_some_and(|a| self.is_scalar_f32_expr(a))
+                }
+                "reduce_sum" | "reduce_max" | "reduce_min" => {
+                    args.first().is_some_and(|a| self.is_vec_f32_expr(a))
+                }
+                "bitcast_f32" => args.first().is_some_and(|a| !self.is_vec_expr(a)),
+                "sload" => {
+                    if let Some(ExprKind::Ident(bname)) = args.first().map(|a| &a.kind) {
+                        self.prog
+                            .shared_bufs
+                            .iter()
+                            .find(|b| b.name == *bname)
+                            .is_some_and(|b| b.elem_ty == ScalarType::F32)
+                    } else {
+                        false
+                    }
+                }
+                "load" => {
+                    args.first()
+                        .and_then(|a| self.infer_ptr_elem(a))
+                        .is_some_and(|elem| elem.value_type() == ScalarType::F32)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn infer_ptr_elem(&self, e: &Expr) -> Option<ScalarType> {
+        match &e.kind {
+            ExprKind::Ident(n) => match self.lookup(n) {
+                Some((_, Type::Ptr(elem))) => Some(elem),
+                _ => None,
+            },
+            ExprKind::Cast {
+                ty: Type::Ptr(elem),
+                ..
+            } => Some(*elem),
+            ExprKind::Binary {
+                op: BinOp::Add | BinOp::Sub,
+                lhs,
+                ..
+            } => self.infer_ptr_elem(lhs),
+            ExprKind::Call { name, args } if name == "byte_offset" && !args.is_empty() => {
+                self.infer_ptr_elem(&args[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// True if `e` is a scalar `f32` operation that natively runs on VALU (avoiding
+    /// `v_readfirstlane_b32` -> `v_mov_b32` VALU<->SALU round-trips when kept in VGPRs).
+    fn is_scalar_f32_valu_op(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Binary { op, lhs, rhs } => {
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                    && self.is_scalar_f32_expr(lhs)
+                    && !self.is_vec_expr(rhs)
+            }
+            ExprKind::Cast {
+                expr,
+                ty: Type::Scalar(ScalarType::F32),
+            } => !self.is_vec_expr(expr) && !self.is_scalar_f32_expr(expr),
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => self.is_scalar_f32_valu_op(expr),
+            ExprKind::Call { name, args } => match name.as_str() {
+                "fma" | "min" | "max" | "sqrt" | "rsqrt" | "rcp" | "abs" | "exp" | "exp2"
+                | "log2" | "tanh" | "sin" | "cos" | "floor" | "ceil" | "trunc" => {
+                    args.first().is_some_and(|a| self.is_scalar_f32_expr(a))
+                }
+                "reduce_sum" | "reduce_max" | "reduce_min" => {
+                    args.first().is_some_and(|a| self.is_vec_f32_expr(a))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// True if `e` is a compound scalar `f32` VALU tree with at least one nested VALU child.
+    fn is_compound_scalar_f32(&self, e: &Expr) -> bool {
+        if !self.is_scalar_f32_valu_op(e) {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.is_scalar_f32_valu_op(lhs) || self.is_scalar_f32_valu_op(rhs)
+            }
+            ExprKind::Unary { expr, .. } => self.is_scalar_f32_valu_op(expr),
+            ExprKind::Call { name, args } => {
+                if matches!(name.as_str(), "reduce_sum" | "reduce_max" | "reduce_min") {
+                    false
+                } else {
+                    args.iter().any(|a| self.is_scalar_f32_valu_op(a))
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Evaluate a scalar `f32` expression tree directly into VGPR `dst_v` (uniform across all
+    /// 32 lanes), eliminating intermediate `v_readfirstlane_b32` <-> `v_mov_b32` round-trips.
+    fn lower_scalar_f32_in_v(&mut self, e: &Expr, dst_v: u8) -> Result<(), LangError> {
+        debug_assert!(dst_v >= 8);
+        match &e.kind {
+            ExprKind::FloatLit(f) => {
+                if let Some(lit) = rdna_inline_f32_lit(*f) {
+                    self.line(format!("v_mov_b32 v{dst_v}, {lit}"));
+                } else {
+                    self.line(format!("v_mov_b32 v{dst_v}, 0x{:08x}", f.to_bits()));
+                }
+                Ok(())
+            }
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                expr,
+            } if self.is_scalar_f32_valu_op(expr) => {
+                self.lower_scalar_f32_in_v(expr, dst_v)?;
+                self.line(format!("v_xor_b32 v{dst_v}, 0x80000000, v{dst_v}"));
+                Ok(())
+            }
+            ExprKind::Cast {
+                expr,
+                ty: Type::Scalar(ScalarType::F32),
+            } => {
+                let (loc, src_ty) = self.lower_expr(expr, None)?;
+                match src_ty {
+                    Type::Scalar(ScalarType::F32) => {
+                        self.line(format!("v_mov_b32 v{dst_v}, s{}", loc.s32()));
+                    }
+                    Type::Scalar(ScalarType::I32) => {
+                        self.line(format!("v_cvt_f32_i32 v{dst_v}, s{}", loc.s32()));
+                    }
+                    Type::Scalar(ScalarType::U32) => {
+                        self.line(format!("v_cvt_f32_u32 v{dst_v}, s{}", loc.s32()));
+                    }
+                    _ => {
+                        let (sloc, _) = self.lower_cast(loc, src_ty, ScalarType::F32, e.span)?;
+                        self.line(format!("v_mov_b32 v{dst_v}, s{}", sloc.s32()));
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Binary { op, lhs, rhs }
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
+            {
+                let lhs_v = self.is_scalar_f32_valu_op(lhs);
+                let rhs_v = self.is_scalar_f32_valu_op(rhs);
+                // Fast path: one operand is a leaf (inline lit or SGPR) and op is Add/Sub/Mul
+                if !matches!(op, BinOp::Div) && (!lhs_v || !rhs_v) {
+                    let (tree_expr, leaf_expr, leaf_is_lhs) = if rhs_v && !lhs_v {
+                        (rhs, lhs, true)
+                    } else {
+                        (lhs, rhs, false)
+                    };
+                    self.lower_scalar_f32_in_v(tree_expr, dst_v)?;
+                    let src0 = if let Some(lit) = self.try_inline_val_lit(leaf_expr) {
+                        lit
+                    } else {
+                        let (sloc, _) =
+                            self.lower_expr(leaf_expr, Some(Type::Scalar(ScalarType::F32)))?;
+                        format!("s{}", sloc.s32())
+                    };
+                    match op {
+                        BinOp::Add => self.line(format!("v_add_f32 v{dst_v}, {src0}, v{dst_v}")),
+                        BinOp::Mul => self.line(format!("v_mul_f32 v{dst_v}, {src0}, v{dst_v}")),
+                        BinOp::Sub => {
+                            let sop = if leaf_is_lhs {
+                                "v_sub_f32"
+                            } else {
+                                "v_subrev_f32"
+                            };
+                            self.line(format!("{sop} v{dst_v}, {src0}, v{dst_v}"));
+                        }
+                        _ => unreachable!(),
+                    }
+                    return Ok(());
+                }
+                let lv = self.alloc_temp_v32()?;
+                self.lower_scalar_f32_in_v(lhs, lv)?;
+                let rv = self.alloc_temp_v32()?;
+                self.lower_scalar_f32_in_v(rhs, rv)?;
+                match op {
+                    BinOp::Add => self.line(format!("v_add_f32 v{dst_v}, v{lv}, v{rv}")),
+                    BinOp::Sub => self.line(format!("v_sub_f32 v{dst_v}, v{lv}, v{rv}")),
+                    BinOp::Mul => self.line(format!("v_mul_f32 v{dst_v}, v{lv}, v{rv}")),
+                    BinOp::Div => {
+                        self.line(format!("v_rcp_f32 v1, v{rv}"));
+                        self.line(format!("v_mul_f32 v{dst_v}, v{lv}, v1"));
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }
+            ExprKind::Call { name, args } => match name.as_str() {
+                "fma" => {
+                    let av = self.alloc_temp_v32()?;
+                    self.lower_scalar_f32_in_v(&args[0], av)?;
+                    let bv = self.alloc_temp_v32()?;
+                    self.lower_scalar_f32_in_v(&args[1], bv)?;
+                    let cv = self.alloc_temp_v32()?;
+                    self.lower_scalar_f32_in_v(&args[2], cv)?;
+                    self.line(format!("v_fma_f32 v{dst_v}, v{av}, v{bv}, v{cv}"));
+                    Ok(())
+                }
+                "min" | "max" => {
+                    let op = if name == "max" {
+                        self.v_max_f32_op()
+                    } else {
+                        self.v_min_f32_op()
+                    };
+                    let av = self.alloc_temp_v32()?;
+                    self.lower_scalar_f32_in_v(&args[0], av)?;
+                    let bv = self.alloc_temp_v32()?;
+                    self.lower_scalar_f32_in_v(&args[1], bv)?;
+                    self.line(format!("{op} v{dst_v}, v{av}, v{bv}"));
+                    Ok(())
+                }
+                "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin"
+                | "cos" | "floor" | "ceil" | "trunc" => {
+                    if name == "exp" {
+                        if let ExprKind::Unary {
+                            op: UnOp::Neg,
+                            expr: inner,
+                        } = &args[0].kind
+                        {
+                            self.lower_scalar_f32_in_v(inner, dst_v)?;
+                            self.line(format!("v_mul_f32 v1, 0xbfb8aa3b, v{dst_v}"));
+                            self.line(format!("v_exp_f32 v{dst_v}, v1"));
+                            return Ok(());
+                        }
+                    }
+                    self.lower_scalar_f32_in_v(&args[0], dst_v)?;
+                    self.emit_unary_f32_vec(name, dst_v, dst_v);
+                    Ok(())
+                }
+                "reduce_sum" | "reduce_max" | "reduce_min" => {
+                    let (vloc, _) = self.lower_expr(&args[0], None)?;
+                    self.wait_if_pending_v(vloc.v32());
+                    let comb = match name.as_str() {
+                        "reduce_sum" => "v_add_f32",
+                        "reduce_max" => self.v_max_f32_op(),
+                        "reduce_min" => self.v_min_f32_op(),
+                        _ => unreachable!(),
+                    };
+                    self.line(format!("v_mov_b32 v1, v{}", vloc.v32()));
+                    self.line(format!("{comb}_dpp v1, v1, v1 quad_perm:[1,0,3,2]"));
+                    self.line(format!("{comb}_dpp v1, v1, v1 quad_perm:[2,3,0,1]"));
+                    self.line(format!("{comb}_dpp v1, v1, v1 row_xmask:4"));
+                    self.line(format!("{comb}_dpp v1, v1, v1 row_xmask:8"));
+                    self.line("s_mov_b32 s2, 0x76543210");
+                    self.line("s_mov_b32 s3, 0xfedcba98");
+                    self.line("v_permlanex16_b32 v2, v1, s2, s3");
+                    self.line(format!("{comb} v{dst_v}, v1, v2"));
+                    Ok(())
+                }
+                _ => {
+                    let (sloc, _) = self.lower_expr(e, Some(Type::Scalar(ScalarType::F32)))?;
+                    self.line(format!("v_mov_b32 v{dst_v}, s{}", sloc.s32()));
+                    Ok(())
+                }
+            },
+            _ => {
+                if let Some(lit) = self.try_inline_val_lit(e) {
+                    self.line(format!("v_mov_b32 v{dst_v}, {lit}"));
+                } else {
+                    let (sloc, _) = self.lower_expr(e, Some(Type::Scalar(ScalarType::F32)))?;
+                    self.line(format!("v_mov_b32 v{dst_v}, s{}", sloc.s32()));
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn lower_expr(&mut self, e: &Expr, hint: Option<Type>) -> Result<(Loc, Type), LangError> {
         self.lower_expr_into(e, hint, None)
     }
@@ -1213,8 +2028,30 @@ impl<'a> RdnaLower<'a> {
         &mut self,
         e: &Expr,
         hint: Option<Type>,
-        dst_v_hint: Option<u8>,
+        dst_hint: Option<Loc>,
     ) -> Result<(Loc, Type), LangError> {
+        let dst_v_hint = match dst_hint {
+            Some(Loc::Vgpr32(v)) => Some(v),
+            _ => None,
+        };
+        let dst_s32_hint = match dst_hint {
+            Some(Loc::Sgpr32(s)) => Some(s),
+            _ => None,
+        };
+        // Evaluate compound scalar f32 trees entirely in VGPRs with a single v_readfirstlane_b32!
+        if self.is_compound_scalar_f32(e) {
+            let tv = self.alloc_temp_v32()?;
+            self.lower_scalar_f32_in_v(e, tv)?;
+            let d = match dst_s32_hint {
+                Some(s) => {
+                    self.wait_if_pending_s(s);
+                    s
+                }
+                None => self.alloc_temp_s32()?,
+            };
+            self.line(format!("v_readfirstlane_b32 s{d}, v{tv}"));
+            return Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::F32)));
+        }
         let sp = e.span;
         match &e.kind {
             ExprKind::IntLit(v) => {
@@ -1223,31 +2060,64 @@ impl<'a> RdnaLower<'a> {
                     _ => ScalarType::U32,
                 };
                 if st.is_64bit() {
-                    let r = self.alloc_temp_s64()?;
+                    let r = match dst_hint {
+                        Some(Loc::Sgpr64(s)) => {
+                            self.wait_if_pending_s(s);
+                            self.wait_if_pending_s(s + 1);
+                            s
+                        }
+                        _ => self.alloc_temp_s64()?,
+                    };
                     let lo = (*v as u64) as u32;
                     let hi = ((*v as u64) >> 32) as u32;
                     self.line(format!("s_mov_b32 s{r}, 0x{lo:x}"));
                     self.line(format!("s_mov_b32 s{}, 0x{hi:x}", r + 1));
                     Ok((Loc::Sgpr64(r), Type::Scalar(st)))
                 } else {
-                    let r = self.alloc_temp_s32()?;
+                    let r = match dst_s32_hint {
+                        Some(s) => {
+                            self.wait_if_pending_s(s);
+                            s
+                        }
+                        None => self.alloc_temp_s32()?,
+                    };
                     self.line(format!("s_mov_b32 s{r}, 0x{:x}", *v as u32));
                     Ok((Loc::Sgpr32(r), Type::Scalar(st)))
                 }
             }
             ExprKind::FloatLit(f) => {
-                let r = self.alloc_temp_s32()?;
+                let r = match dst_s32_hint {
+                    Some(s) => {
+                        self.wait_if_pending_s(s);
+                        s
+                    }
+                    None => self.alloc_temp_s32()?,
+                };
                 self.line(format!("s_mov_b32 s{r}, 0x{:08x}", f.to_bits()));
                 Ok((Loc::Sgpr32(r), Type::Scalar(ScalarType::F32)))
             }
             ExprKind::BoolLit(b) => {
-                let r = self.alloc_temp_s32()?;
+                let r = match dst_s32_hint {
+                    Some(s) => {
+                        self.wait_if_pending_s(s);
+                        s
+                    }
+                    None => self.alloc_temp_s32()?,
+                };
                 self.line(format!("s_mov_b32 s{r}, {}", if *b { 1 } else { 0 }));
                 Ok((Loc::Sgpr32(r), Type::Scalar(ScalarType::Bool)))
             }
             ExprKind::StrLit(_) => unreachable!("string literals are compile-time only"),
             ExprKind::Ident(name) => {
                 if let Some(pair) = self.lookup(name) {
+                    match pair.0 {
+                        Loc::Sgpr32(s) => self.wait_if_pending_s(s),
+                        Loc::Sgpr64(s) => {
+                            self.wait_if_pending_s(s);
+                            self.wait_if_pending_s(s + 1);
+                        }
+                        Loc::Vgpr32(_) => {}
+                    }
                     return Ok(pair);
                 }
                 if let Some((ConstType::Scalar(cty), cv)) = self.prog.consts.get(name) {
@@ -1367,8 +2237,8 @@ impl<'a> RdnaLower<'a> {
                     )),
                 }
             }
-            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, dst_v_hint, sp),
-            ExprKind::Call { name, args } => self.lower_call(name, args, dst_v_hint, sp),
+            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, dst_hint, sp),
+            ExprKind::Call { name, args } => self.lower_call(name, args, dst_hint, sp),
         }
     }
 
@@ -1509,12 +2379,20 @@ impl<'a> RdnaLower<'a> {
         op: BinOp,
         lhs: &Expr,
         rhs: &Expr,
-        dst_v_hint: Option<u8>,
+        dst_hint: Option<Loc>,
         sp: Span,
     ) -> Result<(Loc, Type), LangError> {
+        let dst_v_hint = match dst_hint {
+            Some(Loc::Vgpr32(v)) => Some(v),
+            _ => None,
+        };
+        let dst_s32_hint = match dst_hint {
+            Some(Loc::Sgpr32(s)) => Some(s),
+            _ => None,
+        };
         // Fold trivial `x + 0` (common after `@unroll for k in 0..64 step W`)
         if op == BinOp::Add && matches!(rhs.kind, ExprKind::IntLit(0)) {
-            return self.lower_expr_into(lhs, None, dst_v_hint);
+            return self.lower_expr_into(lhs, None, dst_hint);
         }
         // Strength-reduce vector/scalar integer `x * splat(2^k)` / `x * 2^k` to 1-cycle shift!
         if op == BinOp::Mul {
@@ -1625,7 +2503,13 @@ impl<'a> RdnaLower<'a> {
             if st.is_int() && !st.is_64bit() {
                 if let Some(imm) = self.try_inline_int_lit(rhs) {
                     let l = lloc.s32();
-                    let d = self.alloc_temp_s32()?;
+                    let d = match dst_s32_hint {
+                        Some(s) => {
+                            self.wait_if_pending_s(s);
+                            s
+                        }
+                        None => self.alloc_temp_s32()?,
+                    };
                     if matches!(
                         op,
                         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
@@ -1690,7 +2574,13 @@ impl<'a> RdnaLower<'a> {
 
         // Mask logical ops
         if lty == Type::Mask && rty == Type::Mask {
-            let d = self.alloc_temp_s32()?;
+            let d = match dst_s32_hint {
+                Some(s) => {
+                    self.wait_if_pending_s(s);
+                    s
+                }
+                None => self.alloc_temp_s32()?,
+            };
             match op {
                 BinOp::LogAnd => self.line(format!("s_and_b32 s{d}, s{}, s{}", lloc.s32(), rloc.s32())),
                 BinOp::LogOr => self.line(format!("s_or_b32 s{d}, s{}, s{}", lloc.s32(), rloc.s32())),
@@ -1715,7 +2605,13 @@ impl<'a> RdnaLower<'a> {
                 op,
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
             ) {
-                let d = self.alloc_temp_s32()?;
+                let d = match dst_s32_hint {
+                    Some(s) => {
+                        self.wait_if_pending_s(s);
+                        s
+                    }
+                    None => self.alloc_temp_s32()?,
+                };
                 let suf = match elem {
                     ScalarType::F32 => "f32",
                     ScalarType::I32 => "i32",
@@ -1989,7 +2885,13 @@ impl<'a> RdnaLower<'a> {
 
         // Scalar 32-bit integer / bool ops (with inline literal folding for -16..=64!)
         let l = lloc.s32();
-        let d = self.alloc_temp_s32()?;
+        let d = match dst_s32_hint {
+            Some(s) => {
+                self.wait_if_pending_s(s);
+                s
+            }
+            None => self.alloc_temp_s32()?,
+        };
         let rhs_imm = self.try_inline_int_lit(rhs);
         let rhs_tok = match rhs_imm {
             Some(v) => v.to_string(),
@@ -2042,9 +2944,21 @@ impl<'a> RdnaLower<'a> {
         &mut self,
         name: &str,
         args: &[Expr],
-        dst_v_hint: Option<u8>,
+        dst_hint: Option<Loc>,
         sp: Span,
     ) -> Result<(Loc, Type), LangError> {
+        let dst_v_hint = match dst_hint {
+            Some(Loc::Vgpr32(v)) => Some(v),
+            _ => None,
+        };
+        let dst_s32_hint = match dst_hint {
+            Some(Loc::Sgpr32(s)) => Some(s),
+            _ => None,
+        };
+        let dst_s64_hint = match dst_hint {
+            Some(Loc::Sgpr64(s)) => Some(s),
+            _ => None,
+        };
         match name {
             "lane_id" => Ok((Loc::Vgpr32(0), Type::Vec(ScalarType::U32))),
             "wave_id" => {
@@ -2095,6 +3009,7 @@ impl<'a> RdnaLower<'a> {
                 let elem = sh.elem_ty;
                 let (iloc, _) = self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
                 let (vloc, _) = self.lower_expr(&args[2], Some(Type::Scalar(elem)))?;
+                self.wait_all_pending_ds();
                 self.line(format!("v_mov_b32 v1, s{}", iloc.s32()));
                 self.line("v_lshlrev_b32 v1, 2, v1");
                 self.line(format!("v_mov_b32 v2, s{}", vloc.s32()));
@@ -2131,7 +3046,7 @@ impl<'a> RdnaLower<'a> {
                 } else {
                     self.line(format!("ds_load_b32 v{d}, v1"));
                 }
-                self.emit_wait_ds();
+                self.mark_pending_ds(d);
                 Ok((Loc::Vgpr32(d), Type::Vec(elem)))
             }
             "svstore" => {
@@ -2147,6 +3062,7 @@ impl<'a> RdnaLower<'a> {
                 let (iloc, _) = self.lower_expr(&args[1], Some(Type::Scalar(ScalarType::U32)))?;
                 let (vloc, _) = self.lower_expr(&args[2], Some(Type::Vec(elem)))?;
                 self.wait_if_pending_v(vloc.v32());
+                self.wait_all_pending_ds();
                 self.line(format!("v_add_nc_u32 v1, s{}, v0", iloc.s32()));
                 self.line("v_lshlrev_b32 v1, 2, v1");
                 if base_off > 0 {
@@ -2180,7 +3096,7 @@ impl<'a> RdnaLower<'a> {
                 } else {
                     self.line(format!("ds_load_b32 v{d}, v1"));
                 }
-                self.emit_wait_ds();
+                self.mark_pending_ds(d);
                 Ok((Loc::Vgpr32(d), Type::Vec(elem)))
             }
             "svstore_at" => {
@@ -2198,6 +3114,7 @@ impl<'a> RdnaLower<'a> {
                 let (vloc, _) = self.lower_expr(&args[2], Some(Type::Vec(elem)))?;
                 self.wait_if_pending_v(iloc.v32());
                 self.wait_if_pending_v(vloc.v32());
+                self.wait_all_pending_ds();
                 self.line(format!("v_lshlrev_b32 v1, 2, v{}", iloc.v32()));
                 if base_off > 0 {
                     self.line(format!(
@@ -2250,6 +3167,15 @@ impl<'a> RdnaLower<'a> {
                 Ok((Loc::Vgpr32(d), vty))
             }
             "splat" => {
+                if self.is_scalar_f32_valu_op(&args[0]) {
+                    let d = match dst_v_hint {
+                        Some(v) => v,
+                        None => self.alloc_temp_v32()?,
+                    };
+                    self.wait_if_pending_v(d);
+                    self.lower_scalar_f32_in_v(&args[0], d)?;
+                    return Ok((Loc::Vgpr32(d), Type::Vec(ScalarType::F32)));
+                }
                 if let Some(lit) = self.try_inline_val_lit(&args[0]) {
                     let st = match &args[0].kind {
                         ExprKind::FloatLit(_) => ScalarType::F32,
@@ -2332,13 +3258,15 @@ impl<'a> RdnaLower<'a> {
             }
             "load" => {
                 self.wait_vstores_for_ptr(&args[0]);
-                let (ploc, pty) = self.lower_expr(&args[0], None)?;
-                let Type::Ptr(elem) = pty else { unreachable!() };
-                let p = ploc.s64();
-                // Read-only prologue uniform 32/64-bit loads can use the scalar K$ (`s_load_b32`/`b64`)
-                // for single-cycle shared-CU hits (e.g. `get_rows`/`set_rows` index table lookups).
-                if self.loop_depth == 0
-                    && !self.has_issued_store
+                // Read-only uniform 32/64-bit loads (prologue or read-only pointer root) use the
+                // scalar K$ (`s_load_b32`/`b64`) with constant offset folding and deferred waits!
+                let can_kcache = (self.loop_depth == 0 && !self.has_issued_store)
+                    || self.ptr_analysis.is_readonly_ptr(&args[0]);
+                let (p, elem, off) = self.lower_ptr_with_offset(
+                    &args[0],
+                    if can_kcache { 0x7ffff } else { 4095 },
+                )?;
+                if can_kcache
                     && matches!(
                         elem,
                         ScalarType::U32
@@ -2349,17 +3277,55 @@ impl<'a> RdnaLower<'a> {
                     )
                 {
                     if elem.is_64bit() {
+                        if let Some(d) = dst_s64_hint
+                            .filter(|&d| d != p && d != p + 1 && d + 1 != p && d + 1 != p + 1)
+                        {
+                            self.wait_if_pending_s(d);
+                            self.wait_if_pending_s(d + 1);
+                            self.line(format!(
+                                "s_load_b64 s[{}:{}], s[{}:{}], 0x{off:x}",
+                                d,
+                                d + 1,
+                                p,
+                                p + 1
+                            ));
+                            self.mark_pending_sload(d);
+                            self.mark_pending_sload(d + 1);
+                            return Ok((Loc::Sgpr64(d), Type::Scalar(elem)));
+                        }
                         let d = self.alloc_temp_s64()?;
-                        self.line(format!("s_load_b64 s[{}:{}], s[{}:{}], 0x0", d, d + 1, p, p + 1));
+                        self.line(format!(
+                            "s_load_b64 s[{}:{}], s[{}:{}], 0x{off:x}",
+                            d,
+                            d + 1,
+                            p,
+                            p + 1
+                        ));
                         self.emit_wait_km();
                         return Ok((Loc::Sgpr64(d), Type::Scalar(elem)));
                     } else {
+                        if let Some(d) = dst_s32_hint.filter(|&d| d != p && d != p + 1) {
+                            self.wait_if_pending_s(d);
+                            self.line(format!("s_load_b32 s{d}, s[{}:{}], 0x{off:x}", p, p + 1));
+                            self.mark_pending_sload(d);
+                            return Ok((Loc::Sgpr32(d), Type::Scalar(elem)));
+                        }
                         let d = self.alloc_temp_s32()?;
-                        self.line(format!("s_load_b32 s{d}, s[{}:{}], 0x0", p, p + 1));
+                        self.line(format!("s_load_b32 s{d}, s[{}:{}], 0x{off:x}", p, p + 1));
                         self.emit_wait_km();
                         return Ok((Loc::Sgpr32(d), Type::Scalar(elem)));
                     }
                 }
+                // Fallback: non-K$ global load (half/byte types or possibly-written pointer)
+                let (p, off) = if off > 4095 {
+                    let tmp = self.alloc_temp_s64()?;
+                    self.line(format!("s_mov_b32 s{tmp}, 0x{off:x}"));
+                    self.line(format!("s_mov_b32 s{}, 0", tmp + 1));
+                    let d = self.emit_ptr_add_bytes(p, Loc::Sgpr64(tmp), ScalarType::U64)?;
+                    (d, 0)
+                } else {
+                    (p, off)
+                };
                 self.line("v_mov_b32 v1, 0");
                 let load_op = match elem {
                     ScalarType::U8 | ScalarType::Bool => "global_load_u8",
@@ -2369,16 +3335,27 @@ impl<'a> RdnaLower<'a> {
                     ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_load_b32",
                     ScalarType::U64 | ScalarType::I64 => "global_load_b64",
                 };
+                let off_s = if off > 0 {
+                    format!(" offset:{off}")
+                } else {
+                    String::new()
+                };
                 if elem.is_64bit() {
                     let d = self.alloc_temp_s64()?;
-                    self.line(format!("{load_op} v[2:3], v1, s[{}:{}]", p, p + 1));
+                    self.line(format!("{load_op} v[2:3], v1, s[{}:{}]{off_s}", p, p + 1));
                     self.emit_wait_load();
                     self.line(format!("v_readfirstlane_b32 s{d}, v2"));
                     self.line(format!("v_readfirstlane_b32 s{}, v3", d + 1));
                     Ok((Loc::Sgpr64(d), Type::Scalar(elem)))
                 } else {
-                    let d = self.alloc_temp_s32()?;
-                    self.line(format!("{load_op} v2, v1, s[{}:{}]", p, p + 1));
+                    let d = match dst_s32_hint {
+                        Some(s) => {
+                            self.wait_if_pending_s(s);
+                            s
+                        }
+                        None => self.alloc_temp_s32()?,
+                    };
+                    self.line(format!("{load_op} v2, v1, s[{}:{}]{off_s}", p, p + 1));
                     self.emit_wait_load();
                     if elem == ScalarType::F16 {
                         self.line("v_cvt_f32_f16 v2, v2");
@@ -2390,10 +3367,8 @@ impl<'a> RdnaLower<'a> {
                 }
             }
             "store" => {
-                let (ploc, pty) = self.lower_expr(&args[0], None)?;
-                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (p, elem, off) = self.lower_ptr_with_offset(&args[0], 4095)?;
                 let (vloc, _) = self.lower_expr(&args[1], Some(Type::Scalar(elem.value_type())))?;
-                let p = ploc.s64();
                 let store_op = match elem {
                     ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => "global_store_b8",
                     ScalarType::U16 | ScalarType::I16 | ScalarType::F16 | ScalarType::BF16 => {
@@ -2402,6 +3377,11 @@ impl<'a> RdnaLower<'a> {
                     ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_store_b32",
                     ScalarType::U64 | ScalarType::I64 => "global_store_b64",
                 };
+                let off_s = if off > 0 {
+                    format!(" offset:{off}")
+                } else {
+                    String::new()
+                };
                 self.line("v_mov_b32 v1, 0");
                 if elem.is_64bit() {
                     let s = vloc.s64();
@@ -2409,7 +3389,7 @@ impl<'a> RdnaLower<'a> {
                     self.line(format!("v_mov_b32 v3, s{}", s + 1));
                     self.line("s_mov_b32 s2, exec_lo");
                     self.line("s_mov_b32 exec_lo, 1");
-                    self.line(format!("{store_op} v1, v[2:3], s[{}:{}]", p, p + 1));
+                    self.line(format!("{store_op} v1, v[2:3], s[{}:{}]{off_s}", p, p + 1));
                     self.line("s_mov_b32 exec_lo, s2");
                 } else {
                     self.line(format!("v_mov_b32 v3, s{}", vloc.s32()));
@@ -2420,7 +3400,7 @@ impl<'a> RdnaLower<'a> {
                     };
                     self.line("s_mov_b32 s2, exec_lo");
                     self.line("s_mov_b32 exec_lo, 1");
-                    self.line(format!("{store_op} v1, v{sv}, s[{}:{}]", p, p + 1));
+                    self.line(format!("{store_op} v1, v{sv}, s[{}:{}]{off_s}", p, p + 1));
                     self.line("s_mov_b32 exec_lo, s2");
                 }
                 self.mark_pending_vstore(&args[0]);
@@ -2428,9 +3408,7 @@ impl<'a> RdnaLower<'a> {
             }
             "vload" => {
                 self.wait_vstores_for_ptr(&args[0]);
-                let (ploc, pty) = self.lower_expr(&args[0], None)?;
-                let Type::Ptr(elem) = pty else { unreachable!() };
-                let p = ploc.s64();
+                let (p, elem, off) = self.lower_ptr_with_offset(&args[0], 4095)?;
                 let d = match dst_v_hint {
                     Some(v) => v,
                     None => self.alloc_temp_v32()?,
@@ -2438,7 +3416,15 @@ impl<'a> RdnaLower<'a> {
                 self.wait_if_pending_v(d);
                 let voff = self.lane_byte_offset_v(elem);
                 let load_op = global_load_op(elem, sp)?;
-                self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}]", p, p + 1));
+                if off > 0 {
+                    self.line(format!(
+                        "{load_op} v{d}, v{voff}, s[{}:{}] offset:{off}",
+                        p,
+                        p + 1
+                    ));
+                } else {
+                    self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}]", p, p + 1));
+                }
                 self.mark_pending_vload(d);
                 if elem.is_half() {
                     self.pending_half_widens[d as usize] = Some(elem);
@@ -2447,8 +3433,7 @@ impl<'a> RdnaLower<'a> {
             }
             "vload_masked" => {
                 self.wait_vstores_for_ptr(&args[0]);
-                let (ploc, pty) = self.lower_expr(&args[0], None)?;
-                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (p, elem, off) = self.lower_ptr_with_offset(&args[0], 4095)?;
                 let val_ty = elem.value_type();
                 let (mloc, _) = self.lower_expr(&args[1], Some(Type::Mask))?;
                 let is_lit_zero = matches!(args[2].kind, ExprKind::FloatLit(f) if f.to_bits() == 0)
@@ -2463,7 +3448,6 @@ impl<'a> RdnaLower<'a> {
                 } else {
                     None
                 };
-                let p = ploc.s64();
                 let d = match dst_v_hint {
                     Some(v) => v,
                     None => self.alloc_temp_v32()?,
@@ -2479,7 +3463,15 @@ impl<'a> RdnaLower<'a> {
                 let voff = self.lane_byte_offset_v(elem);
                 let load_op = global_load_op(elem, sp)?;
                 self.line(format!("s_and_saveexec_b32 s2, s{}", mloc.s32()));
-                self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}]", p, p + 1));
+                if off > 0 {
+                    self.line(format!(
+                        "{load_op} v{d}, v{voff}, s[{}:{}] offset:{off}",
+                        p,
+                        p + 1
+                    ));
+                } else {
+                    self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}]", p, p + 1));
+                }
                 self.line("s_mov_b32 exec_lo, s2");
                 self.mark_pending_vload(d);
                 if elem.is_half() {
@@ -2547,30 +3539,42 @@ impl<'a> RdnaLower<'a> {
                 Ok((Loc::Vgpr32(d), Type::Vec(val_ty)))
             }
             "vstore" => {
-                let (ploc, pty) = self.lower_expr(&args[0], None)?;
-                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (p, elem, off) = self.lower_ptr_with_offset(&args[0], 4095)?;
                 let (vloc, _) = self.lower_expr(&args[1], Some(Type::Vec(elem.value_type())))?;
                 self.wait_if_pending_v(vloc.v32());
                 let sv = self.emit_narrow_half_vec(vloc.v32(), elem);
-                let p = ploc.s64();
                 let voff = self.lane_byte_offset_v(elem);
                 let store_op = global_store_op(elem, sp)?;
-                self.line(format!("{store_op} v{voff}, v{sv}, s[{}:{}]", p, p + 1));
+                if off > 0 {
+                    self.line(format!(
+                        "{store_op} v{voff}, v{sv}, s[{}:{}] offset:{off}",
+                        p,
+                        p + 1
+                    ));
+                } else {
+                    self.line(format!("{store_op} v{voff}, v{sv}, s[{}:{}]", p, p + 1));
+                }
                 self.mark_pending_vstore(&args[0]);
                 Ok((Loc::Sgpr32(2), Type::Scalar(ScalarType::U32)))
             }
             "vstore_masked" => {
-                let (ploc, pty) = self.lower_expr(&args[0], None)?;
-                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (p, elem, off) = self.lower_ptr_with_offset(&args[0], 4095)?;
                 let (vloc, _) = self.lower_expr(&args[1], Some(Type::Vec(elem.value_type())))?;
                 let (mloc, _) = self.lower_expr(&args[2], Some(Type::Mask))?;
                 self.wait_if_pending_v(vloc.v32());
                 let sv = self.emit_narrow_half_vec(vloc.v32(), elem);
-                let p = ploc.s64();
                 let voff = self.lane_byte_offset_v(elem);
                 let store_op = global_store_op(elem, sp)?;
                 self.line(format!("s_and_saveexec_b32 s2, s{}", mloc.s32()));
-                self.line(format!("{store_op} v{voff}, v{sv}, s[{}:{}]", p, p + 1));
+                if off > 0 {
+                    self.line(format!(
+                        "{store_op} v{voff}, v{sv}, s[{}:{}] offset:{off}",
+                        p,
+                        p + 1
+                    ));
+                } else {
+                    self.line(format!("{store_op} v{voff}, v{sv}, s[{}:{}]", p, p + 1));
+                }
                 self.line("s_mov_b32 exec_lo, s2");
                 self.mark_pending_vstore(&args[0]);
                 Ok((Loc::Sgpr32(2), Type::Scalar(ScalarType::U32)))
@@ -2700,8 +3704,7 @@ impl<'a> RdnaLower<'a> {
                 Ok((Loc::Sgpr32(2), Type::Scalar(ScalarType::U32)))
             }
             "vstore4" | "vstore4_masked" => {
-                let (ploc, pty) = self.lower_expr(&args[0], None)?;
-                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (p, elem, off) = self.lower_ptr_with_offset(&args[0], 4095)?;
                 let mut vs = [0u8; 4];
                 for k in 0..4 {
                     let (vloc, _) = self.lower_expr(&args[1 + k], Some(Type::Vec(elem)))?;
@@ -2722,12 +3725,15 @@ impl<'a> RdnaLower<'a> {
                     }
                     t
                 };
-                let p = ploc.s64();
-                self.line("v_lshlrev_b32 v1, 4, v0");
+                let off_s = if off > 0 {
+                    format!(" offset:{off}")
+                } else {
+                    String::new()
+                };
                 if let Some(ml) = mloc {
                     self.line(format!("s_and_saveexec_b32 s2, s{}", ml.s32()));
                     self.line(format!(
-                        "global_store_b128 v1, v[{}:{}], s[{}:{}]",
+                        "global_store_b128 v5, v[{}:{}], s[{}:{}]{off_s}",
                         base_v,
                         base_v + 3,
                         p,
@@ -2736,7 +3742,7 @@ impl<'a> RdnaLower<'a> {
                     self.line("s_mov_b32 exec_lo, s2");
                 } else {
                     self.line(format!(
-                        "global_store_b128 v1, v[{}:{}], s[{}:{}]",
+                        "global_store_b128 v5, v[{}:{}], s[{}:{}]{off_s}",
                         base_v,
                         base_v + 3,
                         p,
@@ -2867,7 +3873,7 @@ impl<'a> RdnaLower<'a> {
                 }
             }
             "bitcast_u32" => {
-                let (aloc, ty) = self.lower_expr_into(&args[0], None, dst_v_hint)?;
+                let (aloc, ty) = self.lower_expr_into(&args[0], None, dst_hint)?;
                 let out_ty = match ty {
                     Type::Vec(ScalarType::F32) => Type::Vec(ScalarType::U32),
                     Type::Scalar(ScalarType::F32) => Type::Scalar(ScalarType::U32),
@@ -2876,7 +3882,7 @@ impl<'a> RdnaLower<'a> {
                 Ok((aloc, out_ty))
             }
             "bitcast_f32" => {
-                let (aloc, ty) = self.lower_expr_into(&args[0], None, dst_v_hint)?;
+                let (aloc, ty) = self.lower_expr_into(&args[0], None, dst_hint)?;
                 let out_ty = match ty {
                     Type::Vec(ScalarType::U32) => Type::Vec(ScalarType::F32),
                     Type::Scalar(ScalarType::U32) => Type::Scalar(ScalarType::F32),
