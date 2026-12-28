@@ -647,6 +647,10 @@ impl<'a> X86Lower<'a> {
             StmtKind::Block(inner) => {
                 self.lower_block(inner)?;
             }
+            StmtKind::DeclUninit { name, ty } => {
+                let dst = self.alloc_perm(*ty)?;
+                self.bind(name, dst, *ty);
+            }
             StmtKind::Let { name, ty, init, .. } => {
                 let ty = ty.expect("typeck annotates let");
                 let dst = self.alloc_perm(ty)?;

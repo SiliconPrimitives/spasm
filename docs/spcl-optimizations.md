@@ -67,7 +67,7 @@ Tracked while systematically porting `ggml-spasm` kernels to `.spcl`:
 4. **Mask reduction predicate (`mask_any(m) -> bool`) & 64-bit per-lane gather/scatter offsets**
    - Unlocks: `col2im_1d`, `upscale_f32` (bilinear antialias per-lane variable-trip loops), `conv_nd`, `conv_transpose_nd`.
 5. **Explicit 4-wide vector load/store (`vload4` / `vstore4` → `global_load_b128` / `global_store_b128`)**
-   - Unlocks high-throughput `b128` fast paths: `cpy_f32_vec`, `get_rows_f32_vec`, `binop_vec_f32`, `binop_bcast0_vec_f32`, `glu_vec_f32`, `ssm_conv_state_silu_f32`, `hc_write_mix_f32`, `rms_norm_f32` (single-pass register-cached).
+   - Unlocks high-throughput `b128` fast paths: `cpy_f32_vec`, `get_rows_f32_vec`, `binop_vec_f32`, `binop_bcast0_vec_f32`, `glu_vec_f32`, `ssm_conv_state_silu_f32`, `hc_write_mix_f32`, `shared_expert_gate_f32`, `rms_norm_f32` (single-pass register-cached), `soft_max_f32_wg256`.
 6. **Wave-lane shuffle / butterfly primitive (`wave_shuffle_xor(v, mask)`)**
    - Unlocks: `fwht_f32`, `argsort_f32`, `argsort_bitonic_step`, `top_k_smallk_f32`, `topk_moe_f32`.
 
@@ -84,3 +84,5 @@ Tracked from BEFORE (`.spasm`) vs AFTER (`.spcl`) benchmarks on `SPASM0` (`gfx11
 | `group_norm_f32` | `GROUP_NORM(3×1×1×65537)` | 0.74 GB/s (1968 us) | 0.44 GB/s (3297 us) | 0.60× | Same tiny-`ne0` wave underfill + 8-wave LDS `sload` loop vs `ds_load_b128` |
 | `conv_2d_dw` | `CONV_2D_DW(512×512×256, cwhn=0)` | 45.68 GB/s (10.9 ms) | 37.54 GB/s (13.3 ms) | 0.82× | `load(pk_xy)` inside loop missed scalar K$ (`s_load_b32` needs read-only root pre-scan instead of `loop_depth == 0`) + `nbs0 == 4` shift fast path |
 | `sum_all` | `SUM(8192×8192)` | 2.98 GB/s | 2.77 GB/s | 0.93× | `dtype`/`nb0` branch inside inner loop + loop-invariant 64-bit ptr induction |
+| `soft_max_f32` | `SOFT_MAX(64×64×20)` / `(77×64×20)` | 3.96 / 4.30 us | 5.78 / 5.88 us | 0.69× / 0.73× | Tiny L2-resident 4-chunk path recomputes masks & runs 4× `v_exp_f32` unconditionally (shared `exec_lo` mask regions + skip chunks > `ne00` + `lower_scalar_f32_in_v`); note `ne=[16,65537]` improved **1.22×** (149→122 us) |
+| `solve_tri_f32` | `SOLVE_TRI(64×64×4×4)` / `(128×128×4×2)` | 110.5 / 382.2 us | 191.4 / 712.6 us | 0.58× / 0.54× | Inner `t`-loop `load(A_row + t)` misses scalar K$ (`s_load_b32`) and stalls `vmcnt(0)` before `vload_masked(X_t)` (2× serialized load latency) + per-iter `mul_wide(t, X_nb1)` instead of pointer induction |

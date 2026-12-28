@@ -247,6 +247,10 @@ pub enum StmtKind {
     Expr(Expr),
     Asm(AsmBlock),
     Block(Vec<Stmt>),
+    DeclUninit {
+        name: String,
+        ty: Type,
+    },
     Shared(SharedDecl),
     Return(Option<Expr>),
 }

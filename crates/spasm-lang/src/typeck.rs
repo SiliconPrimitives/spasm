@@ -378,37 +378,6 @@ fn eval_const_int_map(
     }
 }
 
-fn zero_expr_for_type(ty: Type, sp: Span) -> Option<Expr> {
-    let kind = match ty {
-        Type::Scalar(ScalarType::F32) => ExprKind::FloatLit(0.0),
-        Type::Scalar(ScalarType::Bool) => ExprKind::BoolLit(false),
-        Type::Scalar(_) => ExprKind::IntLit(0),
-        Type::Vec(s) => {
-            let inner = zero_expr_for_type(Type::Scalar(s), sp)?;
-            ExprKind::Call {
-                name: "splat".to_owned(),
-                args: vec![inner],
-            }
-        }
-        Type::Mask => ExprKind::Binary {
-            op: BinOp::Lt,
-            lhs: Box::new(Expr {
-                kind: ExprKind::Call {
-                    name: "lane_id".to_owned(),
-                    args: Vec::new(),
-                },
-                span: sp,
-            }),
-            rhs: Box::new(Expr {
-                kind: ExprKind::IntLit(0),
-                span: sp,
-            }),
-        },
-        Type::Ptr(_) | Type::Shared(_) => return None,
-    };
-    Some(Expr { kind, span: sp })
-}
-
 fn stmts_contain_return(stmts: &[Stmt]) -> Option<Span> {
     for st in stmts {
         match &st.kind {
@@ -859,6 +828,11 @@ impl<'a> CheckCtx<'a> {
                     kind: StmtKind::Block(checked),
                     span: sp,
                 });
+                Ok(())
+            }
+            StmtKind::DeclUninit { name, ty } => {
+                self.declare(name, *ty, true);
+                out.push(st.clone());
                 Ok(())
             }
             StmtKind::Return(opt_expr) => match (self.in_fn_ret, opt_expr) {
@@ -2034,46 +2008,38 @@ impl<'a> CheckCtx<'a> {
             unreachable!();
         };
 
-        if let Some(zero_init) = zero_expr_for_type(ret_ty, sp) {
-            // Allocate result variable in caller scope and wrap fn body in `StmtKind::Block`
-            // so all inner vector/scalar temps are reclaimed immediately upon exit.
-            let res_name = format!("__fn_res_{id}");
-            self.declare(&res_name, ret_ty, true);
-            self.pending_pre_stmts.push(Stmt {
-                kind: StmtKind::Let {
-                    name: res_name.clone(),
-                    mutable: true,
-                    ty: Some(ret_ty),
-                    init: zero_init,
-                },
+        // Allocate uninitialized result variable in caller scope and wrap fn body in
+        // `StmtKind::Block` so all inner params/locals (including `ptr<T>` returns!) are
+        // reclaimed immediately upon exit without any dead zero-init move.
+        let res_name = format!("__fn_res_{id}");
+        self.declare(&res_name, ret_ty, true);
+        self.pending_pre_stmts.push(Stmt {
+            kind: StmtKind::DeclUninit {
+                name: res_name.clone(),
+                ty: ret_ty,
+            },
+            span: sp,
+        });
+        let mut block_stmts = param_lets;
+        block_stmts.extend(checked_body);
+        block_stmts.push(Stmt {
+            kind: StmtKind::Assign {
+                name: res_name.clone(),
+                value: ret_expr,
+            },
+            span: ret_stmt.span,
+        });
+        self.pending_pre_stmts.push(Stmt {
+            kind: StmtKind::Block(block_stmts),
+            span: sp,
+        });
+        Ok((
+            Expr {
+                kind: ExprKind::Ident(res_name),
                 span: sp,
-            });
-            let mut block_stmts = param_lets;
-            block_stmts.extend(checked_body);
-            block_stmts.push(Stmt {
-                kind: StmtKind::Assign {
-                    name: res_name.clone(),
-                    value: ret_expr,
-                },
-                span: ret_stmt.span,
-            });
-            self.pending_pre_stmts.push(Stmt {
-                kind: StmtKind::Block(block_stmts),
-                span: sp,
-            });
-            Ok((
-                Expr {
-                    kind: ExprKind::Ident(res_name),
-                    span: sp,
-                },
-                ret_ty,
-            ))
-        } else {
-            // `ptr<T>` return (no zero literal): hoist setup statements directly and return the pointer expression.
-            self.pending_pre_stmts.extend(param_lets);
-            self.pending_pre_stmts.extend(checked_body);
-            Ok((ret_expr, ret_ty))
-        }
+            },
+            ret_ty,
+        ))
     }
 }
 
@@ -2227,6 +2193,10 @@ impl FnRenamer {
                     span: sd.span,
                 }),
                 StmtKind::Block(inner) => StmtKind::Block(self.rename_block(inner)),
+                StmtKind::DeclUninit { name, ty } => StmtKind::DeclUninit {
+                    name: name.clone(),
+                    ty: *ty,
+                },
                 StmtKind::Return(opt) => {
                     StmtKind::Return(opt.as_ref().map(|e| self.rename_expr(e)))
                 }
@@ -2398,6 +2368,10 @@ fn subst_ident_stmts(stmts: &[Stmt], var: &str, val: i64) -> Vec<Stmt> {
                 span: sd.span,
             }),
             StmtKind::Block(inner) => StmtKind::Block(subst_ident_stmts(inner, var, val)),
+            StmtKind::DeclUninit { name, ty } => StmtKind::DeclUninit {
+                name: name.clone(),
+                ty: *ty,
+            },
             StmtKind::Return(opt) => {
                 StmtKind::Return(opt.as_ref().map(|e| subst_ident_expr(e, var, val)))
             }
