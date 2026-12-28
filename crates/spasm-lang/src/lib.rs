@@ -6,10 +6,13 @@
 //! `x86_64_avx512`). Zero external dependencies.
 
 pub mod ast;
+pub mod ir;
 pub mod lexer;
 pub mod lower_rdna;
 pub mod lower_x86_64;
+pub mod opt;
 pub mod parser;
+pub mod regalloc;
 pub mod typeck;
 
 use spasm_isa::{assemble_with_options, build_effective_defines, parse_defines, Arch, Pack};
