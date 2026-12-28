@@ -1138,7 +1138,7 @@ impl<'a> RdnaLower<'a> {
             .max()
             .unwrap_or(0);
         let total_dwords = (used_kernarg_bytes / 4) as u8;
-        let preload_dwords = if total_dwords > 32 { 24 } else { total_dwords };
+        let preload_dwords = if total_dwords > 20 { 16 } else { total_dwords };
         let preload_bytes = (preload_dwords as u32) * 4;
         let mut sub32_fixups: Vec<(u8, u8, u32, ScalarType)> = Vec::new();
         if preload_dwords > 0 {
