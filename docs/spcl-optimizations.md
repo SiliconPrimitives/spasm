@@ -51,3 +51,36 @@ Tracks backend lowering optimizations in `crates/spasm-lang` (`lower_rdna.rs` an
    - Currently all x86-64 uniform scalars live in `[rbp - slot]` stack slots; keeping loop counters and base pointers in callee-saved GPRs (`rbx`, `r13`–`r15`) would reduce L1 store-forwarding traffic on tight CPU loops.
 7. **x86-64 `vexp2` / `vtanh` fast-path reuse & constant pool hoisting**
    - Hoist repeated `vbroadcastss` float constants out of loops into dedicated `zmm`/`ymm` registers when register pressure permits.
+
+---
+
+## Missing Compiler Features (Porting Backlog)
+
+Tracked while systematically porting `ggml-spasm` kernels to `.spcl`:
+
+1. **Integer vector horizontal reductions (`reduce_sum` / `reduce_min` / `reduce_max` on `vec<u32>` / `vec<i32>`)**
+   - Unlocks: `argmax_f32` (`reduce_max(f32)` + `reduce_min(u32)` for smallest-index tie-breaking), `count_equal_i32` (`reduce_sum(u32)`).
+2. **x86-64 vector bit-shifts (`<<`, `>>` on `vec<u32>` / `vec<i32>`)** *(RDNA already supports them)*
+   - Unlocks: `binop_4d`, `inkling_conv_f32`, `dflash2_conv_f32`, bitonic sort / radix top-k kernels.
+3. **Indexed shared-memory gather/scatter (`svload_at(buf, vec_idx)` / `svstore_at(buf, vec_idx, val)`)**
+   - Unlocks: `transpose_f32` (32×32 LDS tiled transpose), `cpy_f32_transpose2d`, bitonic local sort (`argsort_bitonic_local4096`), `top_k_mwg_hist` / `top_k_radix_f32`.
+4. **Mask reduction predicate (`mask_any(m) -> bool`) & 64-bit per-lane gather/scatter offsets**
+   - Unlocks: `col2im_1d`, `upscale_f32` (bilinear antialias per-lane variable-trip loops), `conv_nd`, `conv_transpose_nd`.
+5. **Explicit 4-wide vector load/store (`vload4` / `vstore4` → `global_load_b128` / `global_store_b128`)**
+   - Unlocks high-throughput `b128` fast paths: `cpy_f32_vec`, `get_rows_f32_vec`, `binop_vec_f32`, `binop_bcast0_vec_f32`, `glu_vec_f32`, `ssm_conv_state_silu_f32`, `hc_write_mix_f32`, `rms_norm_f32` (single-pass register-cached).
+6. **Wave-lane shuffle / butterfly primitive (`wave_shuffle_xor(v, mask)`)**
+   - Unlocks: `fwht_f32`, `argsort_f32`, `argsort_bitonic_step`, `top_k_smallk_f32`, `topk_moe_f32`.
+
+---
+
+## Ported Kernel Performance Gaps (Phase 3 Optimization Targets)
+
+Tracked from BEFORE (`.spasm`) vs AFTER (`.spcl`) benchmarks on `SPASM0` (`gfx1150`):
+
+| Kernel | Benchmark | BEFORE | AFTER | Ratio | Root Cause & Planned Fix |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `l2_norm_f32` | `L2_NORM(128×2048)` | 145.6 GB/s | 132.4 GB/s | 0.91× | Scalar `f32` VALU↔SALU round-trips (`lower_scalar_f32_in_v`) + loop-invariant 64-bit ptr induction |
+| `group_norm_f32` | `GROUP_NORM(9×9×1280)` | 47.33 GB/s (16.3 us) | 10.49 GB/s (73.7 us) | 0.22× | Small `ne0=9` under-fills 32-lane waves; add contiguous 1D flattened fast path (`nbs1 == ne0*4 && nbs2 == ne0*ne1*4`) |
+| `group_norm_f32` | `GROUP_NORM(3×1×1×65537)` | 0.74 GB/s (1968 us) | 0.44 GB/s (3297 us) | 0.60× | Same tiny-`ne0` wave underfill + 8-wave LDS `sload` loop vs `ds_load_b128` |
+| `conv_2d_dw` | `CONV_2D_DW(512×512×256, cwhn=0)` | 45.68 GB/s (10.9 ms) | 37.54 GB/s (13.3 ms) | 0.82× | `load(pk_xy)` inside loop missed scalar K$ (`s_load_b32` needs read-only root pre-scan instead of `loop_depth == 0`) + `nbs0 == 4` shift fast path |
+| `sum_all` | `SUM(8192×8192)` | 2.98 GB/s | 2.77 GB/s | 0.93× | `dtype`/`nb0` branch inside inner loop + loop-invariant 64-bit ptr induction |
