@@ -63,13 +63,13 @@ Tracked while systematically porting `ggml-spasm` kernels to `.spcl`:
 2. **x86-64 vector bit-shifts (`<<`, `>>` on `vec<u32>` / `vec<i32>`)** *(RDNA already supports them)*
    - Unlocks: `binop_4d`, `inkling_conv_f32`, `dflash2_conv_f32`, bitonic sort / radix top-k kernels.
 3. **Indexed shared-memory gather/scatter (`svload_at(buf, vec_idx)` / `svstore_at(buf, vec_idx, val)`)**
-   - Unlocks: `transpose_f32` (32×32 LDS tiled transpose), `cpy_f32_transpose2d`, bitonic local sort (`argsort_bitonic_local4096`), `top_k_mwg_hist` / `top_k_radix_f32`.
+   - Unlocks: `transpose_f32` (32×32 LDS tiled transpose), `cpy_f32_transpose2d`, `cumsum_f32`, `ssm_conv_f32_tiled` (32×33 LDS transpose), `argsort_bitonic_local4096`.
 4. **Mask reduction predicate (`mask_any(m) -> bool`) & 64-bit per-lane gather/scatter offsets**
-   - Unlocks: `col2im_1d`, `upscale_f32` (bilinear antialias per-lane variable-trip loops), `conv_nd`, `conv_transpose_nd`.
+   - Unlocks: `mrope_f32`, `rope_ext`, `col2im_1d`, `upscale_f32` (bilinear antialias per-lane variable-trip loops), `conv_transpose_nd`, `im2col`, `im2col_1d_flat`, `concat_f32_flat`.
 5. **Explicit 4-wide vector load/store (`vload4` / `vstore4` → `global_load_b128` / `global_store_b128`)**
-   - Unlocks high-throughput `b128` fast paths: `cpy_f32_vec`, `get_rows_f32_vec`, `binop_vec_f32`, `binop_bcast0_vec_f32`, `glu_vec_f32`, `ssm_conv_state_silu_f32`, `hc_write_mix_f32`, `shared_expert_gate_f32`, `rms_norm_f32` (single-pass register-cached), `soft_max_f32_wg256`.
+   - Unlocks high-throughput `b128` fast paths: `cpy_f32_vec`, `get_rows_f32_vec`, `binop_vec_f32`, `binop_bcast0_vec_f32`, `glu_vec_f32`, `ssm_conv_state_silu_f32`, `hc_write_mix_f32`, `hc_read_rms_norm_mul_f32`, `shared_expert_gate_f32`, `inkling_ctrl_down_f32`, `inkling_mix_f32`, `rms_norm_f32`, `rms_norm_f32_w32`, `rms_norm_mul_f32`, `rms_norm_mul_f32_w32`, `add_rms_norm_mul_f32`, `soft_max_f32_wg256`, `gated_delta_net_128_*`.
 6. **Wave-lane shuffle / butterfly primitive (`wave_shuffle_xor(v, mask)`)**
-   - Unlocks: `fwht_f32`, `argsort_f32`, `argsort_bitonic_step`, `top_k_smallk_f32`, `topk_moe_f32`.
+   - Unlocks: `fwht_f32`, `argsort_f32`, `argsort_bitonic_step`, `top_k_smallk_f32`, `topk_moe_f32`, `top_k_stage`, `inkling_rel_bias_f32`, `inkling_ctrl_apply_f32`.
 
 ---
 
@@ -86,3 +86,5 @@ Tracked from BEFORE (`.spasm`) vs AFTER (`.spcl`) benchmarks on `SPASM0` (`gfx11
 | `sum_all` | `SUM(8192×8192)` | 2.98 GB/s | 2.77 GB/s | 0.93× | `dtype`/`nb0` branch inside inner loop + loop-invariant 64-bit ptr induction |
 | `soft_max_f32` | `SOFT_MAX(64×64×20)` / `(77×64×20)` | 3.96 / 4.30 us | 5.78 / 5.88 us | 0.69× / 0.73× | Tiny L2-resident 4-chunk path recomputes masks & runs 4× `v_exp_f32` unconditionally (shared `exec_lo` mask regions + skip chunks > `ne00` + `lower_scalar_f32_in_v`); note `ne=[16,65537]` improved **1.22×** (149→122 us) |
 | `solve_tri_f32` | `SOLVE_TRI(64×64×4×4)` / `(128×128×4×2)` | 110.5 / 382.2 us | 191.4 / 712.6 us | 0.58× / 0.54× | Inner `t`-loop `load(A_row + t)` misses scalar K$ (`s_load_b32`) and stalls `vmcnt(0)` before `vload_masked(X_t)` (2× serialized load latency) + per-iter `mul_wide(t, X_nb1)` instead of pointer induction |
+| `ssm_scan_f32` | `SSM_SCAN(d=96/128, nt=512)` | 12.19 / 19.06 ms | 16.72 / 25.45 ms | 0.73× / 0.75× | Serialized `load(pdt)`/`load(px)` inside `tok_loop` (needs read-only `s_load_b32`), scalar `f32` softplus VALU↔SALU round-trips (`lower_scalar_f32_in_v`), flat `if d_state > 32*c` checks (nest for early exit), and unshared `exec_lo` masks on `pB`/`pC` |
+| `conv_nd` | `CONV_2D(58×58×32, cwhn=0)` / `(224×224×3)` | 130.0 / 113.0 GFLOPS | 111.3 / 102.3 GFLOPS | 0.86× / 0.90× | Same inner-loop `load(pk)` missing scalar K$ (`s_load_b32` read-only root pre-scan) + `is_f16` branch inside `kx` loop; note `cwhn=1` improved **1.01×** |

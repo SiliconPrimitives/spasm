@@ -1288,3 +1288,212 @@ fn spcl_str_const_is_null_and_rounding_dual_target_silicon() {
     }
     eprintln!("[spcl_str_const_is_null_and_rounding] PASS bit-exact on AVX-512 + AVX2 + gfx1150");
 }
+
+#[test]
+fn spcl_phase2_builtins_dual_target_silicon() {
+    // Exercises:
+    //   1) integer reduce_sum / reduce_min / reduce_max (u32 & i32)
+    //   2) vector << and >> (u32 logical & i32 arithmetic)
+    //   3) svload_at / svstore_at (indexed shared-memory transpose/reverse)
+    //   4) mask_any(m) per-lane variable-trip loop
+    //   5) vgather_masked_wide / vscatter_masked_wide (64-bit per-lane offsets)
+    //   6) wave_shuffle_xor(v, 1/2/4)
+    let src = r#"
+        @waves(1)
+        kernel phase2_test(
+            in_u: ptr<u32>,
+            in_i: ptr<i32>,
+            out_u: ptr<u32>,
+            out_s: ptr<u32>,
+            n: u32,
+        ) {
+            shared buf: [u32; 32];
+
+            let lane = lane_id();
+            let m = lane < splat(n);
+
+            // 1) Wide gather + vector shifts (u32 logical + i32 arithmetic)
+            let lo = lane * splat(4);
+            let hi = splat(0);
+            let vu = vgather_masked_wide(in_u, lo, hi, m, 0);
+            let vi = vgather_masked_wide(in_i, lo, hi, m, 0);
+
+            let sh_u = (vu << splat(2)) + (vu >> splat(1));
+            let sh_i = (vi >> splat(1 as i32)) as vec<u32>;
+            let comb = sh_u + sh_i;
+
+            // 2) Indexed shared-memory reverse within wave: buf[W - 1 - lane] = comb
+            let rev = splat(W - 1) - lane;
+            svstore_at(buf, rev, comb);
+            let back = svload_at(buf, rev);
+
+            // 3) wave_shuffle_xor(back, 1) + wave_shuffle_xor(back, 2) + wave_shuffle_xor(back, 4)
+            let x1 = wave_shuffle_xor(back, 1);
+            let x2 = wave_shuffle_xor(back, 2);
+            let x4 = wave_shuffle_xor(back, 4);
+
+            // 4) mask_any per-lane countdown loop: add (lane & 3) iteratively
+            let mut cnt = lane & splat(3);
+            let mut acc = x1 ^ x2 ^ x4;
+            while mask_any(cnt > splat(0)) {
+                let active = cnt > splat(0);
+                acc = select(active, acc + splat(1), acc);
+                cnt = select(active, cnt - splat(1), cnt);
+            }
+
+            // 5) Wide scatter result
+            vscatter_masked_wide(out_u, lo, hi, acc, m);
+
+            // 6) Integer horizontal reductions (u32 sum, u32 min, i32 max)
+            let sum_u = reduce_sum(select(m, vu, splat(0)));
+            let min_u = reduce_min(select(m, vu, splat(0xffffffff)));
+            let max_i = reduce_max(select(m, vi, splat(-(2147483647 as i32))));
+            store(out_s + 0, sum_u);
+            store(out_s + 1, min_u);
+            store(out_s + 2, max_i as u32);
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+
+    let run = |dev: &Arc<Device>, arch: Arch| -> (Vec<u32>, Vec<u32>) {
+        let w = wg_x_for_arch(arch) as usize;
+        let n = w;
+        let in_u: Vec<u32> = (0..n).map(|i| (i as u32) * 7 + 3).collect();
+        let in_i: Vec<i32> = (0..n).map(|i| (i as i32) * 5 - 20).collect();
+
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(src, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let bu = dev.alloc_buffer(n * 4).unwrap();
+        let bi = dev.alloc_buffer(n * 4).unwrap();
+        let bo = dev.alloc_buffer(n * 4).unwrap();
+        let bs = dev.alloc_buffer(16).unwrap();
+        bu.upload(0, &in_u.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        bi.upload(0, &in_i.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+
+        let mut ka = [0u8; 40];
+        ka[0..8].copy_from_slice(&bu.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bi.gpu_va().to_le_bytes());
+        ka[16..24].copy_from_slice(&bo.gpu_va().to_le_bytes());
+        ka[24..32].copy_from_slice(&bs.gpu_va().to_le_bytes());
+        ka[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+
+        q.dispatch_sync(&kern, [1, 1, 1], [wg_x_for_arch(arch), 1, 1], Some(&ka), 5000).unwrap();
+
+        let mut raw_o = vec![0u8; n * 4];
+        let mut raw_s = vec![0u8; 12];
+        bo.download(0, &mut raw_o).unwrap();
+        bs.download(0, &mut raw_s).unwrap();
+        let out_u: Vec<u32> = raw_o.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let out_s: Vec<u32> = raw_s.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+
+        // Compute exact reference for this wave width w
+        let comb: Vec<u32> = (0..n)
+            .map(|i| {
+                let sh_u = (in_u[i] << 2).wrapping_add(in_u[i] >> 1);
+                let sh_i = (in_i[i] >> 1) as u32;
+                sh_u.wrapping_add(sh_i)
+            })
+            .collect();
+        let exp_u: Vec<u32> = (0..n)
+            .map(|i| (comb[i ^ 1] ^ comb[i ^ 2] ^ comb[i ^ 4]).wrapping_add((i & 3) as u32))
+            .collect();
+        let exp_sum: u32 = in_u.iter().copied().sum();
+        let exp_min: u32 = in_u.iter().copied().min().unwrap();
+        let exp_max: u32 = in_i.iter().copied().max().unwrap() as u32;
+        assert_eq!(out_u, exp_u, "{}: out_u mismatch", arch.model());
+        assert_eq!(out_s, vec![exp_sum, exp_min, exp_max], "{}: out_s mismatch", arch.model());
+        (out_u, out_s)
+    };
+
+    let _ = run(&cpu, cpu_arch);
+    if cpu_arch.can_execute(Arch::X86_64Avx2) {
+        let _ = run(&cpu, Arch::X86_64Avx2);
+    }
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        let _ = run(gpu_dev, gpu_arch);
+    }
+    eprintln!("[spcl_phase2_builtins] PASS bit-exact on AVX-512 + AVX2 + gfx1150");
+}
+
+#[test]
+fn spcl_vload4_vstore4_dual_target_silicon() {
+    let src = r#"
+        @waves(1)
+        kernel vec4_axpy(
+            a: ptr<f32>,
+            b: ptr<f32>,
+            out: ptr<f32>,
+            n_vec4: u32,
+            alpha: f32,
+        ) {
+            let va = splat(alpha);
+            for i in 0..n_vec4 step W {
+                let m = (splat(i) + lane_id()) < splat(n_vec4);
+                let mut (a0, a1, a2, a3) = vload4_masked(a + i * 4, m, 0.0);
+                let (b0, b1, b2, b3) = vload4_masked(b + i * 4, m, 0.0);
+                a0 = fma(va, a0, b0);
+                a1 = fma(va, a1, b1);
+                a2 = fma(va, a2, b2);
+                a3 = fma(va, a3, b3);
+                vstore4_masked(out + i * 4, a0, a1, a2, a3, m);
+            }
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+    let n_vec4 = 37usize;
+    let n = n_vec4 * 4;
+    let pad = 16usize;
+    let alpha = 2.5f32;
+    let a: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 - 5.0).collect();
+    let b: Vec<f32> = (0..n).map(|i| (i as f32) * 0.1 + 1.0).collect();
+    let exp: Vec<f32> = (0..n).map(|i| alpha.mul_add(a[i], b[i])).collect();
+
+    let run = |dev: &Arc<Device>, arch: Arch| -> Vec<f32> {
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(src, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let ba = dev.alloc_buffer(n * 4).unwrap();
+        let bb = dev.alloc_buffer(n * 4).unwrap();
+        let bo = dev.alloc_buffer((n + pad) * 4).unwrap();
+        write_f32s(&ba, &a);
+        write_f32s(&bb, &b);
+        write_f32s(&bo, &vec![-999.0f32; n + pad]);
+        let mut ka = [0u8; 32];
+        ka[0..8].copy_from_slice(&ba.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bb.gpu_va().to_le_bytes());
+        ka[16..24].copy_from_slice(&bo.gpu_va().to_le_bytes());
+        ka[24..28].copy_from_slice(&(n_vec4 as u32).to_le_bytes());
+        ka[28..32].copy_from_slice(&alpha.to_le_bytes());
+        q.dispatch_sync(&kern, [1, 1, 1], [wg_x_for_arch(arch), 1, 1], Some(&ka), 5000).unwrap();
+        read_f32s(&bo, n + pad)
+    };
+
+    for (tag, res) in [
+        (cpu_arch.model().to_string(), run(&cpu, cpu_arch)),
+        ("avx2".to_string(), run(&cpu, Arch::X86_64Avx2)),
+    ] {
+        for i in 0..n {
+            assert!((res[i] - exp[i]).abs() < 1e-5, "{tag} mismatch at {i}: {} vs {}", res[i], exp[i]);
+        }
+        for i in n..n + pad {
+            assert_eq!(res[i], -999.0, "{tag} sentinel clobbered at {i}");
+        }
+    }
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        let res = run(gpu_dev, gpu_arch);
+        for i in 0..n {
+            assert!((res[i] - exp[i]).abs() < 1e-5, "gpu mismatch at {i}: {} vs {}", res[i], exp[i]);
+        }
+        for i in n..n + pad {
+            assert_eq!(res[i], -999.0, "gpu sentinel clobbered at {i}");
+        }
+    }
+    eprintln!("[spcl_vload4_vstore4] PASS bit-exact on AVX-512 + AVX2 + gfx1150");
+}

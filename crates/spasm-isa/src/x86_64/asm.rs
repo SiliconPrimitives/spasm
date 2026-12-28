@@ -1286,6 +1286,9 @@ fn encode_vec_inst(
         "vpmaxsd" => Some((2, 1, 0, 0, 0x3D, false)),
         "vpminud" => Some((2, 1, 0, 0, 0x3B, false)),
         "vpmaxud" => Some((2, 1, 0, 0, 0x3F, false)),
+        "vpsllvd" => Some((2, 1, 0, 0, 0x47, false)),
+        "vpsrlvd" => Some((2, 1, 0, 0, 0x45, false)),
+        "vpsravd" => Some((2, 1, 0, 0, 0x46, false)),
         "vpcmpeqd" => Some((1, 1, 0, 0, 0x76, false)),
         "vpcmpgtd" => Some((1, 1, 0, 0, 0x66, false)),
         "vpand" => Some((1, 1, 0, 0, 0xDB, false)),
@@ -1390,7 +1393,7 @@ fn encode_vec_inst(
             }
             return emit_simd(enc, 1, 0, s.width, 0, 0, 0x50, d.code(), 0, Rm::Reg(s.idx), 0, false, false, None, false);
         }
-        "vshufps" | "vshuff32x4" => {
+        "vshufps" | "vshuff32x4" | "vperm2f128" => {
             expect_arity(mnem, ops, 4)?;
             let (Operand::Vec(d), Operand::Vec(s1), Operand::Imm(imm)) = (ops[0], ops[1], ops[3]) else {
                 return Err(format!("'{mnem}' expects (vec, vec, vec/mem, imm8)"));
@@ -1400,10 +1403,10 @@ fn encode_vec_inst(
             }
             let rm = vec_or_mem(ops[2], d.width)?;
             let dec = merge_dec(decs[0], decs[2])?;
-            let (map, pp, op, fe) = if mnem == "vshufps" {
-                (1u8, 0u8, 0xC6u8, false)
-            } else {
-                (3u8, 1u8, 0x23u8, true)
+            let (map, pp, op, fe) = match mnem {
+                "vshufps" => (1u8, 0u8, 0xC6u8, false),
+                "vperm2f128" => (3u8, 1u8, 0x06u8, false),
+                _ => (3u8, 1u8, 0x23u8, true),
             };
             return emit_simd(
                 enc, map, pp, d.width, 0, 0, op, d.idx, s1.idx, rm,

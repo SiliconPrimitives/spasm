@@ -304,6 +304,32 @@ impl Parser {
                 } else {
                     false
                 };
+                if self.cur().kind == TokKind::LParen {
+                    self.bump();
+                    let (n0, _) = self.expect_ident()?;
+                    self.expect(&TokKind::Comma, "','")?;
+                    let (n1, _) = self.expect_ident()?;
+                    self.expect(&TokKind::Comma, "','")?;
+                    let (n2, _) = self.expect_ident()?;
+                    self.expect(&TokKind::Comma, "','")?;
+                    let (n3, _) = self.expect_ident()?;
+                    if self.cur().kind == TokKind::Comma {
+                        self.bump();
+                    }
+                    self.expect(&TokKind::RParen, "')'")?;
+                    self.expect(&TokKind::Eq, "'='")?;
+                    let init = self.parse_expr()?;
+                    self.expect(&TokKind::Semi, "';'")?;
+                    return Ok(Stmt {
+                        kind: StmtKind::LetQuad {
+                            names: [n0, n1, n2, n3],
+                            mutable,
+                            elem_ty: None,
+                            init,
+                        },
+                        span: sp,
+                    });
+                }
                 let (name, _) = self.expect_ident()?;
                 let ty = if self.cur().kind == TokKind::Colon {
                     self.bump();

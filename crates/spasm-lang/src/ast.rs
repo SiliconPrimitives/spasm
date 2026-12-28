@@ -218,6 +218,12 @@ pub enum StmtKind {
         ty: Option<Type>,
         init: Expr,
     },
+    LetQuad {
+        names: [String; 4],
+        mutable: bool,
+        elem_ty: Option<ScalarType>,
+        init: Expr,
+    },
     Assign {
         name: String,
         value: Expr,

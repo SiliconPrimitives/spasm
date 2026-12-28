@@ -70,11 +70,15 @@ fn is_builtin_fn(name: &str) -> bool {
             | "sstore"
             | "svload"
             | "svstore"
+            | "svload_at"
+            | "svstore_at"
             | "splat"
             | "mul_wide"
             | "mul_hi"
             | "byte_offset"
             | "is_null"
+            | "mask_any"
+            | "wave_shuffle_xor"
             | "load"
             | "store"
             | "vload"
@@ -83,6 +87,13 @@ fn is_builtin_fn(name: &str) -> bool {
             | "vstore_masked"
             | "vgather_masked"
             | "vscatter_masked"
+            | "vgather_masked_wide"
+            | "vscatter_masked_wide"
+            | "vload4"
+            | "vload4_masked"
+            | "vgather4_masked"
+            | "vstore4"
+            | "vstore4_masked"
             | "fma"
             | "min"
             | "max"
@@ -595,6 +606,28 @@ impl<'a> CheckCtx<'a> {
                         name: name.clone(),
                         mutable: *mutable,
                         ty: Some(inferred),
+                        init: new_init,
+                    },
+                    span: sp,
+                });
+                Ok(())
+            }
+            StmtKind::LetQuad {
+                names,
+                mutable,
+                init,
+                ..
+            } => {
+                let (new_init, elem_ty) = self.check_vload4_call(init)?;
+                self.drain_pre(out);
+                for n in names {
+                    self.declare(n, Type::Vec(elem_ty), *mutable);
+                }
+                out.push(Stmt {
+                    kind: StmtKind::LetQuad {
+                        names: names.clone(),
+                        mutable: *mutable,
+                        elem_ty: Some(elem_ty),
                         init: new_init,
                     },
                     span: sp,
@@ -1421,6 +1454,115 @@ impl<'a> CheckCtx<'a> {
                     Type::Scalar(ScalarType::U32),
                 ))
             }
+            "svload_at" => {
+                expect_n(2)?;
+                let ExprKind::Ident(ref bname) = args[0].kind else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`svload_at` 1st argument must be a `shared` array name",
+                    ));
+                };
+                let Some(&elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
+                };
+                let (idx_e, idx_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                if !matches!(idx_ty, Type::Vec(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svload_at` index must be vec<u32>/vec<i32>, got '{idx_ty}'"),
+                    ));
+                }
+                Ok((make_call(vec![args[0].clone(), idx_e]), Type::Vec(elem)))
+            }
+            "svstore_at" => {
+                expect_n(3)?;
+                let ExprKind::Ident(ref bname) = args[0].kind else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`svstore_at` 1st argument must be a `shared` array name",
+                    ));
+                };
+                let Some(&elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
+                };
+                let (idx_e, idx_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                if !matches!(idx_ty, Type::Vec(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svstore_at` index must be vec<u32>/vec<i32>, got '{idx_ty}'"),
+                    ));
+                }
+                let (val_e, val_ty) =
+                    self.check_and_inline_expr(&args[2], Some(Type::Vec(elem)))?;
+                if val_ty != Type::Vec(elem) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!(
+                            "`svstore_at` value mismatch: expected 'vec<{elem}>', got '{val_ty}'"
+                        ),
+                    ));
+                }
+                Ok((
+                    make_call(vec![args[0].clone(), idx_e, val_e]),
+                    Type::Scalar(ScalarType::U32),
+                ))
+            }
+            "mask_any" => {
+                expect_n(1)?;
+                let (a0, m) = self.check_and_inline_expr(&args[0], Some(Type::Mask))?;
+                if m != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`mask_any` expects `mask`, got '{m}'"),
+                    ));
+                }
+                Ok((make_call(vec![a0]), Type::Scalar(ScalarType::Bool)))
+            }
+            "wave_shuffle_xor" => {
+                expect_n(2)?;
+                let (a0, vty) = self.check_and_inline_expr(&args[0], None)?;
+                if !matches!(
+                    vty,
+                    Type::Vec(ScalarType::F32 | ScalarType::U32 | ScalarType::I32)
+                ) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!(
+                            "`wave_shuffle_xor` expects vec<f32>/vec<u32>/vec<i32>, got '{vty}'"
+                        ),
+                    ));
+                }
+                let mask_val = self.eval_const_int(&args[1])?;
+                if !(0..32).contains(&mask_val) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`wave_shuffle_xor` mask must be in 0..31, got {mask_val}"),
+                    ));
+                }
+                let mask_lit = Expr {
+                    kind: ExprKind::IntLit(mask_val),
+                    span: args[1].span,
+                };
+                Ok((make_call(vec![a0, mask_lit]), vty))
+            }
             "splat" => {
                 expect_n(1)?;
                 let (a0, t) = self.check_and_inline_expr(&args[0], None)?;
@@ -1710,6 +1852,155 @@ impl<'a> CheckCtx<'a> {
                     Type::Scalar(ScalarType::U32),
                 ))
             }
+            "vgather_masked_wide" => {
+                expect_n(5)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
+                let Type::Ptr(elem) = p else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather_masked_wide` expects `ptr<T>`, got '{p}'"),
+                    ));
+                };
+                let val_ty = elem.value_type();
+                let (a1, lo_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let (a2, hi_ty) =
+                    self.check_and_inline_expr(&args[2], Some(Type::Vec(ScalarType::U32)))?;
+                if lo_ty != Type::Vec(ScalarType::U32) || hi_ty != Type::Vec(ScalarType::U32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!(
+                            "`vgather_masked_wide` offsets must be (vec<u32>, vec<u32>), got ({lo_ty}, {hi_ty})"
+                        ),
+                    ));
+                }
+                let (a3, m) = self.check_and_inline_expr(&args[3], Some(Type::Mask))?;
+                if m != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather_masked_wide` 4th arg must be `mask`, got '{m}'"),
+                    ));
+                }
+                let (a4, f) = self.check_and_inline_expr(&args[4], Some(Type::Scalar(val_ty)))?;
+                if f != Type::Scalar(val_ty) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!(
+                            "`vgather_masked_wide` fallback must match '{val_ty}', got '{f}'"
+                        ),
+                    ));
+                }
+                Ok((make_call(vec![a0, a1, a2, a3, a4]), Type::Vec(val_ty)))
+            }
+            "vscatter_masked_wide" => {
+                expect_n(5)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
+                let Type::Ptr(elem) = p else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vscatter_masked_wide` expects `ptr<T>`, got '{p}'"),
+                    ));
+                };
+                let val_ty = elem.value_type();
+                let (a1, lo_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let (a2, hi_ty) =
+                    self.check_and_inline_expr(&args[2], Some(Type::Vec(ScalarType::U32)))?;
+                if lo_ty != Type::Vec(ScalarType::U32) || hi_ty != Type::Vec(ScalarType::U32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!(
+                            "`vscatter_masked_wide` offsets must be (vec<u32>, vec<u32>), got ({lo_ty}, {hi_ty})"
+                        ),
+                    ));
+                }
+                let (a3, v) =
+                    self.check_and_inline_expr(&args[3], Some(Type::Vec(val_ty)))?;
+                if v != Type::Vec(val_ty) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vscatter_masked_wide` value must be `vec<{val_ty}>`, got '{v}'"),
+                    ));
+                }
+                let (a4, m) = self.check_and_inline_expr(&args[4], Some(Type::Mask))?;
+                if m != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vscatter_masked_wide` 5th arg must be `mask`, got '{m}'"),
+                    ));
+                }
+                Ok((
+                    make_call(vec![a0, a1, a2, a3, a4]),
+                    Type::Scalar(ScalarType::U32),
+                ))
+            }
+            "vstore4" => {
+                expect_n(5)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
+                let Type::Ptr(elem @ (ScalarType::F32 | ScalarType::U32 | ScalarType::I32)) = p
+                else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vstore4` expects ptr<f32/u32/i32>, got '{p}'"),
+                    ));
+                };
+                let mut checked = vec![a0];
+                for arg in &args[1..5] {
+                    let (ae, aty) = self.check_and_inline_expr(arg, Some(Type::Vec(elem)))?;
+                    if aty != Type::Vec(elem) {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("`vstore4` value must be `vec<{elem}>`, got '{aty}'"),
+                        ));
+                    }
+                    checked.push(ae);
+                }
+                Ok((make_call(checked), Type::Scalar(ScalarType::U32)))
+            }
+            "vstore4_masked" => {
+                expect_n(6)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
+                let Type::Ptr(elem @ (ScalarType::F32 | ScalarType::U32 | ScalarType::I32)) = p
+                else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vstore4_masked` expects ptr<f32/u32/i32>, got '{p}'"),
+                    ));
+                };
+                let mut checked = vec![a0];
+                for arg in &args[1..5] {
+                    let (ae, aty) = self.check_and_inline_expr(arg, Some(Type::Vec(elem)))?;
+                    if aty != Type::Vec(elem) {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("`vstore4_masked` value must be `vec<{elem}>`, got '{aty}'"),
+                        ));
+                    }
+                    checked.push(ae);
+                }
+                let (am, mty) = self.check_and_inline_expr(&args[5], Some(Type::Mask))?;
+                if mty != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vstore4_masked` 6th arg must be `mask`, got '{mty}'"),
+                    ));
+                }
+                checked.push(am);
+                Ok((make_call(checked), Type::Scalar(ScalarType::U32)))
+            }
             "fma" => {
                 expect_n(3)?;
                 let (a0, a) = self.check_and_inline_expr(&args[0], None)?;
@@ -1778,21 +2069,145 @@ impl<'a> CheckCtx<'a> {
             }
             "reduce_sum" | "reduce_max" | "reduce_min" => {
                 expect_n(1)?;
-                let (a0, v) =
-                    self.check_and_inline_expr(&args[0], Some(Type::Vec(ScalarType::F32)))?;
-                if v != Type::Vec(ScalarType::F32) {
+                let (a0, v) = self.check_and_inline_expr(&args[0], None)?;
+                let Type::Vec(elem @ (ScalarType::F32 | ScalarType::U32 | ScalarType::I32)) = v
+                else {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("`{name}` expects `vec<f32>`, got '{v}'"),
+                        format!("`{name}` expects `vec<f32>`, `vec<u32>`, or `vec<i32>`, got '{v}'"),
                     ));
-                }
-                Ok((make_call(vec![a0]), Type::Scalar(ScalarType::F32)))
+                };
+                Ok((make_call(vec![a0]), Type::Scalar(elem)))
             }
             _ => Err(LangError::new(
                 sp.line,
                 sp.col,
                 format!("unknown function '{name}'"),
+            )),
+        }
+    }
+
+    /// Type-check a `vload4` / `vload4_masked` / `vgather4_masked` call in `let (a,b,c,d) = ...`.
+    fn check_vload4_call(&mut self, expr: &Expr) -> Result<(Expr, ScalarType), LangError> {
+        let sp = expr.span;
+        let ExprKind::Call { name, args } = &expr.kind else {
+            return Err(LangError::new(
+                sp.line,
+                sp.col,
+                "4-tuple `let (a, b, c, d)` initializer must be `vload4`, `vload4_masked`, or `vgather4_masked`",
+            ));
+        };
+        let make_call = |a: Vec<Expr>| Expr {
+            kind: ExprKind::Call {
+                name: name.clone(),
+                args: a,
+            },
+            span: sp,
+        };
+        match name.as_str() {
+            "vload4" => {
+                if args.len() != 1 {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload4` expects 1 argument, got {}", args.len()),
+                    ));
+                }
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
+                let Type::Ptr(elem @ (ScalarType::F32 | ScalarType::U32 | ScalarType::I32)) = p
+                else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload4` expects ptr<f32/u32/i32>, got '{p}'"),
+                    ));
+                };
+                Ok((make_call(vec![a0]), elem))
+            }
+            "vload4_masked" => {
+                if args.len() != 3 {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload4_masked` expects 3 arguments, got {}", args.len()),
+                    ));
+                }
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
+                let Type::Ptr(elem @ (ScalarType::F32 | ScalarType::U32 | ScalarType::I32)) = p
+                else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload4_masked` expects ptr<f32/u32/i32>, got '{p}'"),
+                    ));
+                };
+                let (a1, m) = self.check_and_inline_expr(&args[1], Some(Type::Mask))?;
+                if m != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload4_masked` 2nd arg must be `mask`, got '{m}'"),
+                    ));
+                }
+                let (a2, fb) = self.check_and_inline_expr(&args[2], Some(Type::Scalar(elem)))?;
+                if fb != Type::Scalar(elem) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vload4_masked` fallback must be '{elem}', got '{fb}'"),
+                    ));
+                }
+                Ok((make_call(vec![a0, a1, a2]), elem))
+            }
+            "vgather4_masked" => {
+                if args.len() != 4 {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather4_masked` expects 4 arguments, got {}", args.len()),
+                    ));
+                }
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
+                let Type::Ptr(elem @ (ScalarType::F32 | ScalarType::U32 | ScalarType::I32)) = p
+                else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather4_masked` expects ptr<f32/u32/i32>, got '{p}'"),
+                    ));
+                };
+                let (a1, oty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                if oty != Type::Vec(ScalarType::U32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather4_masked` 2nd arg must be `vec<u32>`, got '{oty}'"),
+                    ));
+                }
+                let (a2, m) = self.check_and_inline_expr(&args[2], Some(Type::Mask))?;
+                if m != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather4_masked` 3rd arg must be `mask`, got '{m}'"),
+                    ));
+                }
+                let (a3, fb) = self.check_and_inline_expr(&args[3], Some(Type::Scalar(elem)))?;
+                if fb != Type::Scalar(elem) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vgather4_masked` fallback must be '{elem}', got '{fb}'"),
+                    ));
+                }
+                Ok((make_call(vec![a0, a1, a2, a3]), elem))
+            }
+            _ => Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("4-tuple `let` does not support `{name}` (use `vload4`, `vload4_masked`, or `vgather4_masked`)"),
             )),
         }
     }
@@ -2096,6 +2511,26 @@ impl FnRenamer {
                         init: new_init,
                     }
                 }
+                StmtKind::LetQuad {
+                    names,
+                    mutable,
+                    elem_ty,
+                    init,
+                } => {
+                    let new_init = self.rename_expr(init);
+                    let new_names = [
+                        self.bind_fresh(&names[0]),
+                        self.bind_fresh(&names[1]),
+                        self.bind_fresh(&names[2]),
+                        self.bind_fresh(&names[3]),
+                    ];
+                    StmtKind::LetQuad {
+                        names: new_names,
+                        mutable: *mutable,
+                        elem_ty: *elem_ty,
+                        init: new_init,
+                    }
+                }
                 StmtKind::Assign { name, value } => {
                     let new_name = self
                         .lookup(name)
@@ -2296,6 +2731,29 @@ fn subst_ident_stmts(stmts: &[Stmt], var: &str, val: i64) -> Vec<Stmt> {
                 });
                 if name == var {
                     // Shadowed for the remainder of this block
+                    out.extend_from_slice(&stmts[out.len()..]);
+                    return out;
+                }
+                continue;
+            }
+            StmtKind::LetQuad {
+                names,
+                mutable,
+                elem_ty,
+                init,
+            } => {
+                let new_init = subst_ident_expr(init, var, val);
+                let res = StmtKind::LetQuad {
+                    names: names.clone(),
+                    mutable: *mutable,
+                    elem_ty: *elem_ty,
+                    init: new_init,
+                };
+                out.push(Stmt {
+                    kind: res,
+                    span: st.span,
+                });
+                if names.iter().any(|n| n == var) {
                     out.extend_from_slice(&stmts[out.len()..]);
                     return out;
                 }
