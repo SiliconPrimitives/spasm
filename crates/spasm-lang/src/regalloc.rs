@@ -29,8 +29,12 @@ pub struct RegAllocConfig<'a> {
     pub scalar_regs: &'a [u16],
     pub vec_regs: &'a [u16],
     pub mask_regs: &'a [u16],
-    /// Map an `IrType` to its register class (`None` for non-register types like Void/Quad/Tuple).
+    /// Map an `IrType` to its register class (`None` for non-register types like Void/Tuple).
     pub class_of: fn(IrType) -> Option<RegClass>,
+    /// Map an `IrType` to `(reg_width, reg_align)` contiguous registers within its class.
+    /// E.g. `(1, 1)` for 32-bit regs / x86 GPR & ZMM, `(2, 2)` for RDNA even-aligned SGPR pairs,
+    /// `(4, 1)` for RDNA contiguous 4-VGPR quads (`global_load_b128`).
+    pub width_align_of: fn(IrType) -> (u16, u16),
 }
 
 impl<'a> RegAllocConfig<'a> {
@@ -65,6 +69,8 @@ struct Interval {
     start: u32,
     end: u32,
     weight: u64,
+    width: u16,
+    align: u16,
     loc: PhysLoc,
 }
 
@@ -346,7 +352,12 @@ pub fn allocate(
     //  - (binop_res, binop_lhs) -> enables in-place 2-op x86 ALU (`add reg, imm`)!
     let mut hints: Vec<Vec<ValueId>> = vec![Vec::new(); n_vals];
     let mut add_hint = |a: ValueId, b: ValueId| {
-        if a != b && need_alloc(a) && need_alloc(b) && (cfg.class_of)(m.val_ty(a)) == (cfg.class_of)(m.val_ty(b)) {
+        if a != b
+            && need_alloc(a)
+            && need_alloc(b)
+            && (cfg.class_of)(m.val_ty(a)) == (cfg.class_of)(m.val_ty(b))
+            && (cfg.width_align_of)(m.val_ty(a)) == (cfg.width_align_of)(m.val_ty(b))
+        {
             if !hints[a.0 as usize].contains(&b) {
                 hints[a.0 as usize].push(b);
             }
@@ -496,7 +507,9 @@ pub fn allocate(
             if merged_into_chain[p.0 as usize] || merged_into_chain[arg.0 as usize] {
                 continue;
             }
-            if (cfg.class_of)(m.val_ty(p)) != (cfg.class_of)(m.val_ty(arg)) {
+            if (cfg.class_of)(m.val_ty(p)) != (cfg.class_of)(m.val_ty(arg))
+                || (cfg.width_align_of)(m.val_ty(p)) != (cfg.width_align_of)(m.val_ty(arg))
+            {
                 continue;
             }
             // Ensure `arg` is not also passed to another param of `lp.header`
@@ -554,7 +567,10 @@ pub fn allocate(
                     valid = false;
                     break;
                 };
-                if !need_alloc(prev) || (cfg.class_of)(m.val_ty(prev)) != (cfg.class_of)(m.val_ty(p)) {
+                if !need_alloc(prev)
+                    || (cfg.class_of)(m.val_ty(prev)) != (cfg.class_of)(m.val_ty(p))
+                    || (cfg.width_align_of)(m.val_ty(prev)) != (cfg.width_align_of)(m.val_ty(p))
+                {
                     valid = false;
                     break;
                 }
@@ -635,24 +651,52 @@ pub fn allocate(
             if (cfg.class_of)(m.val_ty(v)) != Some(class) {
                 continue;
             }
+            let (width, align) = (cfg.width_align_of)(m.val_ty(v));
             intervals.push(Interval {
                 val: v,
                 start: rep_start[v_idx],
                 end: rep_end[v_idx],
                 weight: rep_weight[v_idx],
+                width: width.max(1),
+                align: align.max(1),
                 loc: PhysLoc::None,
             });
         }
         intervals.sort_by_key(|iv| (iv.start, iv.end, iv.val.0));
 
-        // Pass A: Linear-scan register assignment (evicted intervals are marked Spill(_, u32::MAX)
-        // and assigned non-overlapping spill slots in Pass B below).
+        // Pass A: Multi-width / alignment-aware linear-scan register assignment.
+        // Evicted intervals are marked Spill(_, u32::MAX) and assigned non-overlapping
+        // spill slots in Pass B below.
+        let max_reg_id = avail_regs
+            .iter()
+            .copied()
+            .max()
+            .map(|r| r as usize + 1)
+            .unwrap_or(0);
+        let mut valid_reg = vec![false; max_reg_id];
+        for &r in avail_regs {
+            valid_reg[r as usize] = true;
+        }
+        let mut in_use = vec![false; max_reg_id];
         let mut active_regs: Vec<usize> = Vec::new(); // indices into `intervals`
-        let mut free_regs: Vec<u16> = avail_regs.to_vec();
         let mut used_set: HashSet<u16> = HashSet::new();
+
+        let can_place = |base: u16, width: u16, align: u16, valid: &[bool], used: &[bool]| -> bool {
+            if !base.is_multiple_of(align) {
+                return false;
+            }
+            let b = base as usize;
+            let w = width as usize;
+            if b + w > valid.len() {
+                return false;
+            }
+            (0..w).all(|k| valid[b + k] && !used[b + k])
+        };
 
         for idx in 0..intervals.len() {
             let cur_start = intervals[idx].start;
+            let cur_width = intervals[idx].width;
+            let cur_align = intervals[idx].align;
 
             // Expire finished register intervals (end <= cur_start)
             let mut i = 0;
@@ -660,7 +704,10 @@ pub fn allocate(
                 let a_idx = active_regs[i];
                 if intervals[a_idx].end <= cur_start {
                     if let PhysLoc::Reg(_, r) = intervals[a_idx].loc {
-                        free_regs.push(r);
+                        let w = intervals[a_idx].width as usize;
+                        for k in 0..w {
+                            in_use[r as usize + k] = false;
+                        }
                     }
                     active_regs.swap_remove(i);
                 } else {
@@ -672,33 +719,34 @@ pub fn allocate(
 
             // Try to honor a coalescing hint first!
             let mut chosen_reg: Option<u16> = None;
-            if !free_regs.is_empty() {
-                for &partner in &hints[cur_val.0 as usize] {
-                    if let PhysLoc::Reg(pc, pr) = locs[partner.0 as usize] {
-                        if pc == class {
-                            if let Some(pos) = free_regs.iter().position(|&r| r == pr) {
-                                chosen_reg = Some(free_regs.remove(pos));
-                                break;
-                            }
-                        }
+            for &partner in &hints[cur_val.0 as usize] {
+                if let PhysLoc::Reg(pc, pr) = locs[partner.0 as usize] {
+                    if pc == class && can_place(pr, cur_width, cur_align, &valid_reg, &in_use) {
+                        chosen_reg = Some(pr);
+                        break;
                     }
                 }
-                if chosen_reg.is_none() {
-                    // Pick lowest-index register from `avail_regs` order (minimizes callee-saved regs)
-                    if let Some(&r) = avail_regs.iter().find(|r| free_regs.contains(r)) {
-                        let pos = free_regs.iter().position(|&x| x == r).unwrap();
-                        chosen_reg = Some(free_regs.remove(pos));
-                    }
+            }
+            if chosen_reg.is_none() {
+                // Pick lowest-index valid aligned register from `avail_regs` order
+                if let Some(&r) = avail_regs
+                    .iter()
+                    .find(|&&r| can_place(r, cur_width, cur_align, &valid_reg, &in_use))
+                {
+                    chosen_reg = Some(r);
                 }
             }
 
             if let Some(r) = chosen_reg {
+                for k in 0..cur_width {
+                    in_use[(r + k) as usize] = true;
+                    used_set.insert(r + k);
+                }
                 intervals[idx].loc = PhysLoc::Reg(class, r);
                 locs[cur_val.0 as usize] = PhysLoc::Reg(class, r);
-                used_set.insert(r);
                 active_regs.push(idx);
-            } else {
-                // Spill candidate: lowest weight among active intervals (tie-break: furthest end)
+            } else if cur_width == 1 && cur_align == 1 {
+                // Fast path for 1-wide registers: evict single lowest-weight active interval
                 let victim = active_regs.iter().enumerate().min_by_key(|&(_, &a_idx)| {
                     (intervals[a_idx].weight, std::cmp::Reverse(intervals[a_idx].end))
                 });
@@ -714,13 +762,82 @@ pub fn allocate(
                         unreachable!()
                     };
                     let v_val = intervals[v_idx].val;
+                    let v_width = intervals[v_idx].width;
+                    for k in 0..v_width {
+                        in_use[(r + k) as usize] = false;
+                    }
                     intervals[v_idx].loc = PhysLoc::Spill(class, u32::MAX);
                     locs[v_val.0 as usize] = PhysLoc::Spill(class, u32::MAX);
                     active_regs.swap_remove(act_pos);
 
+                    in_use[r as usize] = true;
+                    used_set.insert(r);
                     intervals[idx].loc = PhysLoc::Reg(class, r);
                     locs[cur_val.0 as usize] = PhysLoc::Reg(class, r);
-                    used_set.insert(r);
+                    active_regs.push(idx);
+                } else {
+                    intervals[idx].loc = PhysLoc::Spill(class, u32::MAX);
+                    locs[cur_val.0 as usize] = PhysLoc::Spill(class, u32::MAX);
+                }
+            } else {
+                // General multi-width eviction: find aligned window [r, r + cur_width) whose
+                // conflicting active intervals all have strictly lower weight than `cur_w`.
+                let cur_w = intervals[idx].weight;
+                let mut best: Option<(u64, u64, u16)> = None; // (max_w, sum_w, base_r)
+                for &r in avail_regs {
+                    if !r.is_multiple_of(cur_align)
+                        || (r as usize + cur_width as usize) > valid_reg.len()
+                        || !(0..cur_width).all(|k| valid_reg[(r + k) as usize])
+                    {
+                        continue;
+                    }
+                    let mut max_vw = 0u64;
+                    let mut sum_vw = 0u64;
+                    let mut ok = true;
+                    for &a_idx in &active_regs {
+                        let PhysLoc::Reg(_, ar) = intervals[a_idx].loc else {
+                            continue;
+                        };
+                        let aw = intervals[a_idx].width;
+                        if ar < r + cur_width && r < ar + aw {
+                            let vw = intervals[a_idx].weight;
+                            if vw >= cur_w {
+                                ok = false;
+                                break;
+                            }
+                            max_vw = max_vw.max(vw);
+                            sum_vw = sum_vw.saturating_add(vw);
+                        }
+                    }
+                    if ok && best.is_none_or(|(bm, bs, _)| (max_vw, sum_vw) < (bm, bs)) {
+                        best = Some((max_vw, sum_vw, r));
+                    }
+                }
+                if let Some((_, _, r)) = best {
+                    let mut i = 0;
+                    while i < active_regs.len() {
+                        let a_idx = active_regs[i];
+                        if let PhysLoc::Reg(_, ar) = intervals[a_idx].loc {
+                            let aw = intervals[a_idx].width;
+                            if ar < r + cur_width && r < ar + aw {
+                                for k in 0..aw {
+                                    in_use[(ar + k) as usize] = false;
+                                }
+                                let v_val = intervals[a_idx].val;
+                                intervals[a_idx].loc = PhysLoc::Spill(class, u32::MAX);
+                                locs[v_val.0 as usize] = PhysLoc::Spill(class, u32::MAX);
+                                active_regs.swap_remove(i);
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    }
+                    for k in 0..cur_width {
+                        in_use[(r + k) as usize] = true;
+                        used_set.insert(r + k);
+                    }
+                    intervals[idx].loc = PhysLoc::Reg(class, r);
+                    locs[cur_val.0 as usize] = PhysLoc::Reg(class, r);
                     active_regs.push(idx);
                 } else {
                     intervals[idx].loc = PhysLoc::Spill(class, u32::MAX);

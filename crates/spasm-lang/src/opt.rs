@@ -153,8 +153,12 @@ impl PtrAliasInfo {
             }
         }
 
-        for r in &mut roots {
-            r.sort_unstable();
+        for (i, r) in roots.iter_mut().enumerate() {
+            if unknown[i] {
+                r.clear();
+            } else {
+                r.sort_unstable();
+            }
         }
         Self {
             roots,

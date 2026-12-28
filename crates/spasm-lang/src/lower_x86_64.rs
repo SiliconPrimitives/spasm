@@ -430,6 +430,7 @@ fn emit_x86_64_from_ir(m: &IrModule) -> Result<String, LangError> {
         } else {
             class_of_avx2
         },
+        width_align_of: |_| (1, 1),
     };
     let ra = regalloc::allocate(m, &cfg, &folds.skip_alloc);
 
