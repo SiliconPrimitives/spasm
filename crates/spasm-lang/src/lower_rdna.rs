@@ -1124,9 +1124,20 @@ impl<'a> RdnaLower<'a> {
         }
 
         // 2) Coalesced kernarg loads from s[0:1] into a 4-SGPR-aligned contiguous block.
+        // Only load up through the highest actually-referenced parameter so unused trailing pads
+        // or dead `if const` struct variants neither waste SGPRs nor read past smaller ABIs.
         // For huge kernarg structs (> 128B / 32 dwords), preload the first 24 dwords into SGPRs
         // and load remaining params on-demand from `s[0:1]` so RDNA stays well under 103 SGPRs!
-        let total_dwords = (self.prog.kernarg_size / 4) as u8;
+        let used_idents = crate::ast::used_idents_in_stmts(&self.prog.body);
+        let used_kernarg_bytes = self
+            .prog
+            .params
+            .iter()
+            .filter(|p| used_idents.contains(&p.name))
+            .map(|p| (p.offset + p.size + 3) & !3)
+            .max()
+            .unwrap_or(0);
+        let total_dwords = (used_kernarg_bytes / 4) as u8;
         let preload_dwords = if total_dwords > 32 { 24 } else { total_dwords };
         let preload_bytes = (preload_dwords as u32) * 4;
         let mut sub32_fixups: Vec<(u8, u8, u32, ScalarType)> = Vec::new();
@@ -1162,6 +1173,9 @@ impl<'a> RdnaLower<'a> {
                 }
             }
             for p in &self.prog.params {
+                if !used_idents.contains(&p.name) {
+                    continue;
+                }
                 if p.offset + p.size > preload_bytes {
                     self.bind(&p.name, Loc::Kernarg(p.offset), p.ty);
                     continue;

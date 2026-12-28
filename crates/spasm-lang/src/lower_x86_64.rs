@@ -562,8 +562,13 @@ impl<'a> X86Lower<'a> {
     }
 
     fn emit_body(&mut self) -> Result<(), LangError> {
-        // Load kernarg parameters into local slots
+        // Load referenced kernarg parameters into local slots (skipping unused/dead-branch params
+        // so polymorphic kernels with `if const` struct variants never read past the smaller ABI).
+        let used_idents = crate::ast::used_idents_in_stmts(&self.prog.body);
         for p in &self.prog.params {
+            if !used_idents.contains(&p.name) {
+                continue;
+            }
             let loc = self.alloc_perm(p.ty)?;
             self.bind(&p.name, loc, p.ty);
             let Loc::Slot(slot) = loc else { unreachable!() };

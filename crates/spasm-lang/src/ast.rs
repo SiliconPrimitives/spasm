@@ -333,3 +333,93 @@ pub enum ExprKind {
         args: Vec<Expr>,
     },
 }
+
+pub(crate) fn used_idents_in_stmts(stmts: &[Stmt]) -> std::collections::HashSet<String> {
+    fn visit_expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
+        match &e.kind {
+            ExprKind::Ident(name) => {
+                out.insert(name.clone());
+            }
+            ExprKind::Field { base, .. } => {
+                out.insert(base.clone());
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => visit_expr(expr, out),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                visit_expr(lhs, out);
+                visit_expr(rhs, out);
+            }
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    visit_expr(a, out);
+                }
+            }
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::StrLit(_) => {}
+        }
+    }
+    fn visit_stmts(stmts: &[Stmt], out: &mut std::collections::HashSet<String>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Let { init, .. }
+                | StmtKind::LetQuad { init, .. }
+                | StmtKind::Expr(init) => visit_expr(init, out),
+                StmtKind::Assign { name, value } => {
+                    out.insert(name.clone());
+                    visit_expr(value, out);
+                }
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                }
+                | StmtKind::IfConst {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    visit_expr(cond, out);
+                    visit_stmts(then_body, out);
+                    visit_stmts(else_body, out);
+                }
+                StmtKind::For {
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    visit_expr(start, out);
+                    visit_expr(end, out);
+                    if let Some(st) = step {
+                        visit_expr(st, out);
+                    }
+                    visit_stmts(body, out);
+                }
+                StmtKind::While { cond, body } => {
+                    visit_expr(cond, out);
+                    visit_stmts(body, out);
+                }
+                StmtKind::Asm(asm) => {
+                    for n in &asm.inputs {
+                        out.insert(n.clone());
+                    }
+                    for n in &asm.inouts {
+                        out.insert(n.clone());
+                    }
+                    if let Some(fb) = &asm.fallback {
+                        visit_stmts(fb, out);
+                    }
+                }
+                StmtKind::Block(inner) => visit_stmts(inner, out),
+                StmtKind::Shared(sd) => visit_expr(&sd.count_expr, out),
+                StmtKind::Return(Some(e)) => visit_expr(e, out),
+                StmtKind::Return(None) | StmtKind::DeclUninit { .. } => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    visit_stmts(stmts, &mut out);
+    out
+}
