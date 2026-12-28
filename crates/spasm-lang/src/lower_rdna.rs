@@ -22,6 +22,8 @@ enum Loc {
     Sgpr32(u8),
     Sgpr64(u8), // even-aligned pair s[lo:lo+1]
     Vgpr32(u8),
+    /// On-demand kernarg parameter at byte offset from `s[0:1]` (used when kernarg_size > 128B).
+    Kernarg(u32),
 }
 
 impl Loc {
@@ -30,6 +32,7 @@ impl Loc {
             Self::Sgpr32(r) => format!("s{r}"),
             Self::Sgpr64(r) => format!("s[{}:{}]", r, r + 1),
             Self::Vgpr32(r) => format!("v{r}"),
+            Self::Kernarg(off) => panic!("cannot format Kernarg({off}) directly as register"),
         }
     }
 
@@ -1120,21 +1123,25 @@ impl<'a> RdnaLower<'a> {
             }
         }
 
-        // 2) Coalesced kernarg loads from s[0:1] into a 4-SGPR-aligned contiguous block
-        let n_dwords = (self.prog.kernarg_size / 4) as u8;
+        // 2) Coalesced kernarg loads from s[0:1] into a 4-SGPR-aligned contiguous block.
+        // For huge kernarg structs (> 128B / 32 dwords), preload the first 24 dwords into SGPRs
+        // and load remaining params on-demand from `s[0:1]` so RDNA stays well under 103 SGPRs!
+        let total_dwords = (self.prog.kernarg_size / 4) as u8;
+        let preload_dwords = if total_dwords > 32 { 24 } else { total_dwords };
+        let preload_bytes = (preload_dwords as u32) * 4;
         let mut sub32_fixups: Vec<(u8, u8, u32, ScalarType)> = Vec::new();
-        if n_dwords > 0 {
+        if preload_dwords > 0 {
             let base_s = (self.perm_s + 3) & !3;
-            if (base_s as u32) + (n_dwords as u32) > 103 {
+            if (base_s as u32) + (preload_dwords as u32) > 103 {
                 return Err(LangError::new(0, 0, "RDNA SGPR limit exceeded by kernargs"));
             }
-            self.perm_s = base_s + n_dwords;
+            self.perm_s = base_s + preload_dwords;
             if self.temp_s < self.perm_s {
                 self.temp_s = self.perm_s;
             }
             let mut dw = 0u8;
-            while dw < n_dwords {
-                let rem = n_dwords - dw;
+            while dw < preload_dwords {
+                let rem = preload_dwords - dw;
                 let r = base_s + dw;
                 let off = (dw as u32) * 4;
                 if rem >= 16 && (r % 4 == 0) {
@@ -1155,6 +1162,10 @@ impl<'a> RdnaLower<'a> {
                 }
             }
             for p in &self.prog.params {
+                if p.offset + p.size > preload_bytes {
+                    self.bind(&p.name, Loc::Kernarg(p.offset), p.ty);
+                    continue;
+                }
                 let src_r = base_s + (p.offset / 4) as u8;
                 if p.size == 8 {
                     self.bind(&p.name, Loc::Sgpr64(src_r), p.ty);
@@ -1176,7 +1187,7 @@ impl<'a> RdnaLower<'a> {
         if self.ptr_analysis.uses_b128_lane_off {
             self.line("v_lshlrev_b32 v5, 4, v0");
         }
-        if n_dwords > 0 {
+        if preload_dwords > 0 {
             self.emit_wait_km();
         }
         for (dst, src, shift, st) in sub32_fixups {
@@ -1405,6 +1416,7 @@ impl<'a> RdnaLower<'a> {
                         self.wait_if_pending_s(s);
                         self.wait_if_pending_s(s + 1);
                     }
+                    Loc::Kernarg(_) => unreachable!("kernarg params are immutable"),
                 }
                 let (src, _) = self.lower_expr_into(value, Some(ty), Some(dst))?;
                 self.emit_move(dst, src);
@@ -2109,16 +2121,60 @@ impl<'a> RdnaLower<'a> {
             }
             ExprKind::StrLit(_) => unreachable!("string literals are compile-time only"),
             ExprKind::Ident(name) => {
-                if let Some(pair) = self.lookup(name) {
-                    match pair.0 {
-                        Loc::Sgpr32(s) => self.wait_if_pending_s(s),
+                if let Some((loc, ty)) = self.lookup(name) {
+                    match loc {
+                        Loc::Sgpr32(s) => {
+                            self.wait_if_pending_s(s);
+                            return Ok((loc, ty));
+                        }
                         Loc::Sgpr64(s) => {
                             self.wait_if_pending_s(s);
                             self.wait_if_pending_s(s + 1);
+                            return Ok((loc, ty));
                         }
-                        Loc::Vgpr32(_) => {}
+                        Loc::Vgpr32(_) => return Ok((loc, ty)),
+                        Loc::Kernarg(off) => {
+                            match ty {
+                                Type::Ptr(_) | Type::Scalar(ScalarType::U64 | ScalarType::I64) => {
+                                    let r = self.alloc_temp_s64()?;
+                                    self.line(format!(
+                                        "s_load_b64 s[{}:{}], s[0:1], 0x{off:x}",
+                                        r,
+                                        r + 1
+                                    ));
+                                    self.emit_wait_km();
+                                    return Ok((Loc::Sgpr64(r), ty));
+                                }
+                                Type::Scalar(st) => {
+                                    let r = self.alloc_temp_s32()?;
+                                    let aligned = off & !3;
+                                    self.line(format!("s_load_b32 s{r}, s[0:1], 0x{aligned:x}"));
+                                    self.emit_wait_km();
+                                    let shift = (off & 3) * 8;
+                                    if shift > 0 {
+                                        self.line(format!("s_lshr_b32 s{r}, s{r}, {shift}"));
+                                    }
+                                    match st {
+                                        ScalarType::U8 | ScalarType::Bool => {
+                                            self.line(format!("s_and_b32 s{r}, s{r}, 0xff"));
+                                        }
+                                        ScalarType::I8 => {
+                                            self.line(format!("s_sext_i32_i8 s{r}, s{r}"));
+                                        }
+                                        ScalarType::U16 => {
+                                            self.line(format!("s_and_b32 s{r}, s{r}, 0xffff"));
+                                        }
+                                        ScalarType::I16 => {
+                                            self.line(format!("s_sext_i32_i16 s{r}, s{r}"));
+                                        }
+                                        _ => {}
+                                    }
+                                    return Ok((Loc::Sgpr32(r), ty));
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
                     }
-                    return Ok(pair);
                 }
                 if let Some((ConstType::Scalar(cty), cv)) = self.prog.consts.get(name) {
                     let cty = *cty;
@@ -2369,7 +2425,7 @@ impl<'a> RdnaLower<'a> {
                     self.line(format!("{addc_op} s{}, s{}, 0", d + 1, base_s64 + 1));
                 }
             }
-            Loc::Vgpr32(_) => unreachable!(),
+            Loc::Vgpr32(_) | Loc::Kernarg(_) => unreachable!(),
         }
         Ok(d)
     }
@@ -2491,7 +2547,7 @@ impl<'a> RdnaLower<'a> {
                         ));
                         Loc::Sgpr64(tmp)
                     }
-                    Loc::Vgpr32(_) => unreachable!(),
+                    Loc::Vgpr32(_) | Loc::Kernarg(_) => unreachable!(),
                 }
             };
             let d = self.emit_ptr_add_bytes(lloc.s64(), byte_off, ScalarType::U64)?;
@@ -2725,7 +2781,7 @@ impl<'a> RdnaLower<'a> {
                     self.line(format!("v_mov_b32 v{v}, s{s}"));
                     v
                 }
-                Loc::Sgpr64(_) => unreachable!(),
+                Loc::Sgpr64(_) | Loc::Kernarg(_) => unreachable!(),
             };
             let rv = match rloc {
                 Loc::Vgpr32(v) => v,
@@ -2734,7 +2790,7 @@ impl<'a> RdnaLower<'a> {
                     self.line(format!("v_mov_b32 v{v}, s{s}"));
                     v
                 }
-                Loc::Sgpr64(_) => unreachable!(),
+                Loc::Sgpr64(_) | Loc::Kernarg(_) => unreachable!(),
             };
             match (op, elem) {
                 (BinOp::Add, ScalarType::F32) => self.line(format!("v_add_f32 v{d}, v{lv}, v{rv}")),
@@ -2788,6 +2844,16 @@ impl<'a> RdnaLower<'a> {
                     let d = self.alloc_temp_s64()?;
                     self.line(format!("{sub_op} s{d}, s{l}, s{r}"));
                     self.line(format!("{subb_op} s{}, s{}, s{}", d + 1, l + 1, r + 1));
+                    return Ok((Loc::Sgpr64(d), lty));
+                }
+                BinOp::Mul => {
+                    let d = self.alloc_temp_s64()?;
+                    self.line(format!("s_mul_i32 s{d}, s{l}, s{r}"));
+                    self.line(format!("s_mul_hi_u32 s{}, s{l}, s{r}", d + 1));
+                    self.line(format!("s_mul_i32 s2, s{l}, s{}", r + 1));
+                    self.line(format!("{add_op} s{}, s{}, s2", d + 1, d + 1));
+                    self.line(format!("s_mul_i32 s2, s{}, s{r}", l + 1));
+                    self.line(format!("{add_op} s{}, s{}, s2", d + 1, d + 1));
                     return Ok((Loc::Sgpr64(d), lty));
                 }
                 BinOp::Shl => {
