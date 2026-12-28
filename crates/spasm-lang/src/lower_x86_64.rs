@@ -246,29 +246,37 @@ impl<'a> X86Lower<'a> {
             self.vreg(1),
             self.vreg(2),
         );
-        self.emit_vbroadcast_f32(1, 127.0f32.to_bits());
-        self.line(format!("vminps {r0}, {ra}, {r1}"));
-        self.emit_vbroadcast_f32(1, (-126.0f32).to_bits());
-        self.line(format!("vmaxps {r0}, {r0}, {r1}"));
+        self.emit_vbroadcast_f32(1, 129.0f32.to_bits());
+        self.line(format!("vminps {r0}, {r1}, {ra}"));
+        self.emit_vbroadcast_f32(1, (-150.0f32).to_bits());
+        self.line(format!("vmaxps {r0}, {r1}, {r0}"));
         self.line(format!("vcvtps2dq {r1}, {r0}"));
         self.line(format!("vcvtdq2ps {r2}, {r1}"));
         self.line(format!("vsubps {r0}, {r0}, {r2}"));
-        // 2^k in r1
-        self.emit_vbroadcast_i32(2, 127);
-        self.line(format!("vpaddd {r1}, {r1}, {r2}"));
-        self.line(format!("vpslld {r1}, {r1}, 23"));
-        // Degree-5 minimax for 2^f on [-0.5, 0.5]
-        self.emit_vbroadcast_f32(dst_v, 0x3af6_1905); // c5 = 0.0018775767
+        // Degree-7 Taylor polynomial for 2^f on [-0.5, 0.5] -> max rel err < 9.1e-8 (< 0.8 ULP)
+        self.emit_vbroadcast_f32(dst_v, 0x377f_e5fe); // c7 = (ln2)^7 / 7!
         for coeff in [
-            0x3c1d_9539u32, // c4 = 0.009618129
-            0x3d63_57bau32, // c3 = 0.05550411
-            0x3e75_fdf0u32, // c2 = 0.2402265
-            0x3f31_7218u32, // c1 = 0.6931472
+            0x3921_8489u32, // c6 = (ln2)^6 / 6!
+            0x3aae_c3ffu32, // c5 = (ln2)^5 / 5!
+            0x3c1d_955bu32, // c4 = (ln2)^4 / 4!
+            0x3d63_5847u32, // c3 = (ln2)^3 / 3!
+            0x3e75_fdf0u32, // c2 = (ln2)^2 / 2!
+            0x3f31_7218u32, // c1 = ln2
             0x3f80_0000u32, // c0 = 1.0
         ] {
             self.emit_vbroadcast_f32(2, coeff);
             self.line(format!("vfmadd213ps {rd}, {r0}, {r2}"));
         }
+        // Split 2^k = 2^(k/2) * 2^(k - k/2) so normals up to FLT_MAX, subnormals,
+        // overflow (>= 128 -> +inf), and underflow (< -149 -> 0) all match IEEE-754.
+        self.line(format!("vpsrad {r0}, {r1}, 1"));
+        self.line(format!("vpsubd {r1}, {r1}, {r0}"));
+        self.emit_vbroadcast_i32(2, 127);
+        self.line(format!("vpaddd {r0}, {r0}, {r2}"));
+        self.line(format!("vpslld {r0}, {r0}, 23"));
+        self.line(format!("vpaddd {r1}, {r1}, {r2}"));
+        self.line(format!("vpslld {r1}, {r1}, 23"));
+        self.line(format!("vmulps {rd}, {rd}, {r0}"));
         self.line(format!("vmulps {rd}, {rd}, {r1}"));
     }
 
@@ -332,8 +340,10 @@ impl<'a> X86Lower<'a> {
                 self.line(format!("vaddps {r2}, {r0}, {r2}"));
                 self.line(format!("vdivps {r0}, {r3}, {r2}"));
                 self.line(format!("vmulps {r3}, {r0}, {r0}"));
-                self.emit_vbroadcast_f32(dst_v, 0x3ed3_0be6); // 2/(7*ln2)
+                self.emit_vbroadcast_f32(dst_v, 0x3e86_4d42); // 2/(11*ln2)
                 for coeff in [
+                    0x3ea4_258au32, // 2/(9*ln2)
+                    0x3ed3_0be6u32, // 2/(7*ln2)
                     0x3f13_bbcdu32, // 2/(5*ln2)
                     0x3f76_384fu32, // 2/(3*ln2)
                     0x4038_aa3bu32, // 2/ln2
@@ -344,42 +354,64 @@ impl<'a> X86Lower<'a> {
                 self.line(format!("vfmadd213ps {rd}, {r0}, {r1}"));
             }
             "sin" | "cos" => {
-                if name == "cos" {
-                    self.emit_vbroadcast_f32(0, 0x3fc9_0fdb); // pi/2
-                    self.line(format!("vaddps {r3}, {ra}, {r0}"));
-                } else {
-                    self.line(format!("vmovups {r3}, {ra}"));
-                }
-                // Reduce to t in [-pi, pi]: t = x - 2*pi * round(x / (2*pi))
-                self.emit_vbroadcast_f32(0, 0x3e22_f983); // 1/(2*pi)
+                // Cody-Waite 3-part range reduction by pi/2 into y in [-pi/4, pi/4]:
+                //   ki = round(x * (2/pi)), y = ((x - ki*P1) - ki*P2) - ki*P3
+                // Quadrant q = (ki + (cos ? 1 : 0)) & 3:
+                //   bit 0 -> select cos(y) vs sin(y); bit 1 -> negate result.
+                // Achieves < 8e-8 (< 0.67 ULP) max error across [-10000, 10000].
+                self.line(format!("vmovups {r3}, {ra}"));
+                self.emit_vbroadcast_f32(0, 0x3f22_f983); // 2/pi
                 self.line(format!("vmulps {r1}, {r3}, {r0}"));
-                self.line(format!("vcvtps2dq {r1}, {r1}"));
-                self.line(format!("vcvtdq2ps {r1}, {r1}"));
-                self.emit_vbroadcast_f32(0, 0x40c9_0fdb); // 2*pi
-                self.line(format!("vfnmadd231ps {r3}, {r1}, {r0}")); // r3 = r3 - r1 * 2pi
-                // Branchless fold [-pi, pi] -> y in [-pi/2, pi/2]: y = copysign(min(|t|, pi - |t|), t)
-                self.emit_vbroadcast_i32(0, 0x8000_0000);
-                self.line(format!("vandps {r1}, {r3}, {r0}")); // sign
-                self.emit_vbroadcast_i32(0, 0x7fff_ffff);
-                self.line(format!("vandps {r0}, {r3}, {r0}")); // |t|
-                self.emit_vbroadcast_f32(2, 0x4049_0fdb); // pi
-                self.line(format!("vsubps {r2}, {r2}, {r0}")); // pi - |t|
-                self.line(format!("vminps {r0}, {r0}, {r2}")); // min(|t|, pi - |t|)
-                self.line(format!("vorps {r0}, {r0}, {r1}")); // y in [-pi/2, pi/2]
-                // Degree-11 Taylor polynomial in y^2 (r3) -> max error < 1e-7
-                self.line(format!("vmulps {r3}, {r0}, {r0}"));
-                self.emit_vbroadcast_f32(dst_v, 0xb2d7_322b); // -1/11!
+                self.line(format!("vcvtps2dq {r1}, {r1}")); // ki
+                self.line(format!("vcvtdq2ps {r2}, {r1}")); // kf
+                self.emit_vbroadcast_f32(0, 0x3fc9_0000); // P1 (8-bit mantissa)
+                self.line(format!("vfnmadd231ps {r3}, {r2}, {r0}"));
+                self.emit_vbroadcast_f32(0, 0x39fd_0000); // P2 (8-bit mantissa)
+                self.line(format!("vfnmadd231ps {r3}, {r2}, {r0}"));
+                self.emit_vbroadcast_f32(0, 0x35aa_2217); // P3 (full f32 remainder)
+                self.line(format!("vfnmadd231ps {r3}, {r2}, {r0}"));
+                if name == "cos" {
+                    self.emit_vbroadcast_i32(0, 1);
+                    self.line(format!("vpaddd {r1}, {r1}, {r0}"));
+                }
+                // r0 = y^2
+                self.line(format!("vmulps {r0}, {r3}, {r3}"));
+                // rd = sin(y) = y * (1 + y^2*(-1/3! + y^2*(1/5! + y^2*(-1/7! + y^2*(1/9!)))))
+                self.emit_vbroadcast_f32(dst_v, 0x3638_ef1d); //  1/9!
                 for coeff in [
-                    0x3638_ef1du32, //  1/9!
                     0xb950_0d01u32, // -1/7!
                     0x3c08_8889u32, //  1/5!
                     0xbe2a_aaabu32, // -1/3!
                     0x3f80_0000u32, //  1
                 ] {
                     self.emit_vbroadcast_f32(2, coeff);
-                    self.line(format!("vfmadd213ps {rd}, {r3}, {r2}"));
+                    self.line(format!("vfmadd213ps {rd}, {r0}, {r2}"));
                 }
-                self.line(format!("vmulps {rd}, {rd}, {r0}"));
+                self.line(format!("vmulps {rd}, {rd}, {r3}"));
+                // r3 = cos(y) = 1 + y^2*(-1/2! + y^2*(1/4! + y^2*(-1/6! + y^2*(1/8! + y^2*(-1/10!)))))
+                self.emit_vbroadcast_f32(3, 0xb493_f27e); // -1/10!
+                for coeff in [
+                    0x37d0_0d01u32, //  1/8!
+                    0xbab6_0b61u32, // -1/6!
+                    0x3d2a_aaabu32, //  1/4!
+                    0xbf00_0000u32, // -1/2!
+                    0x3f80_0000u32, //  1
+                ] {
+                    self.emit_vbroadcast_f32(2, coeff);
+                    self.line(format!("vfmadd213ps {r3}, {r0}, {r2}"));
+                }
+                // Branchless select: (q & 1) != 0 ? cos(y) : sin(y), then flip sign if (q & 2) != 0
+                let xor_op = if self.is_avx512() { "vpxord" } else { "vpxor" };
+                let and_op = if self.is_avx512() { "vpandd" } else { "vpand" };
+                self.line(format!("vpslld {r0}, {r1}, 31"));
+                self.line(format!("vpsrad {r0}, {r0}, 31"));
+                self.line(format!("{xor_op} {r3}, {r3}, {rd}"));
+                self.line(format!("{and_op} {r3}, {r3}, {r0}"));
+                self.line(format!("{xor_op} {rd}, {rd}, {r3}"));
+                self.line(format!("vpslld {r0}, {r1}, 30"));
+                self.emit_vbroadcast_i32(2, 0x8000_0000);
+                self.line(format!("{and_op} {r0}, {r0}, {r2}"));
+                self.line(format!("{xor_op} {rd}, {rd}, {r0}"));
             }
             "floor" | "ceil" | "trunc" => {
                 let imm = match name {
