@@ -72,12 +72,15 @@ fn is_builtin_fn(name: &str) -> bool {
             | "svstore"
             | "svload_at"
             | "svstore_at"
+            | "svatomic_add"
             | "splat"
             | "mul_wide"
             | "mul_hi"
             | "byte_offset"
             | "is_null"
             | "mask_any"
+            | "mask_count"
+            | "mask_prefix_count"
             | "wave_shuffle_xor"
             | "load"
             | "store"
@@ -1525,6 +1528,60 @@ impl<'a> CheckCtx<'a> {
                     Type::Scalar(ScalarType::U32),
                 ))
             }
+            "svatomic_add" => {
+                expect_n(4)?;
+                let ExprKind::Ident(ref bname) = args[0].kind else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`svatomic_add` 1st argument must be a `shared` array name",
+                    ));
+                };
+                let Some(&elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
+                };
+                if !matches!(elem, ScalarType::U32 | ScalarType::I32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svatomic_add` requires shared<u32>/shared<i32>, got 'shared<{elem}>'"),
+                    ));
+                }
+                let (idx_e, idx_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                if !matches!(idx_ty, Type::Vec(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svatomic_add` index must be vec<u32>/vec<i32>, got '{idx_ty}'"),
+                    ));
+                }
+                let (val_e, val_ty) =
+                    self.check_and_inline_expr(&args[2], Some(Type::Vec(elem)))?;
+                if val_ty != Type::Vec(elem) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svatomic_add` value mismatch: expected 'vec<{elem}>', got '{val_ty}'"),
+                    ));
+                }
+                let (m_e, m_ty) = self.check_and_inline_expr(&args[3], Some(Type::Mask))?;
+                if m_ty != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svatomic_add` 4th argument must be `mask`, got '{m_ty}'"),
+                    ));
+                }
+                Ok((
+                    make_call(vec![args[0].clone(), idx_e, val_e, m_e]),
+                    Type::Vec(elem),
+                ))
+            }
             "mask_any" => {
                 expect_n(1)?;
                 let (a0, m) = self.check_and_inline_expr(&args[0], Some(Type::Mask))?;
@@ -1536,6 +1593,30 @@ impl<'a> CheckCtx<'a> {
                     ));
                 }
                 Ok((make_call(vec![a0]), Type::Scalar(ScalarType::Bool)))
+            }
+            "mask_count" => {
+                expect_n(1)?;
+                let (a0, m) = self.check_and_inline_expr(&args[0], Some(Type::Mask))?;
+                if m != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`mask_count` expects `mask`, got '{m}'"),
+                    ));
+                }
+                Ok((make_call(vec![a0]), Type::Scalar(ScalarType::U32)))
+            }
+            "mask_prefix_count" => {
+                expect_n(1)?;
+                let (a0, m) = self.check_and_inline_expr(&args[0], Some(Type::Mask))?;
+                if m != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`mask_prefix_count` expects `mask`, got '{m}'"),
+                    ));
+                }
+                Ok((make_call(vec![a0]), Type::Vec(ScalarType::U32)))
             }
             "wave_shuffle_xor" => {
                 expect_n(2)?;

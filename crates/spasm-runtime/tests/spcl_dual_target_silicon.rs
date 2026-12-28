@@ -1497,3 +1497,132 @@ fn spcl_vload4_vstore4_dual_target_silicon() {
     }
     eprintln!("[spcl_vload4_vstore4] PASS bit-exact on AVX-512 + AVX2 + gfx1150");
 }
+
+#[test]
+fn spcl_svatomic_and_mask_prefix_dual_target_silicon() {
+    // Tests `svatomic_add`, `mask_count`, and `mask_prefix_count` on AVX-512, AVX2, and RDNA GPU!
+    // Histograms `vals[0..n-1] & 7` into shared memory via `svatomic_add`, and simultaneously
+    // compacts even values into `out_even` using `mask_prefix_count` + `mask_count`.
+    let src = r#"
+        @waves(4)
+        kernel hist_and_compact(
+            inp: ptr<u32>,
+            out_hist: ptr<u32>,
+            out_even: ptr<u32>,
+            out_cnt: ptr<u32>,
+            n: u32,
+        ) {
+            shared hist: [u32; 8];
+            shared wcnt: [u32; 4];
+
+            let wid = wave_id();
+            if wid == 0 {
+                for b in 0..8 {
+                    sstore(hist, b, 0);
+                }
+            }
+            barrier();
+
+            let mut even_pos: u32 = 0;
+            let wg_stride = NUM_WAVES * W;
+            let w_off = wid * W;
+            for base in 0..n step wg_stride {
+                let lb = base + w_off;
+                let idx = splat(lb) + lane_id();
+                let m_in = idx < splat(n);
+                let v = vload_masked(inp + lb, m_in, 0);
+                let bin = v & splat(7);
+                let _old = svatomic_add(hist, bin, splat(1), m_in);
+
+                let m_even = m_in && ((v & splat(1)) == splat(0));
+                let rank = mask_prefix_count(m_even);
+                let c_w = mask_count(m_even);
+
+                sstore(wcnt, wid, c_w);
+                barrier();
+                let mut w_before: u32 = 0;
+                let mut tile_tot: u32 = 0;
+                @unroll for w in 0..NUM_WAVES {
+                    let cw = sload(wcnt, w);
+                    if w < wid {
+                        w_before = w_before + cw;
+                    }
+                    tile_tot = tile_tot + cw;
+                }
+                barrier();
+
+                let dst_idx = splat(even_pos + w_before) + rank;
+                vscatter_masked(out_even, dst_idx << splat(2), v, m_even);
+                even_pos = even_pos + tile_tot;
+            }
+            barrier();
+
+            if wid == 0 {
+                for b in 0..8 {
+                    store(out_hist + b, sload(hist, b));
+                }
+                store(out_cnt, even_pos);
+            }
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+    let n = 137usize;
+    let inp: Vec<u32> = (0..n).map(|i| ((i * 7 + 3) % 29) as u32).collect();
+    let mut exp_hist = [0u32; 8];
+    let mut exp_even = Vec::new();
+    for &v in &inp {
+        exp_hist[(v & 7) as usize] += 1;
+        if (v & 1) == 0 {
+            exp_even.push(v);
+        }
+    }
+
+    let run = |dev: &Arc<Device>, arch: Arch| -> (Vec<u32>, Vec<u32>, u32) {
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(src, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let bi = dev.alloc_buffer(n * 4).unwrap();
+        let bh = dev.alloc_buffer(8 * 4).unwrap();
+        let be = dev.alloc_buffer(n * 4).unwrap();
+        let bc_buf = dev.alloc_buffer(4).unwrap();
+        let raw_i: Vec<u8> = inp.iter().flat_map(|x| x.to_le_bytes()).collect();
+        bi.upload(0, &raw_i).unwrap();
+        let mut ka = [0u8; 40];
+        ka[0..8].copy_from_slice(&bi.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bh.gpu_va().to_le_bytes());
+        ka[16..24].copy_from_slice(&be.gpu_va().to_le_bytes());
+        ka[24..32].copy_from_slice(&bc_buf.gpu_va().to_le_bytes());
+        ka[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+        let wg_x = if arch.is_cpu() { 1 } else { 128 };
+        q.dispatch_sync(&kern, [1, 1, 1], [wg_x, 1, 1], Some(&ka), 5000).unwrap();
+        let mut rh = [0u8; 32];
+        bh.download(0, &mut rh).unwrap();
+        let h: Vec<u32> = rh.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut re = vec![0u8; n * 4];
+        be.download(0, &mut re).unwrap();
+        let e: Vec<u32> = re.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut rc = [0u8; 4];
+        bc_buf.download(0, &mut rc).unwrap();
+        let cnt = u32::from_le_bytes(rc);
+        (h, e[..cnt as usize].to_vec(), cnt)
+    };
+
+    for (tag, (h, e, cnt)) in [
+        (cpu_arch.model().to_string(), run(&cpu, cpu_arch)),
+        ("avx2".to_string(), run(&cpu, Arch::X86_64Avx2)),
+    ] {
+        assert_eq!(h.as_slice(), &exp_hist, "{tag}: histogram mismatch");
+        assert_eq!(cnt as usize, exp_even.len(), "{tag}: count mismatch");
+        assert_eq!(e, exp_even, "{tag}: compacted even mismatch");
+    }
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        let (h, e, cnt) = run(gpu_dev, gpu_arch);
+        assert_eq!(h.as_slice(), &exp_hist, "gpu: histogram mismatch");
+        assert_eq!(cnt as usize, exp_even.len(), "gpu: count mismatch");
+        assert_eq!(e, exp_even, "gpu: compacted even mismatch");
+    }
+    eprintln!("[spcl_svatomic_and_mask_prefix] PASS bit-exact on AVX-512 + AVX2 + gfx1150");
+}

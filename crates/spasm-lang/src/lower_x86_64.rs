@@ -1867,6 +1867,60 @@ impl<'a> X86Lower<'a> {
                 self.line(format!("jl {lbl}"));
                 Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
             }
+            "svatomic_add" => {
+                let saved_temp_v = self.temp_v;
+                let ExprKind::Ident(ref bname) = args[0].kind else { unreachable!() };
+                let sh = self
+                    .prog
+                    .shared_bufs
+                    .iter()
+                    .find(|b| b.name == *bname)
+                    .unwrap();
+                let buf_rbp_off = self.lds_base_off - sh.byte_offset;
+                let elem = sh.elem_ty;
+                let (iloc, _) =
+                    self.lower_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let iv = self.ensure_vreg(iloc, ScalarType::U32)?;
+                let (vloc, _) = self.lower_expr(&args[2], Some(Type::Vec(elem)))?;
+                let vv = self.ensure_vreg(vloc, elem)?;
+                let (mloc, _) = self.lower_expr(&args[3], Some(Type::Mask))?;
+                let (ri, rv) = (self.vreg(iv), self.vreg(vv));
+                let mov_int = self.vmov_int();
+                self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ri}"));
+                self.line(format!("vmovups [rbp - {SLOT_GATHER_VAL}], {rv}"));
+                if self.is_avx512() {
+                    let Loc::Slot(ms) = mloc else { unreachable!() };
+                    self.line(format!("mov r8d, [rbp - {ms}]"));
+                } else {
+                    let mv = self.ensure_vreg(mloc, ScalarType::F32)?;
+                    let rm = self.vreg(mv);
+                    self.line(format!("vmovmskps r8d, {rm}"));
+                }
+                self.temp_v = saved_temp_v;
+                let d = self.alloc_temp_v()?;
+                let rd = self.vreg(d);
+                let lbl = self.new_label("svat");
+                let lbl_skip = self.new_label("svat_sk");
+                let w = self.width();
+                self.line("xor ecx, ecx");
+                self.raw(format!("{lbl}:"));
+                self.line("xor r9d, r9d");
+                self.line("test r8d, 1");
+                self.line(format!("jz {lbl_skip}"));
+                self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                self.line(format!("mov eax, [rbp - {SLOT_GATHER_VAL} + rcx*4]"));
+                self.line(format!("mov r9d, [rbp - {buf_rbp_off} + rdx*4]"));
+                self.line("add eax, r9d");
+                self.line(format!("mov [rbp - {buf_rbp_off} + rdx*4], eax"));
+                self.raw(format!("{lbl_skip}:"));
+                self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], r9d"));
+                self.line("shr r8d, 1");
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl}"));
+                self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                Ok((Loc::VReg(d), Type::Vec(elem)))
+            }
             "mask_any" => {
                 let saved_temp_v = self.temp_v;
                 let (mloc, _) = self.lower_expr(&args[0], Some(Type::Mask))?;
@@ -1875,7 +1929,7 @@ impl<'a> X86Lower<'a> {
                     let Loc::Slot(ms) = mloc else { unreachable!() };
                     self.line(format!("mov eax, [rbp - {ms}]"));
                 } else {
-                    let Loc::VReg(mv) = mloc else { unreachable!() };
+                    let mv = self.ensure_vreg(mloc, ScalarType::F32)?;
                     let rm = self.vreg(mv);
                     self.line(format!("vmovmskps eax, {rm}"));
                 }
@@ -1885,6 +1939,53 @@ impl<'a> X86Lower<'a> {
                 self.line("movzx eax, al");
                 self.line(format!("mov [rbp - {d}], eax"));
                 Ok((Loc::Slot(d), Type::Scalar(ScalarType::Bool)))
+            }
+            "mask_count" => {
+                let saved_temp_v = self.temp_v;
+                let (mloc, _) = self.lower_expr(&args[0], Some(Type::Mask))?;
+                let d = self.alloc_temp_slot();
+                if self.is_avx512() {
+                    let Loc::Slot(ms) = mloc else { unreachable!() };
+                    self.line(format!("mov eax, [rbp - {ms}]"));
+                } else {
+                    let mv = self.ensure_vreg(mloc, ScalarType::F32)?;
+                    let rm = self.vreg(mv);
+                    self.line(format!("vmovmskps eax, {rm}"));
+                }
+                self.temp_v = saved_temp_v;
+                self.line("popcnt eax, eax");
+                self.line(format!("mov [rbp - {d}], eax"));
+                Ok((Loc::Slot(d), Type::Scalar(ScalarType::U32)))
+            }
+            "mask_prefix_count" => {
+                let saved_temp_v = self.temp_v;
+                let (mloc, _) = self.lower_expr(&args[0], Some(Type::Mask))?;
+                if self.is_avx512() {
+                    let Loc::Slot(ms) = mloc else { unreachable!() };
+                    self.line(format!("mov r8d, [rbp - {ms}]"));
+                } else {
+                    let mv = self.ensure_vreg(mloc, ScalarType::F32)?;
+                    let rm = self.vreg(mv);
+                    self.line(format!("vmovmskps r8d, {rm}"));
+                }
+                self.temp_v = saved_temp_v;
+                let d = self.alloc_temp_v()?;
+                let rd = self.vreg(d);
+                let lbl = self.new_label("mpfx");
+                let w = self.width();
+                self.line("xor ecx, ecx");
+                self.line("xor eax, eax");
+                self.raw(format!("{lbl}:"));
+                self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                self.line("mov edx, r8d");
+                self.line("and edx, 1");
+                self.line("add eax, edx");
+                self.line("shr r8d, 1");
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl}"));
+                self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                Ok((Loc::VReg(d), Type::Vec(ScalarType::U32)))
             }
             "wave_shuffle_xor" => {
                 let saved_temp_v = self.temp_v;

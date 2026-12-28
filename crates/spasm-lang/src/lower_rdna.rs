@@ -1710,8 +1710,8 @@ impl<'a> RdnaLower<'a> {
             ExprKind::Binary { lhs, rhs, .. } => self.is_vec_expr(lhs) || self.is_vec_expr(rhs),
             ExprKind::Call { name, args } => match name.as_str() {
                 "lane_id" | "splat" | "vload" | "vload_masked" | "vgather_masked"
-                | "vgather_masked_wide" | "svload" | "svload_at" | "select"
-                | "wave_shuffle_xor" => true,
+                | "vgather_masked_wide" | "svload" | "svload_at" | "svatomic_add" | "select"
+                | "wave_shuffle_xor" | "mask_prefix_count" => true,
                 "fma" | "min" | "max" | "sqrt" | "rsqrt" | "rcp" | "abs" | "exp" | "exp2"
                 | "log2" | "tanh" | "sin" | "cos" | "floor" | "ceil" | "trunc" | "mul_hi"
                 | "bitcast_u32" | "bitcast_f32" => args.first().is_some_and(|a| self.is_vec_expr(a)),
@@ -3126,12 +3126,78 @@ impl<'a> RdnaLower<'a> {
                 }
                 Ok((Loc::Sgpr32(2), Type::Scalar(ScalarType::U32)))
             }
+            "svatomic_add" => {
+                let ExprKind::Ident(ref bname) = args[0].kind else { unreachable!() };
+                let sh = self
+                    .prog
+                    .shared_bufs
+                    .iter()
+                    .find(|b| b.name == *bname)
+                    .unwrap();
+                let base_off = sh.byte_offset;
+                let elem = sh.elem_ty;
+                let (iloc, _) =
+                    self.lower_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let (vloc, _) = self.lower_expr(&args[2], Some(Type::Vec(elem)))?;
+                let (mloc, _) = self.lower_expr(&args[3], Some(Type::Mask))?;
+                self.wait_if_pending_v(iloc.v32());
+                self.wait_if_pending_v(vloc.v32());
+                self.wait_all_pending_ds();
+                let d = match dst_v_hint.filter(|&v| v != iloc.v32() && v != vloc.v32()) {
+                    Some(v) => v,
+                    None => self.alloc_temp_v32()?,
+                };
+                self.wait_if_pending_v(d);
+                self.line(format!("v_lshlrev_b32 v1, 2, v{}", iloc.v32()));
+                self.line(format!("v_mov_b32 v{d}, 0"));
+                self.line(format!("s_and_saveexec_b32 s2, s{}", mloc.s32()));
+                if base_off > 0 {
+                    self.line(format!(
+                        "ds_add_rtn_u32 v{d}, v1, v{} offset:{base_off}",
+                        vloc.v32()
+                    ));
+                } else {
+                    self.line(format!("ds_add_rtn_u32 v{d}, v1, v{}", vloc.v32()));
+                }
+                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_wait_ds();
+                Ok((Loc::Vgpr32(d), Type::Vec(elem)))
+            }
             "mask_any" => {
                 let (mloc, _) = self.lower_expr(&args[0], Some(Type::Mask))?;
-                let d = self.alloc_temp_s32()?;
+                let d = match dst_s32_hint {
+                    Some(s) => {
+                        self.wait_if_pending_s(s);
+                        s
+                    }
+                    None => self.alloc_temp_s32()?,
+                };
                 self.line(format!("s_cmp_lg_u32 s{}, 0", mloc.s32()));
                 self.line(format!("s_cselect_b32 s{d}, 1, 0"));
                 Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::Bool)))
+            }
+            "mask_count" => {
+                let (mloc, _) = self.lower_expr(&args[0], Some(Type::Mask))?;
+                let d = match dst_s32_hint {
+                    Some(s) => {
+                        self.wait_if_pending_s(s);
+                        s
+                    }
+                    None => self.alloc_temp_s32()?,
+                };
+                self.line(format!("s_bcnt1_i32_b32 s{d}, s{}", mloc.s32()));
+                Ok((Loc::Sgpr32(d), Type::Scalar(ScalarType::U32)))
+            }
+            "mask_prefix_count" => {
+                let (mloc, _) = self.lower_expr(&args[0], Some(Type::Mask))?;
+                let d = match dst_v_hint {
+                    Some(v) => v,
+                    None => self.alloc_temp_v32()?,
+                };
+                self.wait_if_pending_v(d);
+                self.line("v_mov_b32 v1, 0");
+                self.line(format!("v_mbcnt_lo_u32_b32 v{d}, s{}, v1", mloc.s32()));
+                Ok((Loc::Vgpr32(d), Type::Vec(ScalarType::U32)))
             }
             "wave_shuffle_xor" => {
                 let (vloc, vty) = self.lower_expr(&args[0], None)?;
