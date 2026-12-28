@@ -2859,6 +2859,24 @@ impl<'a> X86Lower<'a> {
                     _ => unreachable!(),
                 }
             }
+            "bitcast_u32" => {
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                let out_ty = match ty {
+                    Type::Vec(ScalarType::F32) => Type::Vec(ScalarType::U32),
+                    Type::Scalar(ScalarType::F32) => Type::Scalar(ScalarType::U32),
+                    _ => unreachable!(),
+                };
+                Ok((aloc, out_ty))
+            }
+            "bitcast_f32" => {
+                let (aloc, ty) = self.lower_expr(&args[0], None)?;
+                let out_ty = match ty {
+                    Type::Vec(ScalarType::U32) => Type::Vec(ScalarType::F32),
+                    Type::Scalar(ScalarType::U32) => Type::Scalar(ScalarType::F32),
+                    _ => unreachable!(),
+                };
+                Ok((aloc, out_ty))
+            }
             "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos"
             | "floor" | "ceil" | "trunc" => {
                 let saved_temp_v = self.temp_v;

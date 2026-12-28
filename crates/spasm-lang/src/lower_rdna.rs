@@ -2831,6 +2831,24 @@ impl<'a> RdnaLower<'a> {
                     _ => unreachable!(),
                 }
             }
+            "bitcast_u32" => {
+                let (aloc, ty) = self.lower_expr_into(&args[0], None, dst_v_hint)?;
+                let out_ty = match ty {
+                    Type::Vec(ScalarType::F32) => Type::Vec(ScalarType::U32),
+                    Type::Scalar(ScalarType::F32) => Type::Scalar(ScalarType::U32),
+                    _ => unreachable!(),
+                };
+                Ok((aloc, out_ty))
+            }
+            "bitcast_f32" => {
+                let (aloc, ty) = self.lower_expr_into(&args[0], None, dst_v_hint)?;
+                let out_ty = match ty {
+                    Type::Vec(ScalarType::U32) => Type::Vec(ScalarType::F32),
+                    Type::Scalar(ScalarType::U32) => Type::Scalar(ScalarType::F32),
+                    _ => unreachable!(),
+                };
+                Ok((aloc, out_ty))
+            }
             "sqrt" | "rsqrt" | "rcp" | "abs" | "exp2" | "exp" | "log2" | "tanh" | "sin" | "cos"
             | "floor" | "ceil" | "trunc" => {
                 // Fold `exp(-x)` into a single `v_mul_f32 v1, 0xbfb8aa3b, v_x; v_exp_f32`!

@@ -110,6 +110,8 @@ fn is_builtin_fn(name: &str) -> bool {
             | "floor"
             | "ceil"
             | "trunc"
+            | "bitcast_u32"
+            | "bitcast_f32"
             | "select"
             | "reduce_sum"
             | "reduce_max"
@@ -2045,6 +2047,38 @@ impl<'a> CheckCtx<'a> {
                     ));
                 }
                 Ok((make_call(vec![a0]), a))
+            }
+            "bitcast_u32" => {
+                expect_n(1)?;
+                let (a0, a) = self.check_and_inline_expr(&args[0], None)?;
+                let out_ty = match a {
+                    Type::Scalar(ScalarType::F32) => Type::Scalar(ScalarType::U32),
+                    Type::Vec(ScalarType::F32) => Type::Vec(ScalarType::U32),
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("`bitcast_u32` expects f32 or vec<f32>, got '{a}'"),
+                        ));
+                    }
+                };
+                Ok((make_call(vec![a0]), out_ty))
+            }
+            "bitcast_f32" => {
+                expect_n(1)?;
+                let (a0, a) = self.check_and_inline_expr(&args[0], None)?;
+                let out_ty = match a {
+                    Type::Scalar(ScalarType::U32) => Type::Scalar(ScalarType::F32),
+                    Type::Vec(ScalarType::U32) => Type::Vec(ScalarType::F32),
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("`bitcast_f32` expects u32 or vec<u32>, got '{a}'"),
+                        ));
+                    }
+                };
+                Ok((make_call(vec![a0]), out_ty))
             }
             "select" => {
                 expect_n(3)?;
