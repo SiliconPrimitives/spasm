@@ -19,7 +19,9 @@ use crate::kfd::{
 use crate::topology::{system_mem_available, GpuNodeInfo};
 use crate::{align_up, Event, QueueKind, RuntimeError};
 use spasm_isa::Arch;
+use std::cell::UnsafeCell;
 use std::fs;
+use std::hint::spin_loop;
 use std::os::raw::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -58,9 +60,11 @@ pub fn discover_cpu() -> Option<GpuNodeInfo> {
             Arch::X86_64Baseline
         };
 
-        let threads = thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(1);
+        let threads = read_cpu_physical_cores().unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(1)
+        });
         let name = read_cpu_model_name().unwrap_or_else(|| "x86-64 CPU".to_owned());
         let mem_total = read_system_mem_total();
         let vram_bytes = if mem_total > 0 {
@@ -96,6 +100,38 @@ pub fn discover_cpu() -> Option<GpuNodeInfo> {
             has_display: false,
             name,
         })
+    }
+}
+
+fn read_cpu_physical_cores() -> Option<u32> {
+    let entries = fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut cores: Vec<(u32, u32)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("cpu") else { continue };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let topo = entry.path().join("topology");
+        let Ok(pkg_s) = fs::read_to_string(topo.join("physical_package_id")) else {
+            continue;
+        };
+        let Ok(core_s) = fs::read_to_string(topo.join("core_id")) else {
+            continue;
+        };
+        let (Ok(pkg), Ok(core)) = (pkg_s.trim().parse::<u32>(), core_s.trim().parse::<u32>()) else {
+            continue;
+        };
+        let pair = (pkg, core);
+        if !cores.contains(&pair) {
+            cores.push(pair);
+        }
+    }
+    if cores.is_empty() {
+        None
+    } else {
+        Some(cores.len() as u32)
     }
 }
 
@@ -243,40 +279,56 @@ struct DispatchJob {
     gx_dim: u32,
     gy_dim: u32,
     total_groups: u64,
+    chunk: u64,
 }
 
 struct PoolShared {
-    state: Mutex<PoolState>,
-    wake_workers: Condvar,
-    wake_caller: Condvar,
+    job_cell: UnsafeCell<DispatchJob>,
+    generation: AtomicU64,
     next_group: AtomicU64,
     active_workers: AtomicUsize,
+    sleeping_workers: AtomicUsize,
     shutdown: AtomicBool,
+    sleep_mu: Mutex<()>,
+    wake_workers: Condvar,
 }
 
-struct PoolState {
-    generation: u64,
-    job: Option<DispatchJob>,
-}
+unsafe impl Sync for PoolShared {}
 
 struct CpuPool {
     shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
 }
 
+unsafe extern "C" fn dummy_kernel(
+    _ka: *const u8,
+    _gx: u32,
+    _gy: u32,
+    _gz: u32,
+    _groups_x: u32,
+    _groups_y: u32,
+) {
+}
+
 impl CpuPool {
     fn new(num_threads: usize) -> Self {
         let worker_count = num_threads.saturating_sub(1);
         let shared = Arc::new(PoolShared {
-            state: Mutex::new(PoolState {
-                generation: 0,
-                job: None,
+            job_cell: UnsafeCell::new(DispatchJob {
+                entry: dummy_kernel,
+                kernarg_ptr: 0,
+                gx_dim: 1,
+                gy_dim: 1,
+                total_groups: 0,
+                chunk: 1,
             }),
-            wake_workers: Condvar::new(),
-            wake_caller: Condvar::new(),
+            generation: AtomicU64::new(0),
             next_group: AtomicU64::new(0),
             active_workers: AtomicUsize::new(0),
+            sleeping_workers: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            sleep_mu: Mutex::new(()),
+            wake_workers: Condvar::new(),
         });
 
         let mut workers = Vec::with_capacity(worker_count);
@@ -287,41 +339,50 @@ impl CpuPool {
         Self { shared, workers }
     }
 
-    fn execute(&self, job: DispatchJob) {
+    fn execute(&self, mut job: DispatchJob) {
         if job.total_groups <= 1 || self.workers.is_empty() {
             run_job_inline(job);
             return;
         }
 
         let n_workers = self.workers.len();
+        let n_threads = (n_workers + 1) as u64;
+        job.chunk = (job.total_groups / (n_threads * 8)).clamp(1, 64);
+
+        unsafe {
+            *self.shared.job_cell.get() = job;
+        }
         self.shared.next_group.store(0, Ordering::Relaxed);
         self.shared.active_workers.store(n_workers, Ordering::Release);
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
 
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            st.job = Some(job);
-            st.generation += 1;
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _g = self.shared.sleep_mu.lock().unwrap();
             self.shared.wake_workers.notify_all();
         }
 
-        // Calling thread participates in work-stealing alongside workers.
+        // Calling thread participates in coarse-chunk work-stealing alongside workers.
         run_job_steal(&self.shared.next_group, job);
 
         // Wait until all worker threads have finished this generation.
-        let mut st = self.shared.state.lock().unwrap();
+        let mut spins = 0u32;
         while self.shared.active_workers.load(Ordering::Acquire) != 0 {
-            st = self.shared.wake_caller.wait(st).unwrap();
+            if spins < 100_000 {
+                spin_loop();
+                spins += 1;
+            } else {
+                thread::yield_now();
+            }
         }
-        st.job = None;
     }
 }
 
 impl Drop for CpuPool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
         {
-            let mut st = self.shared.state.lock().unwrap();
-            st.generation += 1;
+            let _g = self.shared.sleep_mu.lock().unwrap();
             self.shared.wake_workers.notify_all();
         }
         for h in self.workers.drain(..) {
@@ -333,23 +394,82 @@ impl Drop for CpuPool {
 fn worker_loop(shared: Arc<PoolShared>) {
     let mut seen_gen = 0u64;
     loop {
-        let job = {
-            let mut st = shared.state.lock().unwrap();
-            while st.generation == seen_gen && !shared.shutdown.load(Ordering::Acquire) {
-                st = shared.wake_workers.wait(st).unwrap();
+        // Fast lock-free spin (~50 us) to keep hot-loop dispatch latency sub-microsecond.
+        let mut cur_gen = shared.generation.load(Ordering::Acquire);
+        if cur_gen == seen_gen {
+            for _ in 0..20_000u32 {
+                spin_loop();
+                cur_gen = shared.generation.load(Ordering::Acquire);
+                if cur_gen != seen_gen {
+                    break;
+                }
             }
-            if shared.shutdown.load(Ordering::Acquire) {
-                return;
+        }
+        if cur_gen == seen_gen {
+            let mut guard = shared.sleep_mu.lock().unwrap();
+            shared.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+            loop {
+                cur_gen = shared.generation.load(Ordering::SeqCst);
+                if cur_gen != seen_gen || shared.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                guard = shared.wake_workers.wait(guard).unwrap();
             }
-            seen_gen = st.generation;
-            st.job
-        };
+            shared.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+        }
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        seen_gen = cur_gen;
 
-        if let Some(j) = job {
-            run_job_steal(&shared.next_group, j);
-            if shared.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
-                let _lock = shared.state.lock().unwrap();
-                shared.wake_caller.notify_one();
+        let j = unsafe { *shared.job_cell.get() };
+        run_job_steal(&shared.next_group, j);
+        shared.active_workers.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn run_job_range(job: DispatchJob, start: u64, end: u64) {
+    let ka = job.kernarg_ptr as *const u8;
+    let gx_dim = job.gx_dim as u64;
+    let gy_dim = job.gy_dim as u64;
+    let xy = gx_dim * gy_dim;
+    if job.total_groups == gx_dim {
+        for idx in start..end {
+            unsafe {
+                (job.entry)(ka, idx as u32, 0, 0, job.gx_dim, job.gy_dim);
+            }
+        }
+    } else if job.total_groups == xy {
+        let mut gy = (start / gx_dim) as u32;
+        let mut gx = (start % gx_dim) as u32;
+        for _ in start..end {
+            unsafe {
+                (job.entry)(ka, gx, gy, 0, job.gx_dim, job.gy_dim);
+            }
+            gx += 1;
+            if gx == job.gx_dim {
+                gx = 0;
+                gy += 1;
+            }
+        }
+    } else {
+        let mut gz = (start / xy) as u32;
+        let rem = start % xy;
+        let mut gy = (rem / gx_dim) as u32;
+        let mut gx = (rem % gx_dim) as u32;
+        for _ in start..end {
+            unsafe {
+                (job.entry)(ka, gx, gy, gz, job.gx_dim, job.gy_dim);
+            }
+            gx += 1;
+            if gx == job.gx_dim {
+                gx = 0;
+                gy += 1;
+                if gy == job.gy_dim {
+                    gy = 0;
+                    gz += 1;
+                }
             }
         }
     }
@@ -357,39 +477,19 @@ fn worker_loop(shared: Arc<PoolShared>) {
 
 #[inline]
 fn run_job_inline(job: DispatchJob) {
-    let ka = job.kernarg_ptr as *const u8;
-    let gx_dim = job.gx_dim as u64;
-    let gy_dim = job.gy_dim as u64;
-    let xy = gx_dim * gy_dim;
-    for idx in 0..job.total_groups {
-        let gz = (idx / xy) as u32;
-        let rem = idx % xy;
-        let gy = (rem / gx_dim) as u32;
-        let gx = (rem % gx_dim) as u32;
-        unsafe {
-            (job.entry)(ka, gx, gy, gz, job.gx_dim, job.gy_dim);
-        }
-    }
+    run_job_range(job, 0, job.total_groups);
 }
 
 #[inline]
 fn run_job_steal(counter: &AtomicU64, job: DispatchJob) {
-    let ka = job.kernarg_ptr as *const u8;
-    let gx_dim = job.gx_dim as u64;
-    let gy_dim = job.gy_dim as u64;
-    let xy = gx_dim * gy_dim;
+    let chunk = job.chunk.max(1);
     loop {
-        let idx = counter.fetch_add(1, Ordering::Relaxed);
-        if idx >= job.total_groups {
+        let start = counter.fetch_add(chunk, Ordering::Relaxed);
+        if start >= job.total_groups {
             break;
         }
-        let gz = (idx / xy) as u32;
-        let rem = idx % xy;
-        let gy = (rem / gx_dim) as u32;
-        let gx = (rem % gx_dim) as u32;
-        unsafe {
-            (job.entry)(ka, gx, gy, gz, job.gx_dim, job.gy_dim);
-        }
+        let end = (start + chunk).min(job.total_groups);
+        run_job_range(job, start, end);
     }
 }
 
@@ -455,6 +555,7 @@ impl CpuQueue {
             gx_dim: gx,
             gy_dim: gy,
             total_groups: total,
+            chunk: 1,
         };
         if total <= 1 || self.max_threads <= 1 {
             run_job_inline(job);

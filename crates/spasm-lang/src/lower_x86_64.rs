@@ -2259,17 +2259,12 @@ impl<'a> X86Lower<'a> {
                 let rd = self.vreg(d);
                 self.line(format!("mov rax, [rbp - {p}]"));
                 if elem.size_bytes() == 1 {
-                    let w = self.width();
-                    let lbl = self.new_label("bload");
-                    let ext = if elem == ScalarType::I8 { "movsx" } else { "movzx" };
-                    self.line("xor ecx, ecx");
-                    self.raw(format!("{lbl}:"));
-                    self.line(format!("{ext} edx, byte ptr [rax + rcx]"));
-                    self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], edx"));
-                    self.line("inc ecx");
-                    self.line(format!("cmp ecx, {w}"));
-                    self.line(format!("jl {lbl}"));
-                    self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                    let op = if elem == ScalarType::I8 {
+                        "vpmovsxbd"
+                    } else {
+                        "vpmovzxbd"
+                    };
+                    self.line(format!("{op} {rd}, [rax]"));
                 } else if elem.size_bytes() == 2 {
                     let rh = self.half_vreg(0);
                     let mov16 = if self.is_avx512() { "vmovdqu16" } else { "vmovdqu" };
