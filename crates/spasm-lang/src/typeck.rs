@@ -94,6 +94,7 @@ fn is_builtin_fn(name: &str) -> bool {
             | "vgather4_masked"
             | "vstore4"
             | "vstore4_masked"
+            | "vscatter4_masked"
             | "fma"
             | "min"
             | "max"
@@ -1998,6 +1999,48 @@ impl<'a> CheckCtx<'a> {
                         sp.line,
                         sp.col,
                         format!("`vstore4_masked` 6th arg must be `mask`, got '{mty}'"),
+                    ));
+                }
+                checked.push(am);
+                Ok((make_call(checked), Type::Scalar(ScalarType::U32)))
+            }
+            "vscatter4_masked" => {
+                expect_n(7)?;
+                let (a0, p) = self.check_and_inline_expr(&args[0], None)?;
+                let Type::Ptr(elem @ (ScalarType::F32 | ScalarType::U32 | ScalarType::I32)) = p
+                else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vscatter4_masked` expects ptr<f32/u32/i32>, got '{p}'"),
+                    ));
+                };
+                let (a1, oty) = self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                if oty != Type::Vec(ScalarType::U32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vscatter4_masked` 2nd arg (byte_off) must be `vec<u32>`, got '{oty}'"),
+                    ));
+                }
+                let mut checked = vec![a0, a1];
+                for arg in &args[2..6] {
+                    let (ae, aty) = self.check_and_inline_expr(arg, Some(Type::Vec(elem)))?;
+                    if aty != Type::Vec(elem) {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("`vscatter4_masked` value must be `vec<{elem}>`, got '{aty}'"),
+                        ));
+                    }
+                    checked.push(ae);
+                }
+                let (am, mty) = self.check_and_inline_expr(&args[6], Some(Type::Mask))?;
+                if mty != Type::Mask {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vscatter4_masked` 7th arg must be `mask`, got '{mty}'"),
                     ));
                 }
                 checked.push(am);

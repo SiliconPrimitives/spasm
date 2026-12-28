@@ -2746,6 +2746,41 @@ impl<'a> RdnaLower<'a> {
                 self.mark_pending_vstore(&args[0]);
                 Ok((Loc::Sgpr32(2), Type::Scalar(ScalarType::U32)))
             }
+            "vscatter4_masked" => {
+                let (ploc, pty) = self.lower_expr(&args[0], None)?;
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (oloc, _) = self.lower_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                self.wait_if_pending_v(oloc.v32());
+                let mut vs = [0u8; 4];
+                for k in 0..4 {
+                    let (vloc, _) = self.lower_expr(&args[2 + k], Some(Type::Vec(elem)))?;
+                    self.wait_if_pending_v(vloc.v32());
+                    vs[k] = vloc.v32();
+                }
+                let (mloc, _) = self.lower_expr(&args[6], Some(Type::Mask))?;
+                let base_v = if vs[1] == vs[0] + 1 && vs[2] == vs[0] + 2 && vs[3] == vs[0] + 3 {
+                    vs[0]
+                } else {
+                    let t = self.alloc_temp_v128()?;
+                    for k in 0..4u8 {
+                        self.line(format!("v_mov_b32 v{}, v{}", t + k, vs[k as usize]));
+                    }
+                    t
+                };
+                let p = ploc.s64();
+                self.line(format!("s_and_saveexec_b32 s2, s{}", mloc.s32()));
+                self.line(format!(
+                    "global_store_b128 v{}, v[{}:{}], s[{}:{}]",
+                    oloc.v32(),
+                    base_v,
+                    base_v + 3,
+                    p,
+                    p + 1
+                ));
+                self.line("s_mov_b32 exec_lo, s2");
+                self.mark_pending_vstore(&args[0]);
+                Ok((Loc::Sgpr32(2), Type::Scalar(ScalarType::U32)))
+            }
             "fma" => {
                 let (aloc, ty) = self.lower_expr(&args[0], None)?;
                 let (bloc, _) = self.lower_expr(&args[1], Some(ty))?;

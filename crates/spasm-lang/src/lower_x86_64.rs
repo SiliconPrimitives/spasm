@@ -2769,6 +2769,63 @@ impl<'a> X86Lower<'a> {
                 self.line(format!("jl {lbl}"));
                 Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
             }
+            "vscatter4_masked" => {
+                let saved_temp_v = self.temp_v;
+                let (Loc::Slot(p), pty) = self.lower_expr(&args[0], None)? else {
+                    unreachable!()
+                };
+                let Type::Ptr(elem) = pty else { unreachable!() };
+                let (Loc::VReg(ov), _) =
+                    self.lower_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?
+                else {
+                    unreachable!()
+                };
+                let ro = self.vreg(ov);
+                self.line(format!("vmovups [rbp - {SLOT_GATHER_OFF}], {ro}"));
+                self.temp_v = saved_temp_v;
+
+                let bufs = [SLOT_VEC4_0, SLOT_VEC4_1, SLOT_VEC4_2, SLOT_VEC4_3];
+                for (k, &b) in bufs.iter().enumerate() {
+                    let (Loc::VReg(vv), _) =
+                        self.lower_expr(&args[2 + k], Some(Type::Vec(elem)))?
+                    else {
+                        unreachable!()
+                    };
+                    let rv = self.vreg(vv);
+                    self.line(format!("vmovups [rbp - {b}], {rv}"));
+                    self.temp_v = saved_temp_v;
+                }
+                let (mloc, _) = self.lower_expr(&args[6], Some(Type::Mask))?;
+                if self.is_avx512() {
+                    let Loc::Slot(ms) = mloc else { unreachable!() };
+                    self.line(format!("mov r10d, [rbp - {ms}]"));
+                } else {
+                    let Loc::VReg(mv) = mloc else { unreachable!() };
+                    let rm = self.vreg(mv);
+                    self.line(format!("vmovmskps r10d, {rm}"));
+                }
+                self.temp_v = saved_temp_v;
+
+                self.line(format!("mov r9, [rbp - {p}]"));
+                let lbl = self.new_label("vsc4");
+                let lbl_skip = self.new_label("vsc4_skip");
+                let w = self.width();
+                self.line("xor ecx, ecx");
+                self.raw(format!("{lbl}:"));
+                self.line("test r10d, 1");
+                self.line(format!("jz {lbl_skip}"));
+                self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                for (k, &b) in bufs.iter().enumerate() {
+                    self.line(format!("mov eax, [rbp - {b} + rcx*4]"));
+                    self.line(format!("mov [r9 + rdx + {}], eax", k * 4));
+                }
+                self.raw(format!("{lbl_skip}:"));
+                self.line("shr r10d, 1");
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl}"));
+                Ok((Loc::Slot(SLOT_GIDX), Type::Scalar(ScalarType::U32)))
+            }
             "fma" => {
                 let saved_temp_v = self.temp_v;
                 let (aloc, ty) = self.lower_expr(&args[0], None)?;
