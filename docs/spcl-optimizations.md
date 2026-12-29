@@ -47,8 +47,8 @@ Tracks shared middle-end optimizations (`ir.rs`, `opt.rs`, `regalloc.rs`) and ta
    - When consecutive straight-line instructions share the same `mask` SSA value (`vload_masked` + `vstore_masked`), emit one `s_and_saveexec_b32` / `s_mov_b32 exec_lo` pair around the region.
 2. **RDNA SGPR-to-VGPR-lane spill fallback (`v_writelane_b32` / `v_readlane_b32`)**
    - If a future massive kernel still needs SGPR spills after adaptive kernarg unloading, spill cold SGPRs into 1-cycle VGPR lanes (32 slots per VGPR, zero memory traffic).
-3. **x86-64 large-N cache-blocking, MoE expert-grouped `MUL_MAT_ID` prefill, & `vexp2`/`vtanh` hoisting**
-   - For large dense models (`16+ GB`) at `N > 8` (`pp32`+), `BN=8` re-streams `A` from DRAM `N/8` times; cache-blocking `M`-panels across `N` (or increasing `BN`) and expert-grouped batching in `op_mul_mat_id_portable` will close the remaining `pp32` gap on `27B–56B` models.
+3. **x86-64 online weight repacking (`Q4_K_8x8` / `Q5_K_8x8`) & `vexp2`/`vtanh` hoisting**
+   - Dense `Q5_K`/`Q4_K`/`IQ4_XS` `pp32` is now at `77%` (`14.46` vs `18.86 t/s`, `831 GFLOPS` on `Q4_K n=32`); the remaining ~20% gap vs `llama.cpp` CPU on dense `27B` `pp32` comes from `llama.cpp`'s load-time `Q4_K_8x8` weight repacking.
    - Hoist repeated transcendental polynomial constants into dedicated `zmm` registers out of loops; add `Q4_0` VNNI lowering.
 4. **RDNA scalar `f32` VALU chain keeping**
    - Keep multi-op scalar `f32` chains (e.g. `rsqrt(reduce_sum(x) * inv_n + eps) * scale`) in a single VGPR until the final consumer or `splat` to save `v_readfirstlane_b32` + `v_mov_b32` pairs.
@@ -69,25 +69,22 @@ Model: `Qwen3-0.6B-Q8_0` (`-fa 1 -p 128 -n 32`, 100% portable `.spcl` kernels, 2
 | `llama.cpp` CPU (`-ngl 0 -t 12`, hand-tuned VNNI) | 690–757 | 93.5–95.4 | Reference |
 
 #### Large-Model Portable `.spcl` CPU Sweep (`SPASM1` 12T vs Pure `llama.cpp` CPU 12T, `-fa 1 -p 32 -n 8`)
-With `lut16_b8` (`vpshufb`), `vpermd` `svload_at`, gather-free `dequant.spcl`, and zero-spill `mm_q8_1_tiled_vnni` + branchless vector-bias `mm_q8_1_{k,iq}` across `Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`IQ4_NL`/`NVFP4`:
+With `lut16_b8` (`vpshufb`), `vpermd` `svload_at`, 8-column tile-packed SoA `Q8_K` (`quantize_q8_k` + zero-`vpmulld` `BN=16` `mm_q8_k_vnni`), 64B-load `IQ4_XS`/`Q4_K`/`Q5_K` unpacks, `col_panel=64` L1 blocking, and host-bucketed CPU expert-grouped `MUL_MAT_ID` (`mm_q8_k_mmi_grp` + `mm_q8_1_mmi_grp`) with `B`-quantization caching:
 
-- **Isolated `MUL_MAT(4096×14336, n=8)` (`SPASM1` `.spcl` vs `llama.cpp` CPU):**
-  - `Q8_0`: **693.3** vs 664.2 GFLOPS (**+4.4%**)
-  - `Q4_K`: **544.7** vs 483.2 GFLOPS (**+12.7%**)
-  - `Q5_K`: **516.1** vs 456.2 GFLOPS (**+13.1%**)
-  - `Q6_K`: **549.0** vs 380.2 GFLOPS (**+44.4%**)
-  - `NVFP4`: **513.9** vs 324.3 GFLOPS (**+58.5%**)
-  - `Q3_K`: **562.8 GFLOPS**; `IQ4_NL`: **505.8 GFLOPS**; `IQ4_XS`: **393.7** vs 453.6 GFLOPS (86.8%)
+- **Isolated `MUL_MAT(4096×14336)` (`SPASM1` `.spcl` vs pure `llama.cpp` CPU):**
+  - **`n=8`:** `Q8_0` **693.3** (+4.4%), `Q6_K` **713.9** (+82.4% vs 391.4), `Q4_K` **652.1** (+36.1% vs 479.2), `Q3_K` **594.0** (+42.0% vs 418.3), `Q5_K` **608.8** (+34.2% vs 453.5), `NVFP4` **480.2** (+47.0% vs 326.6), `IQ4_NL` **505.8**, `IQ4_XS` **427.5** (93.7% vs 456.0) GFLOPS
+  - **`n=32`:** `Q4_K` **831.2** GFLOPS (up from 544.7 GFLOPS, +52.6%)
+  - **`n=1`:** `Q4_K` **362.9**, `Q3_K` **318.5**, `IQ4_XS` **282.0**, `Q5_K` **272.4**, `Q6_K` **255.6**, `NVFP4` **228.0** GFLOPS
 
-| Model (12T, `-fa 1`) | Active Size | Before (`pp32` / `tg8`) | After `SPASM1` (`pp32` / `tg8`) | Speedup | `llama.cpp` CPU (`pp32` / `tg8`) | % of CPU |
+| Model (12T, `-fa 1`) | Active Size | Initial (`pp32` / `tg8`) | Final `SPASM1` (`pp32` / `tg8`) | Total Speedup | `llama.cpp` CPU (`pp32` / `tg8`) | % of CPU |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Inkling-2-Mini-UD-Q4_K_M` (`NVFP4` MoE) | 4.06 GB | 1.45 / 1.31 | **25.27 / 12.49** | **17.4× / 9.5×** | 34.66 / 12.46 | **72.9% / 100.2%** |
-| `Qwen4-35B-A3B-UD-Q4_K_M` (MoE + 30 GDN) | 3.19 GB | 14.60 / 8.78 | **43.01 / 15.26** | **2.9× / 1.7×** | 69.26 / 15.29 | **62.1% / 99.8%** |
-| `Qwen3.8-27B-UD-Q4_K_XL` (Dense K/IQ4 + 48 GDN) | 16.6 GB | 0.43 / 0.39 | **9.28 / 2.31** | **21.6× / 5.9×** | 18.86 / 3.88 | **49.2% / 59.5%** |
-| `Swift-Qwen3.8-27B-Q8_0` (Dense Q8_0 + 48 GDN) | 27.0 GB | 11.05 / 2.27 | **11.94 / 2.30** | **1.08× / 1.01×** | 13.70 / 2.53 | **87.2% / 90.9%** |
+| `Inkling-2-Mini-UD-Q4_K_M` (`NVFP4`+`Q8_0` MoE) | 4.06 GB | 1.45 / 1.31 | **36.97 / 12.45** | **25.5× / 9.5×** | 34.66 / 12.46 | **106.7% / 99.9%** |
+| `Qwen4-35B-A3B-UD-Q4_K_M` (56B MoE + 30 GDN) | 3.19 GB | 14.60 / 8.78 | **62.07–68.54 / 15.35–16.08** | **4.3–4.7× / 1.8×** | 69.26 / 15.29 | **89.6–99.0% / 100.4–105.2%** |
+| `Qwen3.8-27B-UD-Q4_K_XL` (27B K/IQ4 + 48 GDN) | 16.6 GB | 0.43 / 0.39 | **14.46 / 4.04** | **33.6× / 10.4×** | 18.86 / 3.88 | **76.7% / 104.1%** |
+| `Swift-Qwen3.8-27B-Q8_0` (27B Q8_0 + 48 GDN) | 27.0 GB | 11.05 / 2.27 | **12.19 / 2.35** | **1.10× / 1.04×** | 13.70 / 2.53 | **89.0% / 92.9%** |
 
 ### RDNA 3.5 GPU Backend (`SPASM0`, AMD Radeon 890M `gfx1150`)
-All `1,822/1,822` kernel checks passing across `gfx1150`, `gfx1201`, `x86_64_avx512`, `x86_64_avx2`; 25/25 live `SPASM0` op suites passing (`FLASH_ATTN_EXT`, `RMS_NORM`, `NORM`, `L2_NORM`, `GROUP_NORM`, `SOFT_MAX`, `ROPE`, `ADD`, `SUB`, `MUL`, `DIV`, `EXP`, `CPY`, `SET_ROWS`, `GET_ROWS`, `TOP_K`, `ARGSORT`, `GATED_DELTA_NET`, `CONV_2D`, `IM2COL`, `SOLVE_TRI`, `SSM_SCAN`, `SSM_CONV`, `CONCAT`, `UPSCALE`):
+All `1,930/1,930` kernel checks passing across `gfx1150`, `gfx1201`, `x86_64_avx512`, `x86_64_avx2`; `4,749/4,749` `SPASM1` and `1,338/1,338` `SPASM0` `MUL_MAT` + `MUL_MAT_ID` tests passing, plus 25/25 live `SPASM0` op suites passing (`FLASH_ATTN_EXT`, `RMS_NORM`, `NORM`, `L2_NORM`, `GROUP_NORM`, `SOFT_MAX`, `ROPE`, `ADD`, `SUB`, `MUL`, `DIV`, `EXP`, `CPY`, `SET_ROWS`, `GET_ROWS`, `TOP_K`, `ARGSORT`, `GATED_DELTA_NET`, `CONV_2D`, `IM2COL`, `SOLVE_TRI`, `SSM_SCAN`, `SSM_CONV`, `CONCAT`, `UPSCALE`):
 
 - **`Qwen3-0.6B-Q8_0` (`-fa 1 -p 128 -n 32`):**
   - Pre-IR AST RDNA backend: `5328.22 ± 109.24 t/s` pp128 / `126.50 ± 0.36 t/s` tg32
