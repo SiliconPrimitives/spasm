@@ -1779,3 +1779,129 @@ fn spcl_dot4_and_vpmovdb_dual_target_silicon() {
     }
     eprintln!("[spcl_dot4_and_vpmovdb] PASS bit-exact on AVX-512 VNNI + AVX2 + gfx1150");
 }
+
+#[test]
+fn spcl_lut16_and_svload_at_dual_target_silicon() {
+    // Tests:
+    //  1) `lut16_b8(lut, idx)` -> `vpshufb` on AVX-512/AVX2, `v_readlane+v_perm_b32+v_bfi_b32` on RDNA
+    //  2) `svload_at` on 16-entry `shared<i32>` -> `vpermd` on AVX-512, 2x `vpermd`+`vblendvps` on AVX2
+    //  3) `svload_at` on 8-entry `shared<f32>` -> `vpermd` on AVX-512/AVX2
+    let src = r#"
+        @waves(1)
+        kernel lut_test(
+            p_idx: ptr<u32>,
+            p_out_b8: ptr<u32>,
+            p_out_i32: ptr<i32>,
+            p_out_f32: ptr<f32>,
+            n: u32,
+        ) {
+            shared lut16: [i32; 16];
+            shared lut8: [f32; 8];
+            sstore(lut16, 0, -127 as i32); sstore(lut16, 1, -104 as i32);
+            sstore(lut16, 2, -83 as i32);  sstore(lut16, 3, -65 as i32);
+            sstore(lut16, 4, -49 as i32);  sstore(lut16, 5, -35 as i32);
+            sstore(lut16, 6, -22 as i32);  sstore(lut16, 7, -10 as i32);
+            sstore(lut16, 8, 1 as i32);    sstore(lut16, 9, 13 as i32);
+            sstore(lut16, 10, 25 as i32);  sstore(lut16, 11, 38 as i32);
+            sstore(lut16, 12, 53 as i32);  sstore(lut16, 13, 69 as i32);
+            sstore(lut16, 14, 89 as i32);  sstore(lut16, 15, 113 as i32);
+
+            sstore(lut8, 0, -3.5); sstore(lut8, 1, -2.0);
+            sstore(lut8, 2, -1.25); sstore(lut8, 3, 0.0);
+            sstore(lut8, 4, 0.5); sstore(lut8, 5, 1.5);
+            sstore(lut8, 6, 4.25); sstore(lut8, 7, 9.0);
+
+            // Pack IQ4_NL table biased by +128 (all u8) into 4 u32 words repeated every 4 lanes.
+            // Values: [1, 24, 45, 63, 79, 93, 106, 118, 129, 141, 153, 166, 181, 197, 217, 241]
+            let l2 = lane_id() & splat(3);
+            let lut_v = select(l2 == splat(0), splat(0x3f2d1801),
+                        select(l2 == splat(1), splat(0x766a5d4f),
+                        select(l2 == splat(2), splat(0xa6998d81),
+                                               splat(0xf1d9c5b5))));
+
+            for i in 0..n step W {
+                let raw = vload(p_idx + i);
+                let nib4 = raw & splat(0x0f0f0f0f);
+                vstore(p_out_b8 + i, lut16_b8(lut_v, nib4));
+                vstore(p_out_i32 + i, svload_at(lut16, raw & splat(15)));
+                vstore(p_out_f32 + i, svload_at(lut8, raw & splat(7)));
+            }
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+    let n = 64usize;
+    let iq4: [i32; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+    let f8: [f32; 8] = [-3.5, -2.0, -1.25, 0.0, 0.5, 1.5, 4.25, 9.0];
+
+    let mut idx_words = vec![0u32; n];
+    let mut exp_b8 = vec![0u32; n];
+    let mut exp_i32 = vec![0i32; n];
+    let mut exp_f32 = vec![0f32; n];
+    for i in 0..n {
+        let b0 = ((i * 3 + 1) & 15) as u32;
+        let b1 = ((i * 5 + 7) & 15) as u32;
+        let b2 = ((i * 7 + 11) & 15) as u32;
+        let b3 = ((i * 11 + 13) & 15) as u32;
+        idx_words[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        let o0 = (iq4[b0 as usize] + 128) as u32;
+        let o1 = (iq4[b1 as usize] + 128) as u32;
+        let o2 = (iq4[b2 as usize] + 128) as u32;
+        let o3 = (iq4[b3 as usize] + 128) as u32;
+        exp_b8[i] = o0 | (o1 << 8) | (o2 << 16) | (o3 << 24);
+        exp_i32[i] = iq4[b0 as usize];
+        exp_f32[i] = f8[(b0 & 7) as usize];
+    }
+
+    let run = |dev: &Arc<Device>, arch: Arch| -> (Vec<u32>, Vec<i32>, Vec<f32>) {
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(src, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let bi = dev.alloc_buffer(n * 4).unwrap();
+        let bo0 = dev.alloc_buffer(n * 4).unwrap();
+        let bo1 = dev.alloc_buffer(n * 4).unwrap();
+        let bo2 = dev.alloc_buffer(n * 4).unwrap();
+        let raw_i: Vec<u8> = idx_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bi.upload(0, &raw_i).unwrap();
+        let mut ka = [0u8; 36];
+        ka[0..8].copy_from_slice(&bi.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bo0.gpu_va().to_le_bytes());
+        ka[16..24].copy_from_slice(&bo1.gpu_va().to_le_bytes());
+        ka[24..32].copy_from_slice(&bo2.gpu_va().to_le_bytes());
+        ka[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+        let lds = if arch.is_cpu() { 0 } else { 128 };
+        q.dispatch_async(&kern, [1, 1, 1], [wg_x_for_arch(arch), 1, 1], lds, Some(&ka))
+            .unwrap();
+        q.sync(5000).unwrap();
+        let mut r0 = vec![0u8; n * 4];
+        let mut r1 = vec![0u8; n * 4];
+        bo0.download(0, &mut r0).unwrap();
+        bo1.download(0, &mut r1).unwrap();
+        let out0: Vec<u32> = r0.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let out1: Vec<i32> = r1.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        let out2 = read_f32s(&bo2, n);
+        (out0, out1, out2)
+    };
+
+    let (g0, g1, g2) = run(&cpu, cpu_arch);
+    assert_eq!(g0, exp_b8, "{}: lut16_b8 mismatch", cpu_arch.model());
+    assert_eq!(g1, exp_i32, "{}: svload_at[16] mismatch", cpu_arch.model());
+    assert_eq!(g2, exp_f32, "{}: svload_at[8] mismatch", cpu_arch.model());
+
+    if cpu_arch.can_execute(Arch::X86_64Avx2) {
+        let (g0, g1, g2) = run(&cpu, Arch::X86_64Avx2);
+        assert_eq!(g0, exp_b8, "avx2: lut16_b8 mismatch");
+        assert_eq!(g1, exp_i32, "avx2: svload_at[16] mismatch");
+        assert_eq!(g2, exp_f32, "avx2: svload_at[8] mismatch");
+    }
+
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        let (g0, g1, g2) = run(gpu_dev, gpu_arch);
+        assert_eq!(g0, exp_b8, "{}: lut16_b8 mismatch", gpu_arch.model());
+        assert_eq!(g1, exp_i32, "{}: svload_at[16] mismatch", gpu_arch.model());
+        assert_eq!(g2, exp_f32, "{}: svload_at[8] mismatch", gpu_arch.model());
+    }
+    eprintln!("[spcl_lut16_and_svload_at] PASS bit-exact on AVX-512 + AVX2 + gfx1150");
+}

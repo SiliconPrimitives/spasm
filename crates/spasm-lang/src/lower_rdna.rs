@@ -2084,6 +2084,30 @@ impl<'a> RdnaIrLower<'a> {
                 let d = self.dst_v32(dst);
                 self.line(format!("v_dot4_i32_i8 v{d}, v{va}, v{vb}, v{vc}"));
             }
+            IrOp::Lut16B8 { lut, idx } => {
+                let dst = res.unwrap();
+                let vl = self.get_v32(lut, 3);
+                let vi = self.get_v32(idx, 4);
+                let d = self.dst_v32(dst);
+                self.line(format!("v_readlane_b32 s2, v{vl}, 0"));
+                self.line(format!("v_readlane_b32 s3, v{vl}, 1"));
+                self.line(format!("v_readlane_b32 s4, v{vl}, 2"));
+                self.line(format!("v_readlane_b32 s5, v{vl}, 3"));
+                if vi != 3 {
+                    self.line(format!("v_mov_b32 v3, v{vi}"));
+                }
+                self.line("v_and_b32 v6, 0x07070707, v3");
+                self.line("v_mov_b32 v4, s2");
+                self.line("v_perm_b32 v5, s3, v4, v6");
+                self.line("v_mov_b32 v4, s4");
+                self.line("v_perm_b32 v4, s5, v4, v6");
+                self.line("v_and_b32 v6, 0x08080808, v3");
+                self.line("v_lshrrev_b32 v6, 3, v6");
+                self.line("v_lshlrev_b32 v7, 7, v6");
+                self.line("v_sub_nc_u32 v6, v7, v6");
+                self.line("v_or_b32 v6, v6, v7");
+                self.line(format!("v_bfi_b32 v{d}, v6, v4, v5"));
+            }
             IrOp::Min { a, b } | IrOp::Max { a, b } => {
                 let is_max = matches!(inst.op, IrOp::Max { .. });
                 let dst = res.unwrap();

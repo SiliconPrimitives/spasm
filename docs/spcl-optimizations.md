@@ -27,6 +27,7 @@ Tracks shared middle-end optimizations (`ir.rs`, `opt.rs`, `regalloc.rs`) and ta
 - **`[reg + disp32]` addressing-mode folding & single-instruction memory-operand FMA:** Folds constant-offset `PtrAdd`/`ByteOffset` directly into loads/stores and folds single-use `vload` into `vfmadd231ps zmm, zmm, [reg + disp]`.
 - **Single-instruction 8-bit `vload` & `vstore`:** Emits `vpmovsxbd` / `vpmovzxbd` for 8-bit `vload` and `vpmovdb [reg + disp], zmm` for 8-bit `vstore` on AVX-512.
 - **Portable 4-way 8-bit dot-accumulate (`dot4_u8_i8`, `dot4_i8_i8`):** Lowers to single-instruction AVX-512 VNNI `vpdpbusd` (with direct `[reg + disp]` memory-operand folding and in-place accumulator coalescing), exact non-saturating split `vpmaddubsw`/`vpmaddwd` on AVX2, and `v_dot4_i32_iu8`/`v_dot4_i32_i8` on RDNA.
+- **Portable 16-entry byte LUT (`lut16_b8`) & hardware `svload_at` (`vpermd`):** Lowers `lut16_b8` to single-instruction `vpshufb` (64 bytes/insn on AVX-512, 32 bytes/insn on AVX2) and `v_readlane_b32`+`v_perm_b32`+`v_bfi_b32` on RDNA; lowers `svload_at` on `<=16`-entry shared LUTs to single-instruction `vpermd` on AVX-512 (`vpermd` / `2× vpermd + vblendvps` on AVX2), eliminating scalar gather loops.
 - **AVX-512 direct GPR broadcast & merge-masked `Select` folding:** Emits single-instruction `vpbroadcastd zmm{k1}, r32` and `vmovups zmm{k1}, [reg + disp]` directly for `Select(mask, Splat/VLoad, ...)` with zero temp ZMMs; plus `0 - x -> -x` algebraic negation in `opt.rs`.
 - **Full Phase 2 ISA coverage:** Integer vector reductions (`reduce_sum`/`min`/`max`), vector bit-shifts (`<<`/`>>`), `svload_at`/`svstore_at`, `mask_any`, 64-bit wide gather/scatter, 4-wide `vload4`/`vstore4`/`vgather4_masked`/`vscatter4_masked`, `wave_shuffle_xor`, `bitcast_u32`/`bitcast_f32`.
 
@@ -46,8 +47,9 @@ Tracks shared middle-end optimizations (`ir.rs`, `opt.rs`, `regalloc.rs`) and ta
    - When consecutive straight-line instructions share the same `mask` SSA value (`vload_masked` + `vstore_masked`), emit one `s_and_saveexec_b32` / `s_mov_b32 exec_lo` pair around the region.
 2. **RDNA SGPR-to-VGPR-lane spill fallback (`v_writelane_b32` / `v_readlane_b32`)**
    - If a future massive kernel still needs SGPR spills after adaptive kernarg unloading, spill cold SGPRs into 1-cycle VGPR lanes (32 slots per VGPR, zero memory traffic).
-3. **x86-64 `vexp2` / `vtanh` constant pool hoisting & Q4_0 VNNI lowering**
-   - Hoist repeated transcendental polynomial constants into dedicated `zmm` registers out of loops; extend `mm_q8_1_vnni.spcl` to also accelerate `Q4_0` prefill via `dot4_u8_i8`.
+3. **x86-64 large-N cache-blocking, MoE expert-grouped `MUL_MAT_ID` prefill, & `vexp2`/`vtanh` hoisting**
+   - For large dense models (`16+ GB`) at `N > 8` (`pp32`+), `BN=8` re-streams `A` from DRAM `N/8` times; cache-blocking `M`-panels across `N` (or increasing `BN`) and expert-grouped batching in `op_mul_mat_id_portable` will close the remaining `pp32` gap on `27B–56B` models.
+   - Hoist repeated transcendental polynomial constants into dedicated `zmm` registers out of loops; add `Q4_0` VNNI lowering.
 4. **RDNA scalar `f32` VALU chain keeping**
    - Keep multi-op scalar `f32` chains (e.g. `rsqrt(reduce_sum(x) * inv_n + eps) * scale`) in a single VGPR until the final consumer or `splat` to save `v_readfirstlane_b32` + `v_mov_b32` pairs.
 
@@ -65,6 +67,24 @@ Model: `Qwen3-0.6B-Q8_0` (`-fa 1 -p 128 -n 32`, 100% portable `.spcl` kernels, 2
 | **Shared SSA IR + Optimizer + RegAlloc + Mem-FMA (`lower_x86_64.rs`, 12T)** | **484.65 ± 1.43** | **87.59 ± 0.14** | +15.9× pp128 / +4.76× tg32; 0 inner-loop spills |
 | **+ Portable `dot4_u8_i8` (`vpdpbusd`) + Merge-Masked `Select` + `fa_gen` D=128 fast path** | **604.34 ± 6.33** | **87.14 ± 0.14** | **+19.9× pp128 (up to 723.6 GFLOPS on `Q8_0` `MUL_MAT`, +8.5% faster than `llama.cpp` CPU's 666.8 GFLOPS!); `pp512` 503.6 t/s (+68%); 92.8% of `llama.cpp` `tg32`** |
 | `llama.cpp` CPU (`-ngl 0 -t 12`, hand-tuned VNNI) | 690–757 | 93.5–95.4 | Reference |
+
+#### Large-Model Portable `.spcl` CPU Sweep (`SPASM1` 12T vs Pure `llama.cpp` CPU 12T, `-fa 1 -p 32 -n 8`)
+With `lut16_b8` (`vpshufb`), `vpermd` `svload_at`, gather-free `dequant.spcl`, and zero-spill `mm_q8_1_tiled_vnni` + branchless vector-bias `mm_q8_1_{k,iq}` across `Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`IQ4_NL`/`NVFP4`:
+
+- **Isolated `MUL_MAT(4096×14336, n=8)` (`SPASM1` `.spcl` vs `llama.cpp` CPU):**
+  - `Q8_0`: **693.3** vs 664.2 GFLOPS (**+4.4%**)
+  - `Q4_K`: **544.7** vs 483.2 GFLOPS (**+12.7%**)
+  - `Q5_K`: **516.1** vs 456.2 GFLOPS (**+13.1%**)
+  - `Q6_K`: **549.0** vs 380.2 GFLOPS (**+44.4%**)
+  - `NVFP4`: **513.9** vs 324.3 GFLOPS (**+58.5%**)
+  - `Q3_K`: **562.8 GFLOPS**; `IQ4_NL`: **505.8 GFLOPS**; `IQ4_XS`: **393.7** vs 453.6 GFLOPS (86.8%)
+
+| Model (12T, `-fa 1`) | Active Size | Before (`pp32` / `tg8`) | After `SPASM1` (`pp32` / `tg8`) | Speedup | `llama.cpp` CPU (`pp32` / `tg8`) | % of CPU |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Inkling-2-Mini-UD-Q4_K_M` (`NVFP4` MoE) | 4.06 GB | 1.45 / 1.31 | **25.27 / 12.49** | **17.4× / 9.5×** | 34.66 / 12.46 | **72.9% / 100.2%** |
+| `Qwen4-35B-A3B-UD-Q4_K_M` (MoE + 30 GDN) | 3.19 GB | 14.60 / 8.78 | **43.01 / 15.26** | **2.9× / 1.7×** | 69.26 / 15.29 | **62.1% / 99.8%** |
+| `Qwen3.8-27B-UD-Q4_K_XL` (Dense K/IQ4 + 48 GDN) | 16.6 GB | 0.43 / 0.39 | **9.28 / 2.31** | **21.6× / 5.9×** | 18.86 / 3.88 | **49.2% / 59.5%** |
+| `Swift-Qwen3.8-27B-Q8_0` (Dense Q8_0 + 48 GDN) | 27.0 GB | 11.05 / 2.27 | **11.94 / 2.30** | **1.08× / 1.01×** | 13.70 / 2.53 | **87.2% / 90.9%** |
 
 ### RDNA 3.5 GPU Backend (`SPASM0`, AMD Radeon 890M `gfx1150`)
 All `1,822/1,822` kernel checks passing across `gfx1150`, `gfx1201`, `x86_64_avx512`, `x86_64_avx2`; 25/25 live `SPASM0` op suites passing (`FLASH_ATTN_EXT`, `RMS_NORM`, `NORM`, `L2_NORM`, `GROUP_NORM`, `SOFT_MAX`, `ROPE`, `ADD`, `SUB`, `MUL`, `DIV`, `EXP`, `CPY`, `SET_ROWS`, `GET_ROWS`, `TOP_K`, `ARGSORT`, `GATED_DELTA_NET`, `CONV_2D`, `IM2COL`, `SOLVE_TRI`, `SSM_SCAN`, `SSM_CONV`, `CONCAT`, `UPSCALE`):

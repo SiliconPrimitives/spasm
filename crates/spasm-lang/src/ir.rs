@@ -159,6 +159,13 @@ pub enum IrOp {
         b: ValueId,
         acc: ValueId,
     },
+    /// Per-byte 16-entry LUT lookup on 4 packed bytes per lane (`vpshufb` on x86-64).
+    /// `lut` holds the 16-byte table across lanes `4k..4k+3` (4 `u32` words repeated every 4 lanes);
+    /// each byte of `idx` must be in `0..15`.
+    Lut16B8 {
+        lut: ValueId,
+        idx: ValueId,
+    },
     Min {
         a: ValueId,
         b: ValueId,
@@ -369,6 +376,7 @@ impl IrOp {
                 | Self::Fma { .. }
                 | Self::Dot4U8I8 { .. }
                 | Self::Dot4I8I8 { .. }
+                | Self::Lut16B8 { .. }
                 | Self::Min { .. }
                 | Self::Max { .. }
                 | Self::MulWide { .. }
@@ -462,6 +470,7 @@ impl IrOp {
             | Self::Max { a, b }
             | Self::MulWide { a, b }
             | Self::MulHi { a, b }
+            | Self::Lut16B8 { lut: a, idx: b }
             | Self::Store { ptr: a, val: b, .. }
             | Self::VStore { ptr: a, val: b, .. }
             | Self::SStore { idx: a, val: b, .. }
@@ -569,6 +578,7 @@ impl IrOp {
             | Self::Max { a, b }
             | Self::MulWide { a, b }
             | Self::MulHi { a, b }
+            | Self::Lut16B8 { lut: a, idx: b }
             | Self::Store { ptr: a, val: b, .. }
             | Self::VStore { ptr: a, val: b, .. }
             | Self::SStore { idx: a, val: b, .. }
@@ -2082,6 +2092,12 @@ impl<'a> IrBuilder<'a> {
                 let (acc, _) = self.lower_expr(&args[2], Some(IrType::Vec(ScalarType::I32)))?;
                 let ty = IrType::Vec(ScalarType::I32);
                 Ok((self.emit_val(ty, IrOp::Dot4I8I8 { a, b, acc }, sp), ty))
+            }
+            "lut16_b8" => {
+                let (lut, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::U32)))?;
+                let (idx, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
+                let ty = IrType::Vec(ScalarType::U32);
+                Ok((self.emit_val(ty, IrOp::Lut16B8 { lut, idx }, sp), ty))
             }
             "mul_hi" => {
                 let (a, ty) = self.lower_expr(&args[0], None)?;

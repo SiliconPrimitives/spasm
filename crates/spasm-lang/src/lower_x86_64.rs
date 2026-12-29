@@ -1769,6 +1769,15 @@ impl<'a> X86IrEmit<'a> {
                     self.store_vec_from(dst, dv);
                 }
             }
+            IrOp::Lut16B8 { lut, idx } => {
+                let dst = res.unwrap();
+                let lv = self.get_vec_reg(lut, 0);
+                let iv = self.get_vec_reg(idx, 1);
+                let dv = self.dst_vec_reg(dst, 2);
+                let (rl, ri, rd) = (self.vreg(lv), self.vreg(iv), self.vreg(dv));
+                self.line(format!("vpshufb {rd}, {rl}, {ri}"));
+                self.store_vec_from(dst, dv);
+            }
             IrOp::Dot4U8I8 { a, b, acc } => {
                 let dst = res.unwrap();
                 let dv = self.dst_vec_reg(dst, 3);
@@ -2407,23 +2416,47 @@ impl<'a> X86IrEmit<'a> {
                 let dst = res.unwrap();
                 let sh = &self.m.shared_bufs[buf as usize];
                 let buf_rbp_off = self.lds_base_off - sh.byte_offset;
-                let iv = self.get_vec_reg(idx, 0);
-                let dv = self.dst_vec_reg(dst, 1);
-                let (ri, rd) = (self.vreg(iv), self.vreg(dv));
-                let mov_int = self.vmov_int();
-                self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ri}"));
-                let lbl = self.new_label("svld");
-                let w = self.width();
-                self.line("xor ecx, ecx");
-                self.raw(format!("{lbl}:"));
-                self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
-                self.line(format!("mov eax, [rbp - {buf_rbp_off} + rdx*4]"));
-                self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
-                self.line("inc ecx");
-                self.line(format!("cmp ecx, {w}"));
-                self.line(format!("jl {lbl}"));
-                self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_VAL}]"));
-                self.store_vec_from(dst, dv);
+                if self.is_avx512() && sh.count <= 16 && sh.elem_ty.size_bytes() == 4 && buf_rbp_off >= 64 {
+                    let iv = self.get_vec_reg(idx, 0);
+                    let dv = self.dst_vec_reg(dst, 1);
+                    let (ri, rd) = (self.vreg(iv), self.vreg(dv));
+                    self.line(format!("vpermd {rd}, {ri}, [rbp - {buf_rbp_off}]"));
+                    self.store_vec_from(dst, dv);
+                } else if !self.is_avx512() && sh.count <= 8 && sh.elem_ty.size_bytes() == 4 && buf_rbp_off >= 32 {
+                    let iv = self.get_vec_reg(idx, 0);
+                    let dv = self.dst_vec_reg(dst, 1);
+                    let (ri, rd) = (self.vreg(iv), self.vreg(dv));
+                    self.line(format!("vpermd {rd}, {ri}, [rbp - {buf_rbp_off}]"));
+                    self.store_vec_from(dst, dv);
+                } else if !self.is_avx512() && sh.count <= 16 && sh.elem_ty.size_bytes() == 4 && buf_rbp_off >= 64 {
+                    let iv = self.get_vec_reg(idx, 2);
+                    let dv = self.dst_vec_reg(dst, 0);
+                    let (ri, rd) = (self.vreg(iv), self.vreg(dv));
+                    let (r0, r1, r2) = (self.vreg(0), self.vreg(1), self.vreg(2));
+                    self.line(format!("vpermd {r0}, {ri}, [rbp - {buf_rbp_off}]"));
+                    self.line(format!("vpermd {r1}, {ri}, [rbp - {}]", buf_rbp_off - 32));
+                    self.line(format!("vpslld {r2}, {ri}, 28"));
+                    self.line(format!("vblendvps {rd}, {r0}, {r1}, {r2}"));
+                    self.store_vec_from(dst, dv);
+                } else {
+                    let iv = self.get_vec_reg(idx, 0);
+                    let dv = self.dst_vec_reg(dst, 1);
+                    let (ri, rd) = (self.vreg(iv), self.vreg(dv));
+                    let mov_int = self.vmov_int();
+                    self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ri}"));
+                    let lbl = self.new_label("svld");
+                    let w = self.width();
+                    self.line("xor ecx, ecx");
+                    self.raw(format!("{lbl}:"));
+                    self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                    self.line(format!("mov eax, [rbp - {buf_rbp_off} + rdx*4]"));
+                    self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                    self.line("inc ecx");
+                    self.line(format!("cmp ecx, {w}"));
+                    self.line(format!("jl {lbl}"));
+                    self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                    self.store_vec_from(dst, dv);
+                }
             }
             IrOp::SVStoreAt { buf, idx, val } => {
                 let sh = &self.m.shared_bufs[buf as usize];

@@ -78,6 +78,7 @@ fn is_builtin_fn(name: &str) -> bool {
             | "mul_hi"
             | "dot4_u8_i8"
             | "dot4_i8_i8"
+            | "lut16_b8"
             | "byte_offset"
             | "is_null"
             | "mask_any"
@@ -1690,6 +1691,20 @@ impl<'a> CheckCtx<'a> {
                     ));
                 }
                 Ok((make_call(vec![a0, a1, a2]), Type::Vec(ScalarType::I32)))
+            }
+            "lut16_b8" => {
+                expect_n(2)?;
+                let (a0, t0) = self.check_and_inline_expr(&args[0], Some(Type::Vec(ScalarType::U32)))?;
+                let (a1, t1) = self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let ok_pack = |t: Type| matches!(t, Type::Vec(ScalarType::U32 | ScalarType::I32));
+                if !ok_pack(t0) || !ok_pack(t1) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`lut16_b8` expects (vec<u32|i32>, vec<u32|i32>), got ({t0}, {t1})"),
+                    ));
+                }
+                Ok((make_call(vec![a0, a1]), Type::Vec(ScalarType::U32)))
             }
             "mul_hi" => {
                 expect_n(2)?;
