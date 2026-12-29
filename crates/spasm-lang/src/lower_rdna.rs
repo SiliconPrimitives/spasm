@@ -2108,6 +2108,15 @@ impl<'a> RdnaIrLower<'a> {
                 self.line("v_or_b32 v6, v6, v7");
                 self.line(format!("v_bfi_b32 v{d}, v6, v4, v5"));
             }
+            IrOp::VPerm { src, idx } => {
+                let dst = res.unwrap();
+                let vs = self.get_v32(src, 3);
+                let vi = self.get_v32(idx, 4);
+                let d = self.dst_v32(dst);
+                self.line(format!("v_lshlrev_b32 v5, 2, v{vi}"));
+                self.line(format!("ds_bpermute_b32 v{d}, v5, v{vs}"));
+                self.emit_wait_ds();
+            }
             IrOp::Min { a, b } | IrOp::Max { a, b } => {
                 let is_max = matches!(inst.op, IrOp::Max { .. });
                 let dst = res.unwrap();

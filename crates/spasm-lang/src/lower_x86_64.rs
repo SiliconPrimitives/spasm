@@ -146,6 +146,9 @@ struct FoldAnalysis {
     skip_alloc: Vec<bool>,
     folded_fma_load: HashMap<InstId, FoldedFmaLoad>,
     folded_bin_load: HashMap<InstId, FoldedBinLoad>,
+    folded_scalar_f32_load: HashMap<InstId, FoldedBinLoad>,
+    folded_splat_load: HashMap<ValueId, ValueId>,
+    folded_splat_f32_bin: HashMap<ValueId, InstId>,
     folded_select_t: HashMap<InstId, FoldedSelectOp>,
     folded_select_f: HashMap<InstId, FoldedSelectOp>,
     folded_branch_cmp: HashMap<BlockId, InstId>,
@@ -295,11 +298,66 @@ fn analyze_folds(m: &IrModule) -> FoldAnalysis {
     }
 
     // 3) Single-use F32 VLoad folded into Fma or commutative Vec<F32> Add/Mul in the SAME block
-    //    with no intervening side effects.
+    //    with no intervening side effects; plus scalar Load->F32Bin, Load->Splat, F32Bin->Splat,
+    //    and AVX-512 zero-only Splat(0) -> Dot4U8I8 zero-idiom `vpxord`.
     let mut folded_fma_load = HashMap::new();
     let mut folded_bin_load = HashMap::new();
+    let mut folded_scalar_f32_load = HashMap::new();
+    let mut folded_splat_load = HashMap::new();
+    let mut folded_splat_f32_bin = HashMap::new();
     let mut folded_select_t = HashMap::new();
     let mut folded_select_f = HashMap::new();
+
+    // Helper: is `v` a constant zero integer/float scalar?
+    let is_const_zero_scalar = |v: ValueId| -> bool {
+        if let ValueOrigin::Inst(iid) = m.values[v.0 as usize].origin {
+            match m.insts[iid.0 as usize].op {
+                IrOp::ConstInt(0) => return true,
+                IrOp::ConstFloat(0) => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+
+    // 3a) On AVX-512, if a Splat(0) is used ONLY as `acc` of Dot4U8I8 (never as `a`/`b` or any
+    //     other op / block arg), skip allocating a ZMM for it and emit `vpxord` zero-idiom!
+    if m.arch == Arch::X86_64Avx512 {
+        let mut dot4_zero_only = vec![true; n_vals];
+        for &bb in &rpo {
+            let b = &m.blocks[bb.0 as usize];
+            for &iid in &b.insts {
+                let op = &m.insts[iid.0 as usize].op;
+                match *op {
+                    IrOp::Dot4U8I8 { a, b, acc } => {
+                        dot4_zero_only[a.0 as usize] = false;
+                        dot4_zero_only[b.0 as usize] = false;
+                        if acc == a || acc == b {
+                            dot4_zero_only[acc.0 as usize] = false;
+                        }
+                    }
+                    _ => {
+                        op.for_each_operand(|v| dot4_zero_only[v.0 as usize] = false);
+                    }
+                }
+            }
+            b.term.for_each_operand(|v| dot4_zero_only[v.0 as usize] = false);
+        }
+        for &bb in &rpo {
+            for &iid in &m.blocks[bb.0 as usize].insts {
+                let inst = &m.insts[iid.0 as usize];
+                let Some(res) = inst.result else { continue };
+                if let IrOp::Splat(s) = inst.op {
+                    if use_count[res.0 as usize] > 0
+                        && dot4_zero_only[res.0 as usize]
+                        && is_const_zero_scalar(s)
+                    {
+                        skip_alloc[res.0 as usize] = true;
+                    }
+                }
+            }
+        }
+    }
 
     for &bb in &rpo {
         let insts = &m.blocks[bb.0 as usize].insts;
@@ -316,6 +374,9 @@ fn analyze_folds(m: &IrModule) -> FoldAnalysis {
             true
         };
 
+        // Pass 3b: First fold single-use Splat -> AVX-512 Select and single-use VLoad -> FMA/Bin/Select/Dot4
+        // Track the final emission position of any Splat that was folded into a Select in this block.
+        let mut splat_final_pos: HashMap<InstId, usize> = HashMap::new();
         for (pos, &iid) in insts.iter().enumerate() {
             let inst = &m.insts[iid.0 as usize];
             let Some(res) = inst.result else { continue };
@@ -340,10 +401,12 @@ fn analyze_folds(m: &IrModule) -> FoldAnalysis {
                             if t == res && !folded_select_t.contains_key(&uiid) {
                                 skip_alloc[res.0 as usize] = true;
                                 folded_select_t.insert(uiid, FoldedSelectOp::Splat(s));
+                                splat_final_pos.insert(iid, upos);
                                 continue;
                             } else if f == res && !folded_select_f.contains_key(&uiid) {
                                 skip_alloc[res.0 as usize] = true;
                                 folded_select_f.insert(uiid, FoldedSelectOp::Splat(s));
+                                splat_final_pos.insert(iid, upos);
                                 continue;
                             }
                         }
@@ -409,6 +472,117 @@ fn analyze_folds(m: &IrModule) -> FoldAnalysis {
                 _ => {}
             }
         }
+
+        // Pass 3c: Fold single-use scalar F32 Binary -> Splat (eliminates vmovss stack spill +
+        //          vpbroadcastd store-forwarding stall!), and single-use 32-bit scalar Load
+        //          (optionally through BitcastF32/U32) -> Splat or Scalar F32 Binary!
+        let mut scalar_f32_bin_final_pos: HashMap<InstId, usize> = HashMap::new();
+        for (pos, &iid) in insts.iter().enumerate() {
+            let inst = &m.insts[iid.0 as usize];
+            let Some(res) = inst.result else { continue };
+            if use_count[res.0 as usize] != 1 {
+                continue;
+            }
+            let Some((ubb, uiid)) = single_inst_user[res.0 as usize] else {
+                continue;
+            };
+            if ubb != bb {
+                continue;
+            }
+            let upos = pos_in_bb[&uiid];
+            if upos <= pos {
+                continue;
+            }
+            if let IrOp::Binary {
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+                lhs,
+                ..
+            } = inst.op
+            {
+                if m.val_ty(lhs) == IrType::Scalar(ScalarType::F32) {
+                    if let IrOp::Splat(s) = m.insts[uiid.0 as usize].op {
+                        if s == res {
+                            let final_pos = splat_final_pos.get(&uiid).copied().unwrap_or(upos);
+                            skip_alloc[res.0 as usize] = true;
+                            folded_splat_f32_bin.insert(res, iid);
+                            scalar_f32_bin_final_pos.insert(iid, final_pos);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (pos, &iid) in insts.iter().enumerate() {
+            let inst = &m.insts[iid.0 as usize];
+            let Some(res) = inst.result else { continue };
+            let IrOp::Load { ptr, elem } = inst.op else {
+                continue;
+            };
+            if !matches!(elem, ScalarType::F32 | ScalarType::U32 | ScalarType::I32) {
+                continue;
+            }
+            if use_count[res.0 as usize] != 1 {
+                continue;
+            }
+            let Some((ubb, uiid)) = single_inst_user[res.0 as usize] else {
+                continue;
+            };
+            if ubb != bb {
+                continue;
+            }
+            let upos = pos_in_bb[&uiid];
+            if upos <= pos {
+                continue;
+            }
+            match m.insts[uiid.0 as usize].op {
+                IrOp::Splat(s) if s == res => {
+                    let final_pos = splat_final_pos.get(&uiid).copied().unwrap_or(upos);
+                    if no_side_effects_between(pos, final_pos) {
+                        skip_alloc[res.0 as usize] = true;
+                        folded_splat_load.insert(res, ptr);
+                    }
+                }
+                IrOp::BitcastF32(src) | IrOp::BitcastU32(src) if src == res => {
+                    if let Some(bc_res) = m.insts[uiid.0 as usize].result {
+                        if use_count[bc_res.0 as usize] == 1 {
+                            if let Some((bc_ubb, bc_uiid)) = single_inst_user[bc_res.0 as usize] {
+                                if bc_ubb == bb {
+                                    let bc_upos = pos_in_bb[&bc_uiid];
+                                    if let IrOp::Splat(s) = m.insts[bc_uiid.0 as usize].op {
+                                        if s == bc_res && bc_upos > upos {
+                                            let final_pos =
+                                                splat_final_pos.get(&bc_uiid).copied().unwrap_or(bc_upos);
+                                            if no_side_effects_between(pos, final_pos) {
+                                                skip_alloc[res.0 as usize] = true;
+                                                skip_alloc[bc_res.0 as usize] = true;
+                                                folded_splat_load.insert(bc_res, ptr);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                IrOp::Binary {
+                    op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div),
+                    lhs,
+                    rhs,
+                } if elem == ScalarType::F32 && m.val_ty(lhs) == IrType::Scalar(ScalarType::F32) => {
+                    let final_pos = scalar_f32_bin_final_pos.get(&uiid).copied().unwrap_or(upos);
+                    if no_side_effects_between(pos, final_pos) && !folded_scalar_f32_load.contains_key(&uiid) {
+                        if rhs == res && lhs != res {
+                            skip_alloc[res.0 as usize] = true;
+                            folded_scalar_f32_load.insert(uiid, FoldedBinLoad { op_idx: 1, ptr });
+                        } else if lhs == res && rhs != res && matches!(op, BinOp::Add | BinOp::Mul) {
+                            skip_alloc[res.0 as usize] = true;
+                            folded_scalar_f32_load.insert(uiid, FoldedBinLoad { op_idx: 0, ptr });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // 4) Single-use scalar comparison folded into Branch in the same block
@@ -445,6 +619,9 @@ fn analyze_folds(m: &IrModule) -> FoldAnalysis {
         skip_alloc,
         folded_fma_load,
         folded_bin_load,
+        folded_scalar_f32_load,
+        folded_splat_load,
+        folded_splat_f32_bin,
         folded_select_t,
         folded_select_f,
         folded_branch_cmp,
@@ -456,6 +633,8 @@ struct X86IrEmit<'a> {
     arch: Arch,
     ra: RegAllocResult,
     folds: FoldAnalysis,
+    hoisted_consts: HashMap<u32, u16>,
+    hoisted_const_list: Vec<(u32, u16)>,
     lds_base_off: u32,
     scalar_spill_base: u32,
     vec_spill_base: u32,
@@ -499,11 +678,68 @@ fn emit_x86_64_from_ir(m: &IrModule) -> Result<String, LangError> {
     // Keep 16-byte stack alignment: 5 callee-saved pushes = 40B + saved rbp (8B) + ret addr (8B) = 56B -> sub rsp must be 8 mod 16
     let frame_size = ((raw_end + 15) & !15) + 8;
 
+    // Hoist repeated transcendental (exp2/exp/tanh) constants into provably unused vector
+    // registers (zero register-pressure impact, skipped if kernel contains @asm).
+    let mut has_vec_exp = false;
+    let mut has_inline_asm = false;
+    for inst in &m.insts {
+        match inst.op {
+            IrOp::UnaryMath {
+                op: MathOp::Exp2 | MathOp::Exp | MathOp::Tanh,
+                ..
+            } => {
+                if let Some(res) = inst.result {
+                    if m.val_ty(res) == IrType::Vec(ScalarType::F32) {
+                        has_vec_exp = true;
+                    }
+                }
+            }
+            IrOp::InlineAsm { .. } => has_inline_asm = true,
+            _ => {}
+        }
+    }
+    let mut hoisted_consts = HashMap::new();
+    let mut hoisted_const_list = Vec::new();
+    if has_vec_exp && !has_inline_asm {
+        let pool = if is_avx512 {
+            VEC_REGS_AVX512
+        } else {
+            VEC_REGS_AVX2
+        };
+        let free_vecs: Vec<u16> = pool
+            .iter()
+            .rev()
+            .copied()
+            .filter(|r| !ra.used_vec_regs.contains(r))
+            .collect();
+        const EXP_CONSTS: &[u32] = &[
+            0x3f80_0000, // 1.0
+            0x3f31_7218, // ln(2)
+            0x3e75_fdf0,
+            0x3d63_5847,
+            0x3c1d_955b,
+            0x3aae_c3ff,
+            0x3921_8489,
+            0x377f_e5fe,
+            0x4301_0000, // 129.0
+            0xc316_0000, // -150.0
+            0x0000_007f, // 127i32
+            0x3fb8_aa3b, // log2(e)
+            0x4038_aa3b, // 2*log2(e)
+        ];
+        for (&bits, &vreg_idx) in EXP_CONSTS.iter().zip(free_vecs.iter()) {
+            hoisted_consts.insert(bits, vreg_idx);
+            hoisted_const_list.push((bits, vreg_idx));
+        }
+    }
+
     let mut e = X86IrEmit {
         m,
         arch,
         ra,
         folds,
+        hoisted_consts,
+        hoisted_const_list,
         lds_base_off,
         scalar_spill_base,
         vec_spill_base,
@@ -885,11 +1121,23 @@ impl<'a> X86IrEmit<'a> {
         }
     }
 
+    fn is_const_zero_vec(&self, v: ValueId) -> bool {
+        if let ValueOrigin::Inst(iid) = self.m.values[v.0 as usize].origin {
+            if let IrOp::Splat(s) = self.m.insts[iid.0 as usize].op {
+                return self.const_int(s) == Some(0) || self.const_float_bits(s) == Some(0);
+            }
+        }
+        false
+    }
+
     fn emit_vbroadcast_f32(&mut self, v_idx: u16, bits: u32) {
         let rv = self.vreg(v_idx);
         if bits == 0 {
-            self.line(format!("vxorps xmm{v_idx}, xmm{v_idx}, xmm{v_idx}"));
-            self.line(format!("vbroadcastss {rv}, xmm{v_idx}"));
+            let xor = if self.is_avx512() { "vpxord" } else { "vxorps" };
+            self.line(format!("{xor} {rv}, {rv}, {rv}"));
+        } else if self.is_avx512() {
+            self.line(format!("mov eax, 0x{bits:08x}"));
+            self.line(format!("vpbroadcastd {rv}, eax"));
         } else {
             self.line(format!("mov eax, 0x{bits:08x}"));
             self.line(format!("vmovd xmm{v_idx}, eax"));
@@ -902,11 +1150,26 @@ impl<'a> X86IrEmit<'a> {
         if bits == 0 {
             let xor = if self.is_avx512() { "vpxord" } else { "vpxor" };
             self.line(format!("{xor} {rv}, {rv}, {rv}"));
+        } else if self.is_avx512() {
+            self.line(format!("mov eax, 0x{bits:08x}"));
+            self.line(format!("vpbroadcastd {rv}, eax"));
         } else {
             self.line(format!("mov eax, 0x{bits:08x}"));
             self.line(format!("vmovd xmm{v_idx}, eax"));
             self.line(format!("vpbroadcastd {rv}, xmm{v_idx}"));
         }
+    }
+
+    fn get_const_vreg(&mut self, bits: u32, scratch_v: u16, is_int: bool) -> String {
+        if let Some(&r) = self.hoisted_consts.get(&bits) {
+            return self.vreg(r);
+        }
+        if is_int {
+            self.emit_vbroadcast_i32(scratch_v, bits);
+        } else {
+            self.emit_vbroadcast_f32(scratch_v, bits);
+        }
+        self.vreg(scratch_v)
     }
 
     /// Emit AVX-512 / AVX2 mask extraction into `scratch` GPR (bitmask in low W bits).
@@ -1005,14 +1268,19 @@ impl<'a> X86IrEmit<'a> {
             self.vreg(1),
             self.vreg(2),
         );
-        self.emit_vbroadcast_f32(1, 129.0f32.to_bits());
-        self.line(format!("vminps {r0}, {r1}, {ra}"));
-        self.emit_vbroadcast_f32(1, (-150.0f32).to_bits());
-        self.line(format!("vmaxps {r0}, {r1}, {r0}"));
+        let c_hi = self.get_const_vreg(129.0f32.to_bits(), 1, false);
+        self.line(format!("vminps {r0}, {c_hi}, {ra}"));
+        let c_lo = self.get_const_vreg((-150.0f32).to_bits(), 1, false);
+        self.line(format!("vmaxps {r0}, {c_lo}, {r0}"));
         self.line(format!("vcvtps2dq {r1}, {r0}"));
         self.line(format!("vcvtdq2ps {r2}, {r1}"));
         self.line(format!("vsubps {r0}, {r0}, {r2}"));
-        self.emit_vbroadcast_f32(dst_v, 0x377f_e5fe);
+        if let Some(&hr) = self.hoisted_consts.get(&0x377f_e5fe) {
+            let rh = self.vreg(hr);
+            self.line(format!("vmovups {rd}, {rh}"));
+        } else {
+            self.emit_vbroadcast_f32(dst_v, 0x377f_e5fe);
+        }
         for coeff in [
             0x3921_8489u32,
             0x3aae_c3ffu32,
@@ -1022,15 +1290,15 @@ impl<'a> X86IrEmit<'a> {
             0x3f31_7218u32,
             0x3f80_0000u32,
         ] {
-            self.emit_vbroadcast_f32(2, coeff);
-            self.line(format!("vfmadd213ps {rd}, {r0}, {r2}"));
+            let rc = self.get_const_vreg(coeff, 2, false);
+            self.line(format!("vfmadd213ps {rd}, {r0}, {rc}"));
         }
         self.line(format!("vpsrad {r0}, {r1}, 1"));
         self.line(format!("vpsubd {r1}, {r1}, {r0}"));
-        self.emit_vbroadcast_i32(2, 127);
-        self.line(format!("vpaddd {r0}, {r0}, {r2}"));
+        let c127 = self.get_const_vreg(127, 2, true);
+        self.line(format!("vpaddd {r0}, {r0}, {c127}"));
         self.line(format!("vpslld {r0}, {r0}, 23"));
-        self.line(format!("vpaddd {r1}, {r1}, {r2}"));
+        self.line(format!("vpaddd {r1}, {r1}, {c127}"));
         self.line(format!("vpslld {r1}, {r1}, 23"));
         self.line(format!("vmulps {rd}, {rd}, {r0}"));
         self.line(format!("vmulps {rd}, {rd}, {r1}"));
@@ -1064,8 +1332,8 @@ impl<'a> X86IrEmit<'a> {
             }
             MathOp::Exp2 => self.emit_vec_exp2(dst_v, src_v),
             MathOp::Exp => {
-                self.emit_vbroadcast_f32(0, 0x3fb8_aa3b);
-                self.line(format!("vmulps {r3}, {ra}, {r0}"));
+                let c_log2e = self.get_const_vreg(0x3fb8_aa3b, 0, false);
+                self.line(format!("vmulps {r3}, {ra}, {c_log2e}"));
                 self.emit_vec_exp2(dst_v, 3);
             }
             MathOp::Tanh => {
@@ -1073,12 +1341,12 @@ impl<'a> X86IrEmit<'a> {
                 self.line(format!("vminps {r3}, {ra}, {r0}"));
                 self.emit_vbroadcast_f32(0, 0xc120_0000);
                 self.line(format!("vmaxps {r3}, {r3}, {r0}"));
-                self.emit_vbroadcast_f32(0, 0x4038_aa3b);
-                self.line(format!("vmulps {r3}, {r3}, {r0}"));
+                let c_2log2e = self.get_const_vreg(0x4038_aa3b, 0, false);
+                self.line(format!("vmulps {r3}, {r3}, {c_2log2e}"));
                 self.emit_vec_exp2(dst_v, 3);
-                self.emit_vbroadcast_f32(0, 0x3f80_0000);
-                self.line(format!("vsubps {r1}, {rd}, {r0}"));
-                self.line(format!("vaddps {r2}, {rd}, {r0}"));
+                let c_one = self.get_const_vreg(0x3f80_0000, 0, false);
+                self.line(format!("vsubps {r1}, {rd}, {c_one}"));
+                self.line(format!("vaddps {r2}, {rd}, {c_one}"));
                 self.line(format!("vdivps {rd}, {r1}, {r2}"));
             }
             MathOp::Log2 => {
@@ -1778,45 +2046,99 @@ impl<'a> X86IrEmit<'a> {
                 self.line(format!("vpshufb {rd}, {rl}, {ri}"));
                 self.store_vec_from(dst, dv);
             }
+            IrOp::VPerm { src, idx } => {
+                let dst = res.unwrap();
+                let sv = self.get_vec_reg(src, 0);
+                let iv = self.get_vec_reg(idx, 1);
+                let dv = self.dst_vec_reg(dst, 2);
+                let (rs, ri, rd) = (self.vreg(sv), self.vreg(iv), self.vreg(dv));
+                if self.is_avx512() || self.is_avx2() {
+                    self.line(format!("vpermd {rd}, {ri}, {rs}"));
+                } else {
+                    let w = self.width();
+                    let mask = w - 1;
+                    self.line(format!("vmovups [rbp - {SLOT_GATHER_VAL}], {rs}"));
+                    self.line(format!("vmovdqu [rbp - {SLOT_GATHER_OFF}], {ri}"));
+                    let lbl = self.new_label("vperm");
+                    self.line("xor ecx, ecx");
+                    self.raw(format!("{lbl}:"));
+                    self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                    self.line(format!("and edx, {mask}"));
+                    self.line(format!("mov eax, [rbp - {SLOT_GATHER_VAL} + rdx*4]"));
+                    self.line(format!("mov [rbp - {SLOT_GATHER_OFF_HI} + rcx*4], eax"));
+                    self.line("inc ecx");
+                    self.line(format!("cmp ecx, {w}"));
+                    self.line(format!("jl {lbl}"));
+                    self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_OFF_HI}]"));
+                }
+                self.store_vec_from(dst, dv);
+            }
             IrOp::Dot4U8I8 { a, b, acc } => {
                 let dst = res.unwrap();
                 let dv = self.dst_vec_reg(dst, 3);
                 if self.is_avx512() {
                     let rd = self.vreg(dv);
+                    let acc_zero = self.is_const_zero_vec(acc);
                     if let Some(&fl) = self.folds.folded_fma_load.get(&iid) {
                         let av = self.get_vec_reg(a, 1);
-                        let cv = self.get_vec_reg(acc, 2);
                         let mem = self.format_mem_addr(fl.ptr, 0);
-                        if dv == cv {
-                            let ra = self.vreg(av);
-                            self.line(format!("vpdpbusd {rd}, {ra}, {mem}"));
-                        } else if dv == av {
-                            let r0 = self.vreg(0);
-                            let rc = self.vreg(cv);
-                            self.line(format!("vmovdqu32 {r0}, {rd}"));
-                            self.line(format!("vmovdqu32 {rd}, {rc}"));
-                            self.line(format!("vpdpbusd {rd}, {r0}, {mem}"));
+                        if acc_zero {
+                            if dv == av {
+                                let r0 = self.vreg(0);
+                                self.line(format!("vmovdqu32 {r0}, {rd}"));
+                                self.line(format!("vpxord {rd}, {rd}, {rd}"));
+                                self.line(format!("vpdpbusd {rd}, {r0}, {mem}"));
+                            } else {
+                                let ra = self.vreg(av);
+                                self.line(format!("vpxord {rd}, {rd}, {rd}"));
+                                self.line(format!("vpdpbusd {rd}, {ra}, {mem}"));
+                            }
                         } else {
-                            let ra = self.vreg(av);
-                            let rc = self.vreg(cv);
-                            self.line(format!("vmovdqu32 {rd}, {rc}"));
-                            self.line(format!("vpdpbusd {rd}, {ra}, {mem}"));
+                            let cv = self.get_vec_reg(acc, 2);
+                            if dv == cv {
+                                let ra = self.vreg(av);
+                                self.line(format!("vpdpbusd {rd}, {ra}, {mem}"));
+                            } else if dv == av {
+                                let r0 = self.vreg(0);
+                                let rc = self.vreg(cv);
+                                self.line(format!("vmovdqu32 {r0}, {rd}"));
+                                self.line(format!("vmovdqu32 {rd}, {rc}"));
+                                self.line(format!("vpdpbusd {rd}, {r0}, {mem}"));
+                            } else {
+                                let ra = self.vreg(av);
+                                let rc = self.vreg(cv);
+                                self.line(format!("vmovdqu32 {rd}, {rc}"));
+                                self.line(format!("vpdpbusd {rd}, {ra}, {mem}"));
+                            }
                         }
                     } else {
                         let av = self.get_vec_reg(a, 0);
                         let bv = self.get_vec_reg(b, 1);
-                        let cv = self.get_vec_reg(acc, 2);
-                        let (ra, rb, rc) = (self.vreg(av), self.vreg(bv), self.vreg(cv));
-                        if dv == cv {
-                            self.line(format!("vpdpbusd {rd}, {ra}, {rb}"));
-                        } else if dv != av && dv != bv {
-                            self.line(format!("vmovdqu32 {rd}, {rc}"));
-                            self.line(format!("vpdpbusd {rd}, {ra}, {rb}"));
+                        let (ra, rb) = (self.vreg(av), self.vreg(bv));
+                        if acc_zero {
+                            if dv != av && dv != bv {
+                                self.line(format!("vpxord {rd}, {rd}, {rd}"));
+                                self.line(format!("vpdpbusd {rd}, {ra}, {rb}"));
+                            } else {
+                                let r3 = self.vreg(3);
+                                self.line(format!("vpxord {r3}, {r3}, {r3}"));
+                                self.line(format!("vpdpbusd {r3}, {ra}, {rb}"));
+                                self.line(format!("vmovdqu32 {rd}, {r3}"));
+                            }
                         } else {
-                            let r3 = self.vreg(3);
-                            self.line(format!("vmovdqu32 {r3}, {rc}"));
-                            self.line(format!("vpdpbusd {r3}, {ra}, {rb}"));
-                            self.line(format!("vmovdqu32 {rd}, {r3}"));
+                            let cv = self.get_vec_reg(acc, 2);
+                            let rc = self.vreg(cv);
+                            if dv == cv {
+                                self.line(format!("vpdpbusd {rd}, {ra}, {rb}"));
+                            } else if dv != av && dv != bv {
+                                self.line(format!("vmovdqu32 {rd}, {rc}"));
+                                self.line(format!("vpdpbusd {rd}, {ra}, {rb}"));
+                            } else {
+                                let r3 = self.vreg(3);
+                                self.line(format!("vmovdqu32 {r3}, {rc}"));
+                                self.line(format!("vpdpbusd {r3}, {ra}, {rb}"));
+                                self.line(format!("vmovdqu32 {rd}, {r3}"));
+                            }
                         }
                     }
                 } else {
@@ -2050,37 +2372,39 @@ impl<'a> X86IrEmit<'a> {
                 let dv = self.dst_vec_reg(dst, 0);
                 let m = mask & (self.width() - 1);
                 let (rs, rd) = (self.vreg(sv), self.vreg(dv));
-                match m {
-                    0 => {
-                        if dv != sv {
-                            self.line(format!("vmovups {rd}, {rs}"));
-                        }
+                let hi = m & 12;
+                let lo = m & 3;
+                let lo_imm = match lo {
+                    1 => Some(0xb1u8),
+                    2 => Some(0x4eu8),
+                    3 => Some(0x1bu8),
+                    _ => None,
+                };
+                if m == 0 {
+                    if dv != sv {
+                        self.line(format!("vmovups {rd}, {rs}"));
                     }
-                    1 => self.line(format!("vshufps {rd}, {rs}, {rs}, 0xb1")),
-                    2 => self.line(format!("vshufps {rd}, {rs}, {rs}, 0x4e")),
-                    3 => self.line(format!("vshufps {rd}, {rs}, {rs}, 0x1b")),
-                    4 if self.is_avx2() => self.line(format!("vperm2f128 {rd}, {rs}, {rs}, 0x01")),
-                    4 if self.is_avx512() => {
-                        self.line(format!("vshuff32x4 {rd}, {rs}, {rs}, 0xb1"))
+                } else if hi == 0 {
+                    let imm = lo_imm.unwrap();
+                    self.line(format!("vshufps {rd}, {rs}, {rs}, 0x{imm:02x}"));
+                } else if self.is_avx512() {
+                    let hi_imm: u8 = match hi {
+                        4 => 0xb1,
+                        8 => 0x4e,
+                        12 => 0x1b,
+                        _ => unreachable!(),
+                    };
+                    self.line(format!("vshuff32x4 {rd}, {rs}, {rs}, 0x{hi_imm:02x}"));
+                    if let Some(imm) = lo_imm {
+                        self.line(format!("vshufps {rd}, {rd}, {rd}, 0x{imm:02x}"));
                     }
-                    8 if self.is_avx512() => {
-                        self.line(format!("vshuff32x4 {rd}, {rs}, {rs}, 0x4e"))
+                } else if self.is_avx2() && hi == 4 {
+                    self.line(format!("vperm2f128 {rd}, {rs}, {rs}, 0x01"));
+                    if let Some(imm) = lo_imm {
+                        self.line(format!("vshufps {rd}, {rd}, {rd}, 0x{imm:02x}"));
                     }
-                    _ => {
-                        self.line(format!("vmovups [rbp - {SLOT_GATHER_VAL}], {rs}"));
-                        let lbl = self.new_label("shuf");
-                        let w = self.width();
-                        self.line("xor ecx, ecx");
-                        self.raw(format!("{lbl}:"));
-                        self.line("mov edx, ecx");
-                        self.line(format!("xor edx, {m}"));
-                        self.line(format!("mov eax, [rbp - {SLOT_GATHER_VAL} + rdx*4]"));
-                        self.line(format!("mov [rbp - {SLOT_GATHER_OFF} + rcx*4], eax"));
-                        self.line("inc ecx");
-                        self.line(format!("cmp ecx, {w}"));
-                        self.line(format!("jl {lbl}"));
-                        self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_OFF}]"));
-                    }
+                } else {
+                    unreachable!("mask {m} exceeds lane width {}", self.width());
                 }
                 self.store_vec_from(dst, dv);
             }
@@ -2542,6 +2866,29 @@ impl<'a> X86IrEmit<'a> {
         Ok(())
     }
 
+    fn emit_scalar_f32_bin_into_xmm0(&mut self, bin_iid: InstId) {
+        let IrOp::Binary { op, lhs, rhs } = self.m.insts[bin_iid.0 as usize].op else {
+            unreachable!();
+        };
+        let insn = match op {
+            BinOp::Add => "vaddss",
+            BinOp::Sub => "vsubss",
+            BinOp::Mul => "vmulss",
+            BinOp::Div => "vdivss",
+            _ => unreachable!(),
+        };
+        if let Some(&fl) = self.folds.folded_scalar_f32_load.get(&bin_iid) {
+            let other = if fl.op_idx == 1 { lhs } else { rhs };
+            self.load_f32_xmm(other, 0);
+            let mem = self.format_mem_addr(fl.ptr, 0);
+            self.line(format!("{insn} xmm0, xmm0, {mem}"));
+        } else {
+            self.load_f32_xmm(lhs, 0);
+            self.load_f32_xmm(rhs, 1);
+            self.line(format!("{insn} xmm0, xmm0, xmm1"));
+        }
+    }
+
     fn emit_splat_into(&mut self, dv: u16, src: ValueId, masked_k1: bool) {
         let rd = self.vreg(dv);
         let dst_tok = if masked_k1 {
@@ -2550,6 +2897,22 @@ impl<'a> X86IrEmit<'a> {
             rd.clone()
         };
         let sty = self.m.val_ty(src);
+        if let Some(&ptr) = self.folds.folded_splat_load.get(&src) {
+            let mem = self.format_mem_addr(ptr, 0);
+            if self.is_avx512() {
+                self.line(format!("vpbroadcastd {dst_tok}, {mem}"));
+            } else if sty == IrType::Scalar(ScalarType::F32) {
+                self.line(format!("vbroadcastss {dst_tok}, {mem}"));
+            } else {
+                self.line(format!("vpbroadcastd {dst_tok}, {mem}"));
+            }
+            return;
+        }
+        if let Some(&bin_iid) = self.folds.folded_splat_f32_bin.get(&src) {
+            self.emit_scalar_f32_bin_into_xmm0(bin_iid);
+            self.line(format!("vbroadcastss {dst_tok}, xmm0"));
+            return;
+        }
         if self.is_avx512() {
             if let Some(bits) = self.const_float_bits(src) {
                 if !masked_k1 && bits == 0 {
@@ -2889,21 +3252,14 @@ impl<'a> X86IrEmit<'a> {
         // Scalar ops
         if let IrType::Scalar(st) = lty {
             if st == ScalarType::F32 {
-                self.load_f32_xmm(lhs, 0);
-                self.load_f32_xmm(rhs, 1);
                 match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                        let insn = match op {
-                            BinOp::Add => "vaddss",
-                            BinOp::Sub => "vsubss",
-                            BinOp::Mul => "vmulss",
-                            BinOp::Div => "vdivss",
-                            _ => unreachable!(),
-                        };
-                        self.line(format!("{insn} xmm0, xmm0, xmm1"));
+                        self.emit_scalar_f32_bin_into_xmm0(iid);
                         self.store_f32_xmm(dst, 0);
                     }
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        self.load_f32_xmm(lhs, 0);
+                        self.load_f32_xmm(rhs, 1);
                         let d = self.dst_scalar_reg(dst, 0);
                         self.line("vucomiss xmm0, xmm1");
                         let setcc = match op {
@@ -4118,6 +4474,17 @@ impl<'a> X86IrEmit<'a> {
             for lane in 0..w {
                 let off = SLOT_LANE_VEC - lane * 4;
                 let _ = writeln!(out, "    mov dword ptr [rbp - {off}], {lane}");
+            }
+        }
+
+        for &(bits, v_idx) in &self.hoisted_const_list {
+            let rv = self.vreg(v_idx);
+            let _ = writeln!(out, "    mov eax, 0x{bits:08x}");
+            if self.is_avx512() {
+                let _ = writeln!(out, "    vpbroadcastd {rv}, eax");
+            } else {
+                let _ = writeln!(out, "    vmovd xmm{v_idx}, eax");
+                let _ = writeln!(out, "    vbroadcastss {rv}, xmm{v_idx}");
             }
         }
 

@@ -166,6 +166,12 @@ pub enum IrOp {
         lut: ValueId,
         idx: ValueId,
     },
+    /// Cross-lane 32-bit element permutation: `dst[i] = src[idx[i] & (W - 1)]`
+    /// (`vpermd` on x86-64 AVX2/AVX-512, `ds_bpermute_b32` on RDNA).
+    VPerm {
+        src: ValueId,
+        idx: ValueId,
+    },
     Min {
         a: ValueId,
         b: ValueId,
@@ -377,6 +383,7 @@ impl IrOp {
                 | Self::Dot4U8I8 { .. }
                 | Self::Dot4I8I8 { .. }
                 | Self::Lut16B8 { .. }
+                | Self::VPerm { .. }
                 | Self::Min { .. }
                 | Self::Max { .. }
                 | Self::MulWide { .. }
@@ -471,6 +478,7 @@ impl IrOp {
             | Self::MulWide { a, b }
             | Self::MulHi { a, b }
             | Self::Lut16B8 { lut: a, idx: b }
+            | Self::VPerm { src: a, idx: b }
             | Self::Store { ptr: a, val: b, .. }
             | Self::VStore { ptr: a, val: b, .. }
             | Self::SStore { idx: a, val: b, .. }
@@ -579,6 +587,7 @@ impl IrOp {
             | Self::MulWide { a, b }
             | Self::MulHi { a, b }
             | Self::Lut16B8 { lut: a, idx: b }
+            | Self::VPerm { src: a, idx: b }
             | Self::Store { ptr: a, val: b, .. }
             | Self::VStore { ptr: a, val: b, .. }
             | Self::SStore { idx: a, val: b, .. }
@@ -2098,6 +2107,11 @@ impl<'a> IrBuilder<'a> {
                 let (idx, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
                 let ty = IrType::Vec(ScalarType::U32);
                 Ok((self.emit_val(ty, IrOp::Lut16B8 { lut, idx }, sp), ty))
+            }
+            "vperm" => {
+                let (src, ty) = self.lower_expr(&args[0], None)?;
+                let (idx, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
+                Ok((self.emit_val(ty, IrOp::VPerm { src, idx }, sp), ty))
             }
             "mul_hi" => {
                 let (a, ty) = self.lower_expr(&args[0], None)?;

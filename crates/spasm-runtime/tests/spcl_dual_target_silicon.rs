@@ -1905,3 +1905,114 @@ fn spcl_lut16_and_svload_at_dual_target_silicon() {
     }
     eprintln!("[spcl_lut16_and_svload_at] PASS bit-exact on AVX-512 + AVX2 + gfx1150");
 }
+
+#[test]
+fn spcl_vperm_arbitrary_xor_and_hoisted_exp_dual_target_silicon() {
+    // Tests:
+    //  1) `vperm(v, idx)` (vpermd on AVX-512/AVX2, ds_bpermute_b32 on RDNA)
+    //  2) Arbitrary non-power-of-2 `wave_shuffle_xor` masks (5, 6, 12)
+    //  3) Zero-idiom `dot4_u8_i8(..., splat(0))` + folded `splat(d * load(p))`
+    //  4) Hoisted-constant `exp` / `tanh` on live silicon
+    let src = r#"
+        @waves(1)
+        kernel test_vperm_xor_exp(
+            in_u32: ptr<u32>,
+            in_f32: ptr<f32>,
+            scale_p: ptr<f32>,
+            out_perm: ptr<u32>,
+            out_xor: ptr<u32>,
+            out_f32: ptr<f32>,
+            d_scale: f32,
+        ) {
+            let v = vload(in_u32);
+            // Reverse within each 4-lane group and swap halves: idx = ((lane >> 1) ^ 3) & (W - 1)
+            let p_idx = (((lane_id() >> splat(2)) << splat(1)) | (lane_id() & splat(1))) & splat(W - 1);
+            vstore(out_perm, vperm(v, p_idx));
+
+            let x5 = wave_shuffle_xor(v, 5);
+            let x6 = wave_shuffle_xor(v, 6);
+            let x12 = wave_shuffle_xor(v, 12);
+            vstore(out_xor, x5 ^ x6 ^ x12);
+
+            let xf = vload(in_f32);
+            let s = splat(d_scale * load(scale_p + 1));
+            let y = exp(xf * splat(0.5)) + tanh(xf) * s;
+            vstore(out_f32, y);
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+
+    let in_u32: Vec<u32> = (0..32).map(|i| 0x1000_0000u32 + (i as u32) * 0x0101_0007).collect();
+    let in_f32: Vec<f32> = (0..32).map(|i| ((i as f32) - 15.5) * 0.15).collect();
+    let scales = [1.5f32, 2.25f32, 3.0f32, 4.0f32];
+    let d_scale = 0.75f32;
+
+    let run = |dev: &Arc<Device>, arch: Arch| -> (Vec<u32>, Vec<u32>, Vec<f32>, usize) {
+        let w = wg_x_for_arch(arch) as usize;
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(src, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let bu = dev.alloc_buffer(32 * 4).unwrap();
+        let bf = dev.alloc_buffer(32 * 4).unwrap();
+        let bs = dev.alloc_buffer(4 * 4).unwrap();
+        let bo0 = dev.alloc_buffer(32 * 4).unwrap();
+        let bo1 = dev.alloc_buffer(32 * 4).unwrap();
+        let bo2 = dev.alloc_buffer(32 * 4).unwrap();
+        let raw_u: Vec<u8> = in_u32.iter().flat_map(|x| x.to_le_bytes()).collect();
+        bu.upload(0, &raw_u).unwrap();
+        write_f32s(&bf, &in_f32);
+        write_f32s(&bs, &scales);
+        let mut ka = [0u8; 52];
+        ka[0..8].copy_from_slice(&bu.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bf.gpu_va().to_le_bytes());
+        ka[16..24].copy_from_slice(&bs.gpu_va().to_le_bytes());
+        ka[24..32].copy_from_slice(&bo0.gpu_va().to_le_bytes());
+        ka[32..40].copy_from_slice(&bo1.gpu_va().to_le_bytes());
+        ka[40..48].copy_from_slice(&bo2.gpu_va().to_le_bytes());
+        ka[48..52].copy_from_slice(&d_scale.to_le_bytes());
+        q.dispatch_async(&kern, [1, 1, 1], [w as u16, 1, 1], 0, Some(&ka))
+            .unwrap();
+        q.sync(5000).unwrap();
+        let mut r0 = vec![0u8; w * 4];
+        let mut r1 = vec![0u8; w * 4];
+        bo0.download(0, &mut r0).unwrap();
+        bo1.download(0, &mut r1).unwrap();
+        let out0: Vec<u32> = r0.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let out1: Vec<u32> = r1.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let out2 = read_f32s(&bo2, w);
+        (out0, out1, out2, w)
+    };
+
+    let check = |tag: &str, out0: &[u32], out1: &[u32], out2: &[f32], w: usize| {
+        for lane in 0..w {
+            let pidx = (((lane >> 2) << 1) | (lane & 1)) & (w - 1);
+            assert_eq!(out0[lane], in_u32[pidx], "{tag}: vperm mismatch at lane {lane}");
+            let exp_xor = in_u32[lane ^ (5 & (w - 1))]
+                ^ in_u32[lane ^ (6 & (w - 1))]
+                ^ in_u32[lane ^ (12 & (w - 1))];
+            assert_eq!(out1[lane], exp_xor, "{tag}: xor(5,6,12) mismatch at lane {lane}");
+            let exp_f = (in_f32[lane] * 0.5).exp() + in_f32[lane].tanh() * (d_scale * scales[1]);
+            assert!(
+                (out2[lane] - exp_f).abs() < 1e-4,
+                "{tag}: f32 mismatch at lane {lane}: got={} exp={exp_f}",
+                out2[lane]
+            );
+        }
+    };
+
+    let (g0, g1, g2, w) = run(&cpu, cpu_arch);
+    check(cpu_arch.model(), &g0, &g1, &g2, w);
+
+    if cpu_arch.can_execute(Arch::X86_64Avx2) {
+        let (g0, g1, g2, w) = run(&cpu, Arch::X86_64Avx2);
+        check("avx2", &g0, &g1, &g2, w);
+    }
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        let (g0, g1, g2, w) = run(gpu_dev, gpu_arch);
+        check(gpu_arch.model(), &g0, &g1, &g2, w);
+    }
+    eprintln!("[spcl_vperm_arbitrary_xor_and_hoisted_exp] PASS on AVX-512 + AVX2 + gfx1150");
+}

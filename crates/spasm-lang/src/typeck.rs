@@ -79,6 +79,7 @@ fn is_builtin_fn(name: &str) -> bool {
             | "dot4_u8_i8"
             | "dot4_i8_i8"
             | "lut16_b8"
+            | "vperm"
             | "byte_offset"
             | "is_null"
             | "mask_any"
@@ -1705,6 +1706,21 @@ impl<'a> CheckCtx<'a> {
                     ));
                 }
                 Ok((make_call(vec![a0, a1]), Type::Vec(ScalarType::U32)))
+            }
+            "vperm" => {
+                expect_n(2)?;
+                let (a0, t0) = self.check_and_inline_expr(&args[0], None)?;
+                let (a1, t1) = self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let ok_src = matches!(t0, Type::Vec(ScalarType::U32 | ScalarType::I32 | ScalarType::F32));
+                let ok_idx = matches!(t1, Type::Vec(ScalarType::U32 | ScalarType::I32));
+                if !ok_src || !ok_idx {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`vperm` expects (vec<u32|i32|f32>, vec<u32|i32>), got ({t0}, {t1})"),
+                    ));
+                }
+                Ok((make_call(vec![a0, a1]), t0))
             }
             "mul_hi" => {
                 expect_n(2)?;

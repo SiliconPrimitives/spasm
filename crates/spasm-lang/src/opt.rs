@@ -1397,6 +1397,7 @@ enum CseKey {
     Dot4U8I8(ValueId, ValueId, ValueId),
     Dot4I8I8(ValueId, ValueId, ValueId),
     Lut16B8(ValueId, ValueId),
+    VPerm(IrType, ValueId, ValueId),
     Min(IrType, ValueId, ValueId),
     Max(IrType, ValueId, ValueId),
     MulWide(ValueId, ValueId),
@@ -1455,6 +1456,7 @@ fn cse_key(ty: IrType, op: &IrOp) -> Option<CseKey> {
             CseKey::Dot4I8I8(a, b, acc)
         }
         IrOp::Lut16B8 { lut, idx } => CseKey::Lut16B8(lut, idx),
+        IrOp::VPerm { src, idx } => CseKey::VPerm(ty, src, idx),
         IrOp::Min { a, b } => {
             let (a, b) = norm(a, b);
             CseKey::Min(ty, a, b)
