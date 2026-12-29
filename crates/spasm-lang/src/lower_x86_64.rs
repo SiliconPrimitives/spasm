@@ -4488,7 +4488,8 @@ impl<'a> X86IrEmit<'a> {
             }
         }
 
-        out.push_str(&self.body_out);
+        let body = peephole_x86_body(&self.body_out, self.is_avx512());
+        out.push_str(&body);
 
         let _ = writeln!(out, ".L_epilogue:");
         if self.is_avx2() || self.is_avx512() {
@@ -4502,4 +4503,157 @@ impl<'a> X86IrEmit<'a> {
         let _ = writeln!(out, "    ret");
         out
     }
+}
+
+fn is_gpr32_name(s: &str) -> bool {
+    matches!(
+        s,
+        "eax"
+            | "ecx"
+            | "edx"
+            | "ebx"
+            | "esi"
+            | "edi"
+            | "r8d"
+            | "r9d"
+            | "r10d"
+            | "r11d"
+            | "r12d"
+            | "r13d"
+            | "r14d"
+            | "r15d"
+    )
+}
+
+fn parse_two_op<'a>(trimmed: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    let (mnem, rest) = trimmed.split_once(' ')?;
+    let (dst, src) = rest.split_once(',')?;
+    Some((mnem.trim(), dst.trim(), src.trim()))
+}
+
+fn is_rbp_slot(op: &str) -> bool {
+    op.starts_with("[rbp - ") && op.ends_with(']') && !op.contains('+') && !op.contains('*')
+}
+
+/// Straight-line basic-block peephole pass on emitted x86-64 assembly:
+/// - Drops self-moves (`mov r, r`, `vmovups z, z`, `vmovdqu32 z, z`).
+/// - Drops redundant immediate spill reloads (`mov [rbp - N], r` -> `mov r, [rbp - N]`)
+///   and dead spill self-copies (`mov r, [rbp - N]` -> `mov [rbp - N], r`), including `vmovups`/`vmovss`.
+/// - Forwards a just-spilled 32-bit GPR directly into AVX-512 `vpbroadcastd` (even across `kmovw`),
+///   avoiding stack store-to-load forwarding stalls.
+fn peephole_x86_body(body: &str, is_avx512: bool) -> String {
+    let mut kept: Vec<String> = Vec::with_capacity(body.lines().count());
+    let mut in_asm = false;
+    // Track exact previous kept instruction for straight-line spill pairs:
+    // (op_kind, reg, slot, is_store)
+    let mut last_mem: Option<(&'static str, String, String, bool)> = None;
+    // Track last 32-bit GPR spilled to [rbp - N] if still live across at most a `kmovw`
+    let mut last_gpr32_spill: Option<(String, String)> = None; // (slot, reg32)
+
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed == "; --- @asm ---" {
+            in_asm = true;
+            last_mem = None;
+            last_gpr32_spill = None;
+            kept.push(raw_line.to_string());
+            continue;
+        }
+        if trimmed == "; --- end @asm ---" {
+            in_asm = false;
+            last_mem = None;
+            last_gpr32_spill = None;
+            kept.push(raw_line.to_string());
+            continue;
+        }
+        if in_asm || trimmed.is_empty() || trimmed.starts_with(';') {
+            kept.push(raw_line.to_string());
+            continue;
+        }
+        if trimmed.ends_with(':') {
+            last_mem = None;
+            last_gpr32_spill = None;
+            kept.push(raw_line.to_string());
+            continue;
+        }
+
+        if let Some((mnem, dst, src)) = parse_two_op(trimmed) {
+            // 1) Self-move elimination
+            if matches!(mnem, "mov" | "vmovups" | "vmovdqu32" | "vmovdqu" | "vmovss")
+                && dst == src
+            {
+                continue;
+            }
+
+            // 2) AVX-512 spill-to-vpbroadcastd forwarding (avoids 5-cycle store-forwarding stall)
+            if is_avx512 && mnem == "vpbroadcastd" && is_rbp_slot(src) {
+                if let Some((ref slot, ref r32)) = last_gpr32_spill {
+                    if slot == src {
+                        let new_line = format!("    vpbroadcastd {dst}, {r32}");
+                        kept.push(new_line);
+                        last_mem = None;
+                        // r32 is still unmodified, keep last_gpr32_spill valid
+                        continue;
+                    }
+                }
+            }
+
+            // 3) Consecutive spill store/reload & reload/self-store elimination
+            let mem_kind: Option<&'static str> = match mnem {
+                "mov" => Some("mov"),
+                "vmovups" => Some("vmovups"),
+                "vmovss" => Some("vmovss"),
+                _ => None,
+            };
+            if let Some(kind) = mem_kind {
+                if is_rbp_slot(dst) && !src.starts_with('[') {
+                    // Store: kind [rbp - N], reg
+                    if let Some((lk, ref lr, ref ls, l_is_store)) = last_mem {
+                        if lk == kind && !l_is_store && lr == src && ls == dst {
+                            // Dead `load reg, [slot]` followed immediately by `store [slot], reg`
+                            continue;
+                        }
+                    }
+                    last_mem = Some((kind, src.to_string(), dst.to_string(), true));
+                    last_gpr32_spill = if kind == "mov" && is_gpr32_name(src) {
+                        Some((dst.to_string(), src.to_string()))
+                    } else {
+                        None
+                    };
+                    kept.push(raw_line.to_string());
+                    continue;
+                } else if !dst.starts_with('[') && is_rbp_slot(src) {
+                    // Load: kind reg, [rbp - N]
+                    if let Some((lk, ref lr, ref ls, l_is_store)) = last_mem {
+                        if lk == kind && l_is_store && lr == dst && ls == src {
+                            // Redundant reload immediately after `store [slot], reg`
+                            continue;
+                        }
+                    }
+                    last_mem = Some((kind, dst.to_string(), src.to_string(), false));
+                    last_gpr32_spill = None;
+                    kept.push(raw_line.to_string());
+                    continue;
+                }
+            }
+
+            // Allow `kmovw k1, ...` to preserve `last_gpr32_spill` (kmovw never modifies GPRs or memory)
+            if mnem == "kmovw" {
+                last_mem = None;
+                kept.push(raw_line.to_string());
+                continue;
+            }
+        }
+
+        last_mem = None;
+        last_gpr32_spill = None;
+        kept.push(raw_line.to_string());
+    }
+
+    let mut out = String::with_capacity(body.len());
+    for l in kept {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
 }
