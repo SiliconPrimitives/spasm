@@ -147,6 +147,18 @@ pub enum IrOp {
         b: ValueId,
         c: ValueId,
     },
+    /// Lane-wise 4-way `u8 * i8` dot-accumulate into `vec<i32>`.
+    Dot4U8I8 {
+        a: ValueId,
+        b: ValueId,
+        acc: ValueId,
+    },
+    /// Lane-wise 4-way `i8 * i8` dot-accumulate into `vec<i32>`.
+    Dot4I8I8 {
+        a: ValueId,
+        b: ValueId,
+        acc: ValueId,
+    },
     Min {
         a: ValueId,
         b: ValueId,
@@ -355,6 +367,8 @@ impl IrOp {
                 | Self::Splat(_)
                 | Self::Select { .. }
                 | Self::Fma { .. }
+                | Self::Dot4U8I8 { .. }
+                | Self::Dot4I8I8 { .. }
                 | Self::Min { .. }
                 | Self::Max { .. }
                 | Self::MulWide { .. }
@@ -458,6 +472,8 @@ impl IrOp {
             }
             Self::Select { cond: a, t: b, f: c }
             | Self::Fma { a, b, c }
+            | Self::Dot4U8I8 { a, b, acc: c }
+            | Self::Dot4I8I8 { a, b, acc: c }
             | Self::VLoadMasked { ptr: a, mask: b, fb: c, .. }
             | Self::VStoreMasked { ptr: a, val: b, mask: c, .. }
             | Self::VLoad4Masked { ptr: a, mask: b, fb: c, .. }
@@ -563,6 +579,8 @@ impl IrOp {
             }
             Self::Select { cond: a, t: b, f: c }
             | Self::Fma { a, b, c }
+            | Self::Dot4U8I8 { a, b, acc: c }
+            | Self::Dot4I8I8 { a, b, acc: c }
             | Self::VLoadMasked { ptr: a, mask: b, fb: c, .. }
             | Self::VStoreMasked { ptr: a, val: b, mask: c, .. }
             | Self::VLoad4Masked { ptr: a, mask: b, fb: c, .. }
@@ -2050,6 +2068,20 @@ impl<'a> IrBuilder<'a> {
                 let (b, _) = self.lower_expr(&args[1], Some(IrType::Scalar(ScalarType::U32)))?;
                 let ty = IrType::Scalar(ScalarType::U64);
                 Ok((self.emit_val(ty, IrOp::MulWide { a, b }, sp), ty))
+            }
+            "dot4_u8_i8" => {
+                let (a, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::U32)))?;
+                let (b, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
+                let (acc, _) = self.lower_expr(&args[2], Some(IrType::Vec(ScalarType::I32)))?;
+                let ty = IrType::Vec(ScalarType::I32);
+                Ok((self.emit_val(ty, IrOp::Dot4U8I8 { a, b, acc }, sp), ty))
+            }
+            "dot4_i8_i8" => {
+                let (a, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::U32)))?;
+                let (b, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
+                let (acc, _) = self.lower_expr(&args[2], Some(IrType::Vec(ScalarType::I32)))?;
+                let ty = IrType::Vec(ScalarType::I32);
+                Ok((self.emit_val(ty, IrOp::Dot4I8I8 { a, b, acc }, sp), ty))
             }
             "mul_hi" => {
                 let (a, ty) = self.lower_expr(&args[0], None)?;

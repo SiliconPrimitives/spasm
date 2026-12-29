@@ -50,6 +50,7 @@ pub fn discover_cpu() -> Option<GpuNodeInfo> {
             && std::arch::is_x86_feature_detected!("avx512vl")
             && std::arch::is_x86_feature_detected!("avx512dq")
             && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
         {
             Arch::X86_64Avx512
         } else if std::arch::is_x86_feature_detected!("avx2")

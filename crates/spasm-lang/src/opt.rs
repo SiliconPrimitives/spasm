@@ -624,6 +624,14 @@ fn copy_prop_and_simplify(m: &mut IrModule) -> bool {
                                     | (BinOp::BitOr, Some(0), _)
                                     | (BinOp::BitXor, Some(0), _)
                                     | (BinOp::Mul, Some(1), _) => new_op = Some(IrOp::Copy(rhs)),
+                                    (BinOp::Sub, Some(0), _)
+                                        if st.is_signed() && !st.is_64bit() =>
+                                    {
+                                        new_op = Some(IrOp::Unary {
+                                            op: UnOp::Neg,
+                                            src: rhs,
+                                        });
+                                    }
                                     (BinOp::Mul, _, Some(0))
                                     | (BinOp::Mul, Some(0), _)
                                     | (BinOp::BitAnd, _, Some(0))
@@ -1386,6 +1394,8 @@ enum CseKey {
     Splat(IrType, ValueId),
     Select(IrType, ValueId, ValueId, ValueId),
     Fma(IrType, ValueId, ValueId, ValueId),
+    Dot4U8I8(ValueId, ValueId, ValueId),
+    Dot4I8I8(ValueId, ValueId, ValueId),
     Min(IrType, ValueId, ValueId),
     Max(IrType, ValueId, ValueId),
     MulWide(ValueId, ValueId),
@@ -1437,6 +1447,11 @@ fn cse_key(ty: IrType, op: &IrOp) -> Option<CseKey> {
         IrOp::Fma { a, b, c } => {
             let (a, b) = norm(a, b);
             CseKey::Fma(ty, a, b, c)
+        }
+        IrOp::Dot4U8I8 { a, b, acc } => CseKey::Dot4U8I8(a, b, acc),
+        IrOp::Dot4I8I8 { a, b, acc } => {
+            let (a, b) = norm(a, b);
+            CseKey::Dot4I8I8(a, b, acc)
         }
         IrOp::Min { a, b } => {
             let (a, b) = norm(a, b);

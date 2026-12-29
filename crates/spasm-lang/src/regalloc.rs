@@ -372,7 +372,10 @@ pub fn allocate(
             let inst = &m.insts[iid.0 as usize];
             if let Some(res) = inst.result {
                 match inst.op {
-                    IrOp::Fma { c, .. } => add_hint(res, c),
+                    IrOp::Fma { c, .. }
+                    | IrOp::Dot4U8I8 { acc: c, .. }
+                    | IrOp::Dot4I8I8 { acc: c, .. } => add_hint(res, c),
+                    IrOp::Select { f, .. } => add_hint(res, f),
                     IrOp::Binary { lhs, .. } => add_hint(res, lhs),
                     IrOp::ByteOffset { base, .. } | IrOp::PtrAdd { base, .. } => add_hint(res, base),
                     IrOp::Copy(src) => add_hint(res, src),
@@ -557,7 +560,9 @@ pub fn allocate(
                     break;
                 }
                 let prev_cand = match m.insts[ciid.0 as usize].op {
-                    IrOp::Fma { c, .. } => Some(c),
+                    IrOp::Fma { c, .. }
+                    | IrOp::Dot4U8I8 { acc: c, .. }
+                    | IrOp::Dot4I8I8 { acc: c, .. } => Some(c),
                     IrOp::Binary { lhs, .. } => Some(lhs),
                     IrOp::ByteOffset { base, .. } | IrOp::PtrAdd { base, .. } => Some(base),
                     IrOp::Copy(src) => Some(src),

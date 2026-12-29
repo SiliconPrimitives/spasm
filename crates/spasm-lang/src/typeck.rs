@@ -76,6 +76,8 @@ fn is_builtin_fn(name: &str) -> bool {
             | "splat"
             | "mul_wide"
             | "mul_hi"
+            | "dot4_u8_i8"
+            | "dot4_i8_i8"
             | "byte_offset"
             | "is_null"
             | "mask_any"
@@ -1673,6 +1675,21 @@ impl<'a> CheckCtx<'a> {
                     ));
                 }
                 Ok((make_call(vec![a0, a1]), Type::Scalar(ScalarType::U64)))
+            }
+            "dot4_u8_i8" | "dot4_i8_i8" => {
+                expect_n(3)?;
+                let (a0, t0) = self.check_and_inline_expr(&args[0], Some(Type::Vec(ScalarType::U32)))?;
+                let (a1, t1) = self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let (a2, t2) = self.check_and_inline_expr(&args[2], Some(Type::Vec(ScalarType::I32)))?;
+                let ok_pack = |t: Type| matches!(t, Type::Vec(ScalarType::U32 | ScalarType::I32));
+                if !ok_pack(t0) || !ok_pack(t1) || t2 != Type::Vec(ScalarType::I32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`{name}` expects (vec<u32|i32>, vec<u32|i32>, vec<i32>), got ({t0}, {t1}, {t2})"),
+                    ));
+                }
+                Ok((make_call(vec![a0, a1, a2]), Type::Vec(ScalarType::I32)))
             }
             "mul_hi" => {
                 expect_n(2)?;

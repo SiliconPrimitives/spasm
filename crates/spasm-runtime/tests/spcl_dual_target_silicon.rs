@@ -1626,3 +1626,156 @@ fn spcl_svatomic_and_mask_prefix_dual_target_silicon() {
     }
     eprintln!("[spcl_svatomic_and_mask_prefix] PASS bit-exact on AVX-512 + AVX2 + gfx1150");
 }
+
+#[test]
+fn spcl_dot4_and_vpmovdb_dual_target_silicon() {
+    // Tests:
+    //  1) `dot4_u8_i8` with both direct reg-reg and folded memory-operand `vload(b)` (AVX-512 vpdpbusd,
+    //     AVX2 non-saturating split vpmaddubsw/vpmaddwd, RDNA v_dot4_i32_iu8 neg_lo:[0,1,0])
+    //     including worst-case 255 * 127 and 255 * -128 bytes!
+    //  2) `dot4_i8_i8` including worst-case -128 * -128 bytes!
+    //  3) 8-bit `vstore` (`vpmovdb` on AVX-512) round-tripped with `vload` of `i8`.
+    let src = r#"
+        kernel test_dot4(
+            a_u32: ptr<u32>,
+            b_u32: ptr<u32>,
+            out_u8i8: ptr<i32>,
+            out_i8i8: ptr<i32>,
+            out_i8: ptr<i8>,
+            n_words: u32,
+        ) {
+            let mut acc_u = splat(17 as i32);
+            let mut acc_s = splat(-23 as i32);
+            let mut i: u32 = 0;
+            while i + W <= n_words {
+                let va = vload(a_u32 + i);
+                // Direct memory-operand `vload(b_u32 + i)` inside dot4_u8_i8!
+                let du = dot4_u8_i8(va, vload(b_u32 + i), acc_u);
+                vstore(out_u8i8 + i, du);
+                acc_u = du;
+
+                let vb = vload(b_u32 + i);
+                let ds = dot4_i8_i8(va, vb, acc_s);
+                vstore(out_i8i8 + i, ds);
+                acc_s = ds;
+
+                // Test 8-bit vstore (`vpmovdb` on AVX-512): store low byte of each lane of va
+                let lo_i8 = (((va << splat(24)) as vec<i32>) >> splat(24 as i32)) as vec<i8>;
+                vstore(out_i8 + i, lo_i8);
+                i = i + W;
+            }
+        }
+    "#;
+
+    let (_ctx, cpu, gpu) = open_devices();
+    let cpu_arch = cpu.arch().unwrap();
+    let n_words = 64usize; // multiple of 32, 16, 8
+
+    // Craft extreme edge cases in first 8 words + pseudo-random rest
+    let mut a_bytes = vec![0u8; n_words * 4];
+    let mut b_bytes = vec![0i8; n_words * 4];
+    let edge_a: [u8; 32] = [
+        255, 255, 255, 255, 255, 255, 255, 255, 128, 128, 128, 128, 127, 127, 127, 127,
+        0, 1, 254, 255, 128, 127, 129, 0, 200, 150, 100, 50, 255, 0, 128, 1,
+    ];
+    let edge_b: [i8; 32] = [
+        127, 127, 127, 127, -128, -128, -128, -128, -128, -128, -128, -128, 127, -128, 127, -128,
+        127, -128, 1, -1, -128, 127, -1, 127, -100, 100, -50, 50, -127, 127, -128, 127,
+    ];
+    a_bytes[..32].copy_from_slice(&edge_a);
+    b_bytes[..32].copy_from_slice(&edge_b);
+    for i in 32..n_words * 4 {
+        a_bytes[i] = ((i * 73 + 19) & 0xff) as u8;
+        b_bytes[i] = (((i * 53 + 7) & 0xff) as u8) as i8;
+    }
+
+    let expected_for_w = |w: usize| -> (Vec<i32>, Vec<i32>, Vec<i8>) {
+        let mut exp_u = vec![0i32; n_words];
+        let mut exp_s = vec![0i32; n_words];
+        let mut exp_i8 = vec![0i8; n_words];
+        let mut acc_u = vec![17i32; w];
+        let mut acc_s = vec![-23i32; w];
+        for blk in (0..n_words).step_by(w) {
+            for lane in 0..w {
+                let idx = blk + lane;
+                let mut su = 0i32;
+                let mut ss = 0i32;
+                for k in 0..4 {
+                    let ua = a_bytes[idx * 4 + k] as i32;
+                    let sa = (a_bytes[idx * 4 + k] as i8) as i32;
+                    let sb = b_bytes[idx * 4 + k] as i32;
+                    su += ua * sb;
+                    ss += sa * sb;
+                }
+                acc_u[lane] += su;
+                acc_s[lane] += ss;
+                exp_u[idx] = acc_u[lane];
+                exp_s[idx] = acc_s[lane];
+                exp_i8[idx] = a_bytes[idx * 4] as i8;
+            }
+        }
+        (exp_u, exp_s, exp_i8)
+    };
+
+    let run = |dev: &Arc<Device>, arch: Arch| -> (Vec<i32>, Vec<i32>, Vec<i8>) {
+        let mut q = dev.create_queue().unwrap();
+        let bc = compile_to_bytecode(src, arch, &[]).unwrap();
+        let kern = dev.load_kernel(&bc).unwrap();
+        let ba = dev.alloc_buffer(n_words * 4).unwrap();
+        let bb = dev.alloc_buffer(n_words * 4).unwrap();
+        let bou = dev.alloc_buffer(n_words * 4).unwrap();
+        let bos = dev.alloc_buffer(n_words * 4).unwrap();
+        let boi8 = dev.alloc_buffer(n_words).unwrap();
+        ba.upload(0, &a_bytes).unwrap();
+        let b_raw: Vec<u8> = b_bytes.iter().map(|&x| x as u8).collect();
+        bb.upload(0, &b_raw).unwrap();
+        let mut ka = [0u8; 44];
+        ka[0..8].copy_from_slice(&ba.gpu_va().to_le_bytes());
+        ka[8..16].copy_from_slice(&bb.gpu_va().to_le_bytes());
+        ka[16..24].copy_from_slice(&bou.gpu_va().to_le_bytes());
+        ka[24..32].copy_from_slice(&bos.gpu_va().to_le_bytes());
+        ka[32..40].copy_from_slice(&boi8.gpu_va().to_le_bytes());
+        ka[40..44].copy_from_slice(&(n_words as u32).to_le_bytes());
+        q.dispatch_sync(&kern, [1, 1, 1], [wg_x_for_arch(arch), 1, 1], Some(&ka), 5000)
+            .unwrap();
+        let mut ru = vec![0u8; n_words * 4];
+        let mut rs = vec![0u8; n_words * 4];
+        let mut ri8 = vec![0u8; n_words];
+        bou.download(0, &mut ru).unwrap();
+        bos.download(0, &mut rs).unwrap();
+        boi8.download(0, &mut ri8).unwrap();
+        let out_u: Vec<i32> = ru.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        let out_s: Vec<i32> = rs.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        let out_i8: Vec<i8> = ri8.into_iter().map(|b| b as i8).collect();
+        (out_u, out_s, out_i8)
+    };
+
+    let cpu_w = match cpu_arch {
+        Arch::X86_64Avx512 => 16,
+        Arch::X86_64Avx2 => 8,
+        _ => 4,
+    };
+    let (eu, es, ei8) = expected_for_w(cpu_w);
+    let (gu, gs, gi8) = run(&cpu, cpu_arch);
+    assert_eq!(gu, eu, "{}: dot4_u8_i8 mismatch", cpu_arch.model());
+    assert_eq!(gs, es, "{}: dot4_i8_i8 mismatch", cpu_arch.model());
+    assert_eq!(gi8, ei8, "{}: vstore i8 mismatch", cpu_arch.model());
+
+    if cpu_arch.can_execute(Arch::X86_64Avx2) {
+        let (eu2, es2, ei82) = expected_for_w(8);
+        let (gu2, gs2, gi82) = run(&cpu, Arch::X86_64Avx2);
+        assert_eq!(gu2, eu2, "avx2: dot4_u8_i8 mismatch");
+        assert_eq!(gs2, es2, "avx2: dot4_i8_i8 mismatch");
+        assert_eq!(gi82, ei82, "avx2: vstore i8 mismatch");
+    }
+
+    if let Some(ref gpu_dev) = gpu {
+        let gpu_arch = gpu_dev.arch().unwrap();
+        let (eug, esg, ei8g) = expected_for_w(32);
+        let (gug, gsg, gi8g) = run(gpu_dev, gpu_arch);
+        assert_eq!(gug, eug, "{}: dot4_u8_i8 mismatch", gpu_arch.model());
+        assert_eq!(gsg, esg, "{}: dot4_i8_i8 mismatch", gpu_arch.model());
+        assert_eq!(gi8g, ei8g, "{}: vstore i8 mismatch", gpu_arch.model());
+    }
+    eprintln!("[spcl_dot4_and_vpmovdb] PASS bit-exact on AVX-512 VNNI + AVX2 + gfx1150");
+}

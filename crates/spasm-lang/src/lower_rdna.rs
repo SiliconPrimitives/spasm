@@ -2066,6 +2066,24 @@ impl<'a> RdnaIrLower<'a> {
                 }
             }
 
+            IrOp::Dot4U8I8 { a, b, acc } => {
+                let dst = res.unwrap();
+                let va = self.get_v32(a, 3);
+                let vb = self.get_v32(b, 4);
+                let vc = self.get_v32(acc, 5);
+                let d = self.dst_v32(dst);
+                self.line(format!(
+                    "v_dot4_i32_iu8 v{d}, v{va}, v{vb}, v{vc} neg_lo:[0,1,0]"
+                ));
+            }
+            IrOp::Dot4I8I8 { a, b, acc } => {
+                let dst = res.unwrap();
+                let va = self.get_v32(a, 3);
+                let vb = self.get_v32(b, 4);
+                let vc = self.get_v32(acc, 5);
+                let d = self.dst_v32(dst);
+                self.line(format!("v_dot4_i32_i8 v{d}, v{va}, v{vb}, v{vc}"));
+            }
             IrOp::Min { a, b } | IrOp::Max { a, b } => {
                 let is_max = matches!(inst.op, IrOp::Max { .. });
                 let dst = res.unwrap();
