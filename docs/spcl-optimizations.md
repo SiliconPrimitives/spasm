@@ -29,7 +29,7 @@ Tracks shared middle-end optimizations (`ir.rs`, `opt.rs`, `regalloc.rs`) and ta
 - **Portable 4-way 8-bit dot-accumulate (`dot4_u8_i8`, `dot4_i8_i8`):** Lowers to single-instruction AVX-512 VNNI `vpdpbusd` (with direct `[reg + disp]` memory-operand folding and in-place accumulator coalescing), exact non-saturating split `vpmaddubsw`/`vpmaddwd` on AVX2, and `v_dot4_i32_iu8`/`v_dot4_i32_i8` on RDNA.
 - **Portable 16-entry byte LUT (`lut16_b8`), cross-lane `vperm`, & hardware `svload_at` (`vpermd`):** Lowers `lut16_b8` to single-instruction `vpshufb` (64 bytes/insn on AVX-512, 32 bytes/insn on AVX2) and `v_readlane_b32`+`v_perm_b32`+`v_bfi_b32` on RDNA; lowers `vperm` to `vpermd` on AVX-512/AVX2 and `ds_bpermute_b32` on RDNA; lowers `svload_at` on `<=16`-entry shared LUTs to single-instruction `vpermd` on AVX-512 (`vpermd` / `2× vpermd + vblendvps` on AVX2), eliminating scalar gather loops.
 - **Arbitrary-mask register `wave_shuffle_xor`:** Covers all masks `1..15` on AVX-512 and `1..7` on AVX2 using 1–2 single-cycle register shuffles (`vshuff32x4`/`vperm2f128` + `vshufps`), eliminating the scalar stack fallback for non-power-of-2 masks.
-- **AVX-512 direct GPR broadcast, zero-idiom `dot4`, & scalar `f32` `Load`/`Splat` folds:** Emits single-instruction `vpbroadcastd zmm{k1}, r32` and `vmovups zmm{k1}, [reg + disp]` for `Select(mask, Splat/VLoad, ...)`; emits `vpxord` zero-idiom for `dot4` with `splat(0)` accumulators (freeing 1 ZMM); folds `Load -> Splat`, `Load -> ScalarF32Bin`, and `ScalarF32Bin -> Splat` (`vbroadcastss zmm, xmm0`) without stack round-trips; hoists `exp2`/`exp`/`tanh` polynomial constants into provably unused prologue vector registers; plus `0 - x -> -x` algebraic negation in `opt.rs`.
+- **AVX-512 direct GPR broadcast, zero-idiom `dot4`, scalar `f32` `Load`/`Splat` folds, & straight-line peephole (`peephole_x86_body`):** Emits single-instruction `vpbroadcastd zmm{k1}, r32` and `vmovups zmm{k1}, [reg + disp]` for `Select(mask, Splat/VLoad, ...)`; emits `vpxord` zero-idiom for `dot4` with `splat(0)` accumulators (freeing 1 ZMM); folds `Load -> Splat`, `Load -> ScalarF32Bin`, and `ScalarF32Bin -> Splat` (`vbroadcastss zmm, xmm0`) without stack round-trips; hoists `exp2`/`exp`/`tanh` polynomial constants into provably unused prologue vector registers; drops redundant self-moves and spill store->reload / reload->self-store pairs and forwards just-spilled 32-bit GPRs directly into AVX-512 `vpbroadcastd` (including across `kmovw`); plus `0 - x -> -x` algebraic negation in `opt.rs`.
 - **Full Phase 2 ISA coverage:** Integer vector reductions (`reduce_sum`/`min`/`max`), vector bit-shifts (`<<`/`>>`), `svload_at`/`svstore_at`, `mask_any`, 64-bit wide gather/scatter, 4-wide `vload4`/`vstore4`/`vgather4_masked`/`vscatter4_masked`, `wave_shuffle_xor`, `bitcast_u32`/`bitcast_f32`.
 
 ### RDNA 3.5 / RDNA 4 (`lower_rdna.rs`)
@@ -49,7 +49,7 @@ Tracks shared middle-end optimizations (`ir.rs`, `opt.rs`, `regalloc.rs`) and ta
 2. **RDNA SGPR-to-VGPR-lane spill fallback (`v_writelane_b32` / `v_readlane_b32`)**
    - If a future massive kernel still needs SGPR spills after adaptive kernarg unloading, spill cold SGPRs into 1-cycle VGPR lanes (32 slots per VGPR, zero memory traffic).
 3. **x86-64 online weight repacking (`Q4_K_8x8` / `Q5_K_8x8`)**
-   - Dense `Q5_K`/`Q4_K`/`IQ4_XS` `pp32` is now at `87.4%` (`16.49` vs `18.86 t/s`, `831 GFLOPS` on `Q4_K n=32`); the remaining ~12% gap vs `llama.cpp` CPU on dense `27B` `pp32` comes from `llama.cpp`'s load-time `Q4_K_8x8` weight repacking.
+   - Dense `Q4_K`/`Q5_K`/`IQ4_XS` `pp32` is now at `90.5%` (`17.07` vs `18.86 t/s`, the sole remaining gap across all 4 benchmarked models); the remaining ~9.5% gap vs `llama.cpp` CPU on dense `27B` `UD-Q4_K_XL` `pp32` comes from `llama.cpp`'s load-time `Q4_K_8x8` weight repacking.
 4. **RDNA scalar `f32` VALU chain keeping**
    - Keep multi-op scalar `f32` chains (e.g. `rsqrt(reduce_sum(x) * inv_n + eps) * scale`) in a single VGPR until the final consumer or `splat` to save `v_readfirstlane_b32` + `v_mov_b32` pairs.
 
@@ -69,7 +69,7 @@ Model: `Qwen3-0.6B-Q8_0` (`-fa 1 -p 128 -n 32`, 100% portable `.spcl` kernels, 2
 | `llama.cpp` CPU (`-ngl 0 -t 12`, hand-tuned VNNI) | 690–757 | 93.5–95.4 | Reference |
 
 #### Large-Model Portable `.spcl` CPU Sweep (`SPASM1` 12T vs Pure `llama.cpp` CPU 12T, `-fa 1 -p 32 -n 8`)
-With `lut16_b8` (`vpshufb`), `vperm` (`vpermd`) register-only `IQ4_XS`/`NVFP4` unpacks, 8-column tile-packed SoA `Q8_K` (`quantize_q8_k` + zero-`vpmulld` `BN=16` `mm_q8_k_vnni`) and tile-packed `Q8_1` (`quantize_q8_1` + `mm_q8_1_vnni`), `col_panel=64` L1 blocking, host-bucketed CPU expert-grouped `MUL_MAT_ID` (`mm_q8_k_mmi_grp` + `mm_q8_1_mmi_grp`) with `cnt==1` 4-row `B`-reuse and fused CPU `gate+up+SwiGLU` (`IS_SWIGLU=1`), covering **14 quantized formats** (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`, `NVFP4`, `IQ4_NL`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `MXFP4`):
+With `lut16_b8` (`vpshufb`), `vperm` (`vpermd`) register-only `IQ4_XS`/`NVFP4` unpacks, 8-column tile-packed SoA `Q8_K` (`quantize_q8_k` + K-superblock-outer `BM=4×BN=16` zero-`vpmulld` `mm_q8_k_vnni`), zero-ZMM-spill tile-packed `Q8_1` (`quantize_q8_1` + `mm_q8_1_vnni` with `IS_TILED=0` 2-row VNNI decode), `col_panel=64` L1 blocking, 2-row register-resident AVX-512 `gated_delta_net_128_f32.spcl`, dense CPU `gate+up+SwiGLU` decode fusion (`N < 8`), and host-bucketed CPU expert-grouped `MUL_MAT_ID` (`mm_q8_k_mmi_grp` + `mm_q8_1_mmi_grp`) with `cnt==1` 4-row `B`-reuse and fused MoE `gate+up+SwiGLU` (`IS_SWIGLU=1`), covering **14 quantized formats** (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`, `NVFP4`, `IQ4_NL`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `MXFP4`):
 
 - **Isolated `MUL_MAT(4096×14336)` (`SPASM1` `.spcl` vs pure `llama.cpp` CPU):**
   - **`n=8`:** `Q2_K` **762.4** (+68.4% vs 452.8), `Q6_K` **713.9** (+82.4% vs 391.4), `Q8_0` **693.3** (+4.4%), `Q4_K` **652.1** (+36.1% vs 479.2), `Q5_K` **608.8** (+34.2% vs 453.5), `Q3_K` **594.0** (+42.0% vs 418.3), `Q4_0` **545.8** (95.0% vs 574.7), `IQ4_NL` **505.8**, `Q5_0` **482.0** (+5.9% vs 455.0), `NVFP4` **480.2** (+47.0% vs 326.6), `Q4_1` **473.3** (+24.1% vs 381.4), `MXFP4` **468.8** (+11.0% vs 422.4), `Q5_1` **432.2** (+34.9% vs 320.4), `IQ4_XS` **427.5** (93.7% vs 456.0) GFLOPS
@@ -78,13 +78,15 @@ With `lut16_b8` (`vpshufb`), `vperm` (`vpermd`) register-only `IQ4_XS`/`NVFP4` u
 
 | Model (12T, `-fa 1`) | Active Size | Initial (`pp32` / `tg8`) | Final `SPASM1` (`pp32` / `tg8`) | Total Speedup | `llama.cpp` CPU (`pp32` / `tg8`) | % of CPU |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Inkling-2-Mini-UD-Q4_K_M` (`NVFP4`+`Q8_0` MoE) | 4.06 GB | 1.45 / 1.31 | **42.63 / 12.09** | **29.4× / 9.2×** | 34.66 / 12.46 | **123.0% / 97.0%** |
-| `Qwen4-35B-A3B-UD-Q4_K_M` (56B MoE + 30 GDN) | 3.19 GB | 14.60 / 8.78 | **68.43 / 16.22** | **4.7× / 1.85×** | 69.26 / 15.29 | **98.8% / 106.1%** |
-| `Qwen3.8-27B-UD-Q4_K_XL` (27B K/IQ4 + 48 GDN) | 16.6 GB | 0.43 / 0.39 | **16.49 / 4.11** | **38.3× / 10.5×** | 18.86 / 3.88 | **87.4% / 105.9%** |
-| `Swift-Qwen3.8-27B-Q8_0` (27B Q8_0 + 48 GDN) | 27.0 GB | 11.05 / 2.27 | **13.30 / 2.34** | **1.20× / 1.03×** | 13.70 / 2.53 | **97.1% / 92.5%** |
+| `Inkling-2-Mini-UD-Q4_K_M` (`NVFP4`+`Q8_0` MoE) | 4.06 GB | 1.45 / 1.31 | **45.17 / 12.27** | **31.2× / 9.4×** | 34.66 / 12.46 | **130.3% / 98.5%** |
+| `Qwen4-35B-A3B-UD-Q4_K_M` (56B MoE + 30 GDN) | 3.19 GB | 14.60 / 8.78 | **79.33 / 16.80** | **5.4× / 1.91×** | 69.26 / 15.29 | **114.5% / 109.9%** |
+| `Qwen3.8-27B-UD-Q4_K_XL` (27B K/IQ4 + 48 GDN) | 16.6 GB | 0.43 / 0.39 | **17.07 / 4.08** | **39.7× / 10.5×** | 18.86 / 3.88 | **90.5% / 105.2%** |
+| `Swift-Qwen3.8-27B-Q8_0` (27B Q8_0 + 48 GDN) | 27.0 GB | 11.05 / 2.27 | **15.72 / 2.55** | **1.42× / 1.12×** | 13.70 / 2.53 | **114.7% / 100.8%** |
+
+Geometric mean across all 4 models vs pure `llama.cpp` CPU: **`111.6%` on `pp32` (+11.6% faster)** and **`103.5%` on `tg8` (+3.5% faster)** — beating `llama.cpp` CPU on 6 of 8 cells with 100% portable `.spcl` kernels and zero weight repacking.
 
 ### RDNA 3.5 GPU Backend (`SPASM0`, AMD Radeon 890M `gfx1150`)
-All `2,038/2,038` kernel checks passing across `gfx1150`, `gfx1201`, `x86_64_avx512`, `x86_64_avx2`; `4,749/4,749` `SPASM1` and `2,244/2,244` `SPASM0` `MUL_MAT` + `MUL_MAT_ID` tests passing, plus 25/25 live `SPASM0` op suites passing (`FLASH_ATTN_EXT`, `RMS_NORM`, `NORM`, `L2_NORM`, `GROUP_NORM`, `SOFT_MAX`, `ROPE`, `ADD`, `SUB`, `MUL`, `DIV`, `EXP`, `CPY`, `SET_ROWS`, `GET_ROWS`, `TOP_K`, `ARGSORT`, `GATED_DELTA_NET`, `CONV_2D`, `IM2COL`, `SOLVE_TRI`, `SSM_SCAN`, `SSM_CONV`, `CONCAT`, `UPSCALE`):
+All `2,070/2,070` kernel checks passing across `gfx1150`, `gfx1201`, `x86_64_avx512`, `x86_64_avx2`; `4,749/4,749` `SPASM1` and `2,244/2,244` `SPASM0` `MUL_MAT` + `MUL_MAT_ID` tests passing, plus `98/98` `GATED_DELTA_NET` on both `SPASM1` and `SPASM0` and 25/25 live `SPASM0` op suites passing (`FLASH_ATTN_EXT`, `RMS_NORM`, `NORM`, `L2_NORM`, `GROUP_NORM`, `SOFT_MAX`, `ROPE`, `ADD`, `SUB`, `MUL`, `DIV`, `EXP`, `CPY`, `SET_ROWS`, `GET_ROWS`, `TOP_K`, `ARGSORT`, `GATED_DELTA_NET`, `CONV_2D`, `IM2COL`, `SOLVE_TRI`, `SSM_SCAN`, `SSM_CONV`, `CONCAT`, `UPSCALE`):
 
 - **`Qwen3-0.6B-Q8_0` (`-fa 1 -p 128 -n 32`):**
   - Pre-IR AST RDNA backend: `5328.22 ± 109.24 t/s` pp128 / `126.50 ± 0.36 t/s` tg32
