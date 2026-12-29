@@ -1,6 +1,10 @@
 //! Sysfs KFD topology and DRM display-connection discovery.
 
+use crate::kfd::{close, kfd_ioctl, open_rw_cloexec};
+use std::ffi::CString;
 use std::fs;
+use std::mem::size_of;
+use std::os::raw::c_ulong;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -128,6 +132,88 @@ fn get_prop(props: &[(String, u64)], key: &str) -> u64 {
         .unwrap_or(0)
 }
 
+// Linux DRM / AMDGPU UAPI (`<drm/amdgpu_drm.h>`):
+//   DRM_IOCTL_AMDGPU_INFO = DRM_IOW(DRM_COMMAND_BASE + DRM_AMDGPU_INFO, struct drm_amdgpu_info)
+//   DRM_IOCTL_BASE = 'd', DRM_COMMAND_BASE = 0x40, DRM_AMDGPU_INFO = 0x05 -> nr = 0x45.
+const DRM_IOCTL_AMDGPU_INFO: c_ulong =
+    (1 << 30) | ((size_of::<DrmAmdgpuInfo>() as c_ulong) << 16) | ((b'd' as c_ulong) << 8) | 0x45;
+const AMDGPU_INFO_DEV_INFO: u32 = 0x16;
+const AMDGPU_IDS_FLAGS_FUSION: u64 = 0x01;
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmAmdgpuInfo {
+    return_pointer: u64,
+    return_size: u32,
+    query: u32,
+    extra: [u32; 4],
+}
+const _: () = assert!(size_of::<DrmAmdgpuInfo>() == 32);
+
+/// Prefix of `struct drm_amdgpu_info_device` through `ids_flags` (byte offset 136).
+/// `AMDGPU_INFO_DEV_INFO` copies `min(return_size, sizeof(*dev_info))` bytes.
+#[repr(C)]
+#[derive(Default)]
+struct DrmAmdgpuInfoDevicePrefix {
+    device_id: u32,
+    chip_rev: u32,
+    external_rev: u32,
+    pci_rev: u32,
+    family: u32,
+    num_shader_engines: u32,
+    num_shader_arrays_per_engine: u32,
+    gpu_counter_freq: u32,
+    max_engine_clock: u64,
+    max_memory_clock: u64,
+    cu_active_number: u32,
+    cu_ao_mask: u32,
+    cu_bitmap: [[u32; 4]; 4],
+    enabled_rb_pipes_mask: u32,
+    num_rb_pipes: u32,
+    num_hw_gfx_contexts: u32,
+    pcie_gen: u32,
+    ids_flags: u64,
+}
+const _: () = assert!(size_of::<DrmAmdgpuInfoDevicePrefix>() == 144);
+const _: () = assert!(std::mem::offset_of!(DrmAmdgpuInfoDevicePrefix, ids_flags) == 136);
+
+/// Query the kernel's authoritative `AMDGPU_IDS_FLAGS_FUSION` (`AMD_IS_APU`) flag
+/// via `DRM_IOCTL_AMDGPU_INFO(AMDGPU_INFO_DEV_INFO)` on `/dev/dri/renderD<minor>`.
+fn drm_query_is_apu(render_minor: u32) -> Option<bool> {
+    let path = CString::new(format!("/dev/dri/renderD{render_minor}")).ok()?;
+    let fd = open_rw_cloexec(&path).ok()?;
+    let mut dev_info = DrmAmdgpuInfoDevicePrefix::default();
+    let mut info = DrmAmdgpuInfo {
+        return_pointer: (&mut dev_info as *mut DrmAmdgpuInfoDevicePrefix) as u64,
+        return_size: size_of::<DrmAmdgpuInfoDevicePrefix>() as u32,
+        query: AMDGPU_INFO_DEV_INFO,
+        extra: [0; 4],
+    };
+    let rc = kfd_ioctl(fd, DRM_IOCTL_AMDGPU_INFO, &mut info);
+    unsafe {
+        close(fd);
+    }
+    rc.ok().map(|()| (dev_info.ids_flags & AMDGPU_IDS_FLAGS_FUSION) != 0)
+}
+
+/// Sysfs-only fallback when `/dev/dri/renderD<minor>` cannot be opened or queried.
+fn is_apu_sysfs_fallback(
+    has_vram_vendor: bool,
+    has_uma_dir: bool,
+    drm_vram_total: u64,
+    kfd_vram_bytes: u64,
+) -> bool {
+    if has_vram_vendor {
+        false
+    } else if has_uma_dir || kfd_vram_bytes == 0 {
+        true
+    } else if drm_vram_total > 0 {
+        kfd_vram_bytes > drm_vram_total
+    } else {
+        false
+    }
+}
+
 /// Detect whether any DRM display connector attached to `renderD<minor>` is connected.
 fn render_node_has_connected_display(render_minor: u32) -> bool {
     let drm_dir = format!("/sys/class/drm/renderD{render_minor}/device/drm");
@@ -191,30 +277,46 @@ pub fn discover_gpus() -> Result<Vec<GpuNodeInfo>, std::io::Error> {
         let simd_per_cu = get_prop(&props, "simd_per_cu").max(1) as u32;
         let drm_render_minor = get_prop(&props, "drm_render_minor") as u32;
 
-        let local_mem_size = get_prop(&props, "local_mem_size");
-        let is_apu = local_mem_size == 0;
+        let (drm_vram_total, _, drm_gtt_total, _) = drm_mem_info(drm_render_minor);
+        let drm_dev_dir = format!("/sys/class/drm/renderD{drm_render_minor}/device");
 
-        // Read primary VRAM bank size (heap_type 1 or 2).
-        // On APUs (`local_mem_size == 0`), KFD's mem_banks often reflects `ttm.pages_limit`
-        // rather than real physical VRAM+GTT; prefer DRM `mem_info_vram_total + mem_info_gtt_total`.
-        let mut vram_bytes = 0u64;
-        if is_apu {
-            let (vram_total, _, gtt_total, _) = drm_mem_info(drm_render_minor);
-            if vram_total > 0 || gtt_total > 0 {
-                vram_bytes = vram_total.saturating_add(gtt_total);
-            }
-        }
-        if vram_bytes == 0 {
-            if let Ok(banks) = fs::read_dir(node_path.join("mem_banks")) {
-                for b in banks.flatten() {
-                    let bprops = parse_kv_file(&b.path().join("properties"));
-                    let heap = get_prop(&bprops, "heap_type");
-                    if heap == 1 || heap == 2 {
-                        vram_bytes += get_prop(&bprops, "size_in_bytes");
-                    }
+        let mut kfd_vram_bytes = 0u64;
+        if let Ok(banks) = fs::read_dir(node_path.join("mem_banks")) {
+            for b in banks.flatten() {
+                let bprops = parse_kv_file(&b.path().join("properties"));
+                let heap = get_prop(&bprops, "heap_type");
+                if heap == 1 || heap == 2 {
+                    kfd_vram_bytes += get_prop(&bprops, "size_in_bytes");
                 }
             }
         }
+
+        // Linux KFD reports `local_mem_size 0` for both APUs and discrete GPUs on modern kernels.
+        // Prefer the kernel's authoritative `AMDGPU_IDS_FLAGS_FUSION` (`AMD_IS_APU`) flag from
+        // `DRM_IOCTL_AMDGPU_INFO(AMDGPU_INFO_DEV_INFO)`, falling back to sysfs heuristics if the
+        // render node cannot be opened.
+        let is_apu = drm_query_is_apu(drm_render_minor).unwrap_or_else(|| {
+            let has_vram_vendor = fs::read_to_string(format!("{drm_dev_dir}/mem_info_vram_vendor"))
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_uma_dir = Path::new(&format!("{drm_dev_dir}/uma")).exists();
+            is_apu_sysfs_fallback(has_vram_vendor, has_uma_dir, drm_vram_total, kfd_vram_bytes)
+        });
+
+        // On APUs, prefer DRM `mem_info_vram_total + mem_info_gtt_total` over KFD's `ttm.pages_limit`.
+        // On discrete GPUs, prefer DRM `mem_info_vram_total` (matching KFD's physical VRAM bank).
+        let vram_bytes = if is_apu {
+            let combined = drm_vram_total.saturating_add(drm_gtt_total);
+            if combined > 0 {
+                combined
+            } else {
+                kfd_vram_bytes
+            }
+        } else if drm_vram_total > 0 {
+            drm_vram_total
+        } else {
+            kfd_vram_bytes
+        };
 
         let has_display = render_node_has_connected_display(drm_render_minor);
 
@@ -268,4 +370,33 @@ pub fn discover_gpus() -> Result<Vec<GpuNodeInfo>, std::io::Error> {
 
     gpus.sort_by_key(|g| g.drm_render_minor);
     Ok(gpus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amdgpu_info_ioctl_abi() {
+        assert_eq!(DRM_IOCTL_AMDGPU_INFO, 0x4020_6445);
+        assert_eq!(size_of::<DrmAmdgpuInfo>(), 32);
+        assert_eq!(size_of::<DrmAmdgpuInfoDevicePrefix>(), 144);
+        assert_eq!(std::mem::offset_of!(DrmAmdgpuInfoDevicePrefix, ids_flags), 136);
+    }
+
+    #[test]
+    fn sysfs_fallback_distinguishes_dgpu_and_apu() {
+        const GIB: u64 = 1 << 30;
+        // Discrete GPU with VRAM vendor file (e.g. gfx1201 32 GiB).
+        assert!(!is_apu_sysfs_fallback(true, false, 32 * GIB, 32 * GIB));
+        // Discrete GPU without VRAM vendor file, KFD bank matches DRM VRAM total.
+        assert!(!is_apu_sysfs_fallback(false, false, 32 * GIB, 32 * GIB));
+        // APU with large BIOS carveout (e.g. Strix Halo 96 GiB carveout >= 64 GiB TTM limit)
+        // where `uma/` sysfs directory is present.
+        assert!(is_apu_sysfs_fallback(false, true, 96 * GIB, 64 * GIB));
+        // APU with small BIOS carveout (512 MiB) and larger KFD TTM bank (48 GiB).
+        assert!(is_apu_sysfs_fallback(false, false, 512 << 20, 48 * GIB));
+        // APU with no KFD VRAM bank reported.
+        assert!(is_apu_sysfs_fallback(false, false, 512 << 20, 0));
+    }
 }
