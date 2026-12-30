@@ -300,9 +300,9 @@ impl Pm4Queue {
             ptr::write_bytes(ctrl_buf.host_ptr, 0, 4096);
         }
 
-        // Allocate kernarg ring in coherent GTT (not PCIe BAR0 VRAM) so CPU writes
-        // never sit buffered in the discrete GPU's HDP write-combining cache when
-        // the doorbell rings.
+        // Allocate dynamic kernarg ring in coherent/uncached GTT so CPU writes never sit
+        // in discrete GPU PCIe BAR0 HDP buffers and GFX12 GL2 never prefetches stale
+        // adjacent kernarg lines between dispatches.
         let kernarg_buf = dev.alloc_raw(PM4_KERNARG_RING_SIZE, gtt_flags, true, false)?;
 
         let eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
@@ -850,19 +850,33 @@ impl Pm4Queue {
         }
         let kernarg_buf = if !cap.kernarg_bytes.is_empty() {
             let alloc_size = align_up(cap.kernarg_bytes.len(), 4096);
+            // Immutable captured kernarg buffer: written once before any replay, so
+            // GPU-cached VRAM gives full GL2 hit rate (critical for tg128 replay speed);
+            // drain PCIe BAR0 WC/HDP buffers right after copying.
+            let kernarg_vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+                | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+                | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
             let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
                 | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-                | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
                 | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
-                | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
                 | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-            let buf = self.dev.alloc_raw(alloc_size, gtt_flags, true, false)?;
+            let buf = self
+                .dev
+                .alloc_raw(alloc_size, kernarg_vram_flags, true, false)
+                .or_else(|_| self.dev.alloc_raw(alloc_size, gtt_flags, true, false))?;
             unsafe {
                 ptr::copy_nonoverlapping(
                     cap.kernarg_bytes.as_ptr(),
                     buf.host_ptr,
                     cap.kernarg_bytes.len(),
                 );
+            }
+            fence(Ordering::SeqCst);
+            if !self.dev.info.is_apu {
+                unsafe {
+                    let _ = ptr::read_volatile(buf.host_ptr);
+                }
             }
             let base_va = buf.gpu_va();
             for &(dw_idx, off) in &cap.kernarg_patches {
