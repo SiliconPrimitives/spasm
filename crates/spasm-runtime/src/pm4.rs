@@ -9,13 +9,14 @@ use crate::{align_up, GpuBuffer, Kernel, RuntimeError};
 use std::os::raw::c_void;
 use std::ptr;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PM4_RING_SIZE: usize = 1024 * 1024; // 1 MiB PM4 ring (262,144 dwords)
 const PM4_RING_DWORDS: u64 = (PM4_RING_SIZE / 4) as u64;
 const PM4_MAX_CMDBUF_DWORDS: usize = (PM4_RING_DWORDS as usize) / 2 - 4096;
 const PM4_MAX_CMDBUF_KERNARG: usize = 2 * 1024 * 1024;
+const PM4_CMDBUF_KERNARG_ARENA_SIZE: usize = 8 * 1024 * 1024; // 8 MiB pooled VRAM arena for captured cmdbuf kernargs
 const PM4_KERNARG_RING_SIZE: usize = 4 * 1024 * 1024;
 const PM4_DOORBELL_MAP_SIZE: usize = 8192;
 const PM4_INTERNAL_SYNC_TIMEOUT_MS: u32 = 120_000;
@@ -229,12 +230,134 @@ impl Pm4Capture {
     }
 }
 
+struct CmdBufArenaState {
+    free: Vec<(usize, usize)>, // sorted, non-overlapping (offset, len)
+    cursor: usize,             // next-fit hint to spread reuse across arena
+}
+
+struct CmdBufKernargArena {
+    buf: GpuBuffer,
+    state: Mutex<CmdBufArenaState>,
+}
+
+unsafe impl Send for CmdBufKernargArena {}
+unsafe impl Sync for CmdBufKernargArena {}
+
+impl CmdBufKernargArena {
+    fn new(dev: &Arc<crate::Device>) -> Result<Arc<Self>, RuntimeError> {
+        let vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+            | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+            | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        let buf = dev
+            .alloc_raw(PM4_CMDBUF_KERNARG_ARENA_SIZE, vram_flags, true, false)
+            .or_else(|_| dev.alloc_raw(PM4_CMDBUF_KERNARG_ARENA_SIZE, gtt_flags, true, false))?;
+        let cap = buf.size();
+        Ok(Arc::new(Self {
+            buf,
+            state: Mutex::new(CmdBufArenaState {
+                free: vec![(0, cap)],
+                cursor: 0,
+            }),
+        }))
+    }
+
+    fn alloc(self: &Arc<Self>, size: usize) -> Option<CmdBufKernargSlice> {
+        let need = align_up(size, 256);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let n = st.free.len();
+        if n == 0 {
+            return None;
+        }
+        // Next-fit scan starting from the first free block at/after cursor, wrapping once.
+        let start = st
+            .free
+            .iter()
+            .position(|&(off, _)| off >= st.cursor)
+            .unwrap_or(0);
+        for step in 0..n {
+            let idx = (start + step) % n;
+            let (off, len) = st.free[idx];
+            if len >= need {
+                if len == need {
+                    st.free.remove(idx);
+                } else {
+                    st.free[idx] = (off + need, len - need);
+                }
+                st.cursor = off + need;
+                if st.cursor >= self.buf.size() {
+                    st.cursor = 0;
+                }
+                return Some(CmdBufKernargSlice {
+                    arena: Arc::clone(self),
+                    offset: off,
+                    len: need,
+                });
+            }
+        }
+        None
+    }
+
+    fn free(&self, offset: usize, len: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = st
+            .free
+            .binary_search_by_key(&offset, |&(o, _)| o)
+            .unwrap_or_else(|p| p);
+        st.free.insert(pos, (offset, len));
+        // Coalesce with next block
+        if pos + 1 < st.free.len() && st.free[pos].0 + st.free[pos].1 == st.free[pos + 1].0 {
+            st.free[pos].1 += st.free[pos + 1].1;
+            st.free.remove(pos + 1);
+        }
+        // Coalesce with previous block
+        if pos > 0 && st.free[pos - 1].0 + st.free[pos - 1].1 == st.free[pos].0 {
+            st.free[pos - 1].1 += st.free[pos].1;
+            st.free.remove(pos);
+        }
+    }
+}
+
+struct CmdBufKernargSlice {
+    arena: Arc<CmdBufKernargArena>,
+    offset: usize,
+    len: usize,
+}
+
+impl CmdBufKernargSlice {
+    #[inline]
+    fn host_ptr(&self) -> *mut u8 {
+        unsafe { self.arena.buf.host_ptr.add(self.offset) }
+    }
+
+    #[inline]
+    fn gpu_va(&self) -> u64 {
+        self.arena.buf.gpu_va() + self.offset as u64
+    }
+}
+
+impl Drop for CmdBufKernargSlice {
+    fn drop(&mut self) {
+        self.arena.free(self.offset, self.len);
+    }
+}
+
+#[allow(dead_code)]
+enum CmdBufKernargStorage {
+    Arena(CmdBufKernargSlice),
+    Standalone(GpuBuffer),
+}
+
 /// Immutable, self-contained PM4 command buffer + persistent GPU kernarg buffer for fast replay.
 pub struct Pm4CmdBuf {
     gpu_id: u32,
     dwords: Vec<u32>,
     dispatch_count: u32,
-    _kernarg_buf: Option<GpuBuffer>,
+    _kernarg_storage: Option<CmdBufKernargStorage>,
 }
 
 unsafe impl Send for Pm4CmdBuf {}
@@ -266,6 +389,8 @@ pub struct Pm4Queue {
     last_wg: [u16; 3],
     // Optional active PM4 tee-capture state
     capture: Option<Pm4Capture>,
+    // Lazily allocated pooled VRAM arena for captured Pm4CmdBuf kernargs (avoids per-capture KFD map/unmap ioctls)
+    cmdbuf_arena: Option<Arc<CmdBufKernargArena>>,
     // Hardware interrupt signal event for blocking waits after short spin
     sync_event_id: Option<u32>,
     sync_event_trigger: u32,
@@ -446,6 +571,7 @@ impl Pm4Queue {
             last_rsrc3: u32::MAX,
             last_wg: [0; 3],
             capture: None,
+            cmdbuf_arena: None,
             sync_event_id,
             sync_event_trigger,
             sync_event_slot_va,
@@ -848,43 +974,63 @@ impl Pm4Queue {
         if cap.aborted || cap.dispatch_count == 0 {
             return Ok(None);
         }
-        let kernarg_buf = if !cap.kernarg_bytes.is_empty() {
-            let alloc_size = align_up(cap.kernarg_bytes.len(), 4096);
+        let kernarg_storage = if !cap.kernarg_bytes.is_empty() {
             // Immutable captured kernarg buffer: written once before any replay, so
             // GPU-cached VRAM gives full GL2 hit rate (critical for tg128 replay speed);
-            // drain PCIe BAR0 WC/HDP buffers right after copying.
-            let kernarg_vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
-                | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
-                | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-                | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-            let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
-                | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-                | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
-                | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-            let buf = self
-                .dev
-                .alloc_raw(alloc_size, kernarg_vram_flags, true, false)
-                .or_else(|_| self.dev.alloc_raw(alloc_size, gtt_flags, true, false))?;
+            // suballocate from a per-queue VRAM arena to avoid per-capture KFD map/unmap
+            // ioctls (which quiesce GPU queues), and drain PCIe BAR0 WC/HDP buffers right
+            // after copying. Every Pm4CmdBuf starts with ACQUIRE_MEM(ACQ_GCR_FULL) which
+            // invalidates GL2 before reading reused arena addresses.
+            if self.cmdbuf_arena.is_none() {
+                if let Ok(arena) = CmdBufKernargArena::new(&self.dev) {
+                    self.cmdbuf_arena = Some(arena);
+                }
+            }
+            let (storage, dst_ptr, base_va) = if let Some(slice) = self
+                .cmdbuf_arena
+                .as_ref()
+                .and_then(|arena| arena.alloc(cap.kernarg_bytes.len()))
+            {
+                let p = slice.host_ptr();
+                let va = slice.gpu_va();
+                (CmdBufKernargStorage::Arena(slice), p, va)
+            } else {
+                let alloc_size = align_up(cap.kernarg_bytes.len(), 4096);
+                let kernarg_vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+                    | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+                let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+                let buf = self
+                    .dev
+                    .alloc_raw(alloc_size, kernarg_vram_flags, true, false)
+                    .or_else(|_| self.dev.alloc_raw(alloc_size, gtt_flags, true, false))?;
+                let p = buf.host_ptr;
+                let va = buf.gpu_va();
+                (CmdBufKernargStorage::Standalone(buf), p, va)
+            };
             unsafe {
                 ptr::copy_nonoverlapping(
                     cap.kernarg_bytes.as_ptr(),
-                    buf.host_ptr,
+                    dst_ptr,
                     cap.kernarg_bytes.len(),
                 );
             }
             fence(Ordering::SeqCst);
             if !self.dev.info.is_apu {
                 unsafe {
-                    let _ = ptr::read_volatile(buf.host_ptr);
+                    let _ = ptr::read_volatile(dst_ptr);
                 }
             }
-            let base_va = buf.gpu_va();
             for &(dw_idx, off) in &cap.kernarg_patches {
                 let va = base_va + off;
                 cap.dwords[dw_idx] = va as u32;
                 cap.dwords[dw_idx + 1] = (va >> 32) as u32;
             }
-            Some(buf)
+            Some(storage)
         } else {
             None
         };
@@ -892,7 +1038,7 @@ impl Pm4Queue {
             gpu_id: self.dev.info.gpu_id,
             dwords: cap.dwords,
             dispatch_count: cap.dispatch_count,
-            _kernarg_buf: kernarg_buf,
+            _kernarg_storage: kernarg_storage,
         }))
     }
 
