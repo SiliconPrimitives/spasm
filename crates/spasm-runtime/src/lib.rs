@@ -86,6 +86,7 @@ pub struct Context {
     kfd_version: (u32, u32),
     gpus: Vec<GpuNodeInfo>,
     va_next: AtomicU64,
+    pub(crate) signal_page: Mutex<Option<SignalPage>>,
 }
 
 impl Context {
@@ -125,6 +126,7 @@ impl Context {
             kfd_version,
             gpus,
             va_next: AtomicU64::new(0),
+            signal_page: Mutex::new(None),
         }))
     }
 
@@ -165,6 +167,36 @@ impl Context {
 impl Drop for Context {
     fn drop(&mut self) {
         if self.kfd_fd >= 0 {
+            if let Ok(mut guard) = self.signal_page.lock() {
+                if let Some(mut sp) = guard.take() {
+                    if !sp.mapped_gpus.is_empty() {
+                        let mut unmap_args = KfdIoctlUnmapMemoryFromGpuArgs {
+                            handle: sp.handle,
+                            device_ids_array_ptr: sp.mapped_gpus.as_mut_ptr() as u64,
+                            n_devices: sp.mapped_gpus.len() as u32,
+                            n_success: 0,
+                        };
+                        let _ = kfd_ioctl(
+                            self.kfd_fd,
+                            AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU,
+                            &mut unmap_args,
+                        );
+                    }
+                    let mut free_args = KfdIoctlFreeMemoryOfGpuArgs { handle: sp.handle };
+                    let _ = kfd_ioctl(
+                        self.kfd_fd,
+                        AMDKFD_IOC_FREE_MEMORY_OF_GPU,
+                        &mut free_args,
+                    );
+                    unsafe {
+                        if !sp.host_ptr.is_null() {
+                            munmap(sp.host_ptr as *mut c_void, sp.size);
+                        } else {
+                            munmap(sp.gpu_va as *mut c_void, sp.size);
+                        }
+                    }
+                }
+            }
             unsafe {
                 close(self.kfd_fd);
             }
@@ -293,6 +325,7 @@ pub(crate) struct SignalPage {
     pub(crate) host_ptr: *mut u8,
     pub(crate) size: usize,
     pub(crate) registered: bool,
+    pub(crate) mapped_gpus: Vec<u32>,
 }
 
 unsafe impl Send for SignalPage {}
@@ -303,7 +336,6 @@ pub struct Device {
     info: GpuNodeInfo,
     drm_fd: c_int,
     va_alloc: Mutex<VaAllocator>,
-    pub(crate) signal_page: Mutex<Option<SignalPage>>,
 }
 
 impl Device {
@@ -314,7 +346,6 @@ impl Device {
                 info,
                 drm_fd: -1,
                 va_alloc: Mutex::new(VaAllocator::new(0, 0)),
-                signal_page: Mutex::new(None),
             }));
         }
         let render_path = CString::new(format!("/dev/dri/renderD{}", info.drm_render_minor))
@@ -395,7 +426,6 @@ impl Device {
             info,
             drm_fd,
             va_alloc: Mutex::new(VaAllocator::new(ap.gpuvm_base, ap.gpuvm_limit)),
-            signal_page: Mutex::new(None),
         }))
     }
 
@@ -729,35 +759,6 @@ impl Drop for Device {
         if self.is_cpu() {
             return;
         }
-        if let Ok(mut guard) = self.signal_page.lock() {
-            if let Some(sp) = guard.take() {
-                let mut gpu_ids = [self.info.gpu_id];
-                let mut unmap_args = KfdIoctlUnmapMemoryFromGpuArgs {
-                    handle: sp.handle,
-                    device_ids_array_ptr: gpu_ids.as_mut_ptr() as u64,
-                    n_devices: 1,
-                    n_success: 0,
-                };
-                let _ = kfd_ioctl(
-                    self.ctx.kfd_fd,
-                    AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU,
-                    &mut unmap_args,
-                );
-                let mut free_args = KfdIoctlFreeMemoryOfGpuArgs { handle: sp.handle };
-                let _ = kfd_ioctl(
-                    self.ctx.kfd_fd,
-                    AMDKFD_IOC_FREE_MEMORY_OF_GPU,
-                    &mut free_args,
-                );
-                unsafe {
-                    if !sp.host_ptr.is_null() {
-                        munmap(sp.host_ptr as *mut c_void, sp.size);
-                    } else {
-                        munmap(sp.gpu_va as *mut c_void, sp.size);
-                    }
-                }
-            }
-        }
         unsafe {
             close(self.drm_fd);
         }
@@ -788,14 +789,16 @@ impl GpuBuffer {
 
     pub(crate) fn into_signal_page(self) -> SignalPage {
         let mut md = std::mem::ManuallyDrop::new(self);
+        let gpu_id = md.dev.info.gpu_id;
         let sp = SignalPage {
             handle: md.handle,
             gpu_va: md.gpu_va,
             host_ptr: md.host_ptr,
             size: md.reserve_size,
             registered: false,
+            mapped_gpus: vec![gpu_id],
         };
-        // Drop only the Arc<Device> reference; KFD handle + VA stay owned by Device::signal_page.
+        // Drop only the Arc<Device> reference; KFD handle + VA stay owned by Context::signal_page.
         unsafe {
             ptr::drop_in_place(&mut md.dev);
         }
@@ -819,7 +822,13 @@ impl GpuBuffer {
         unsafe {
             ptr::copy_nonoverlapping(src.as_ptr(), self.host_ptr.add(offset), src.len());
         }
-        fence(Ordering::Release);
+        fence(Ordering::SeqCst);
+        if !self.dev.is_cpu() && !self.dev.info.is_apu && !src.is_empty() {
+            // Drain PCIe BAR0 write-combining / HDP buffers on discrete GPUs.
+            unsafe {
+                let _ = ptr::read_volatile(self.host_ptr.add(offset));
+            }
+        }
         Ok(())
     }
 
@@ -853,7 +862,13 @@ impl GpuBuffer {
         unsafe {
             ptr::write_bytes(self.host_ptr.add(offset), value, len);
         }
-        fence(Ordering::Release);
+        fence(Ordering::SeqCst);
+        if !self.dev.is_cpu() && !self.dev.info.is_apu && len > 0 {
+            // Drain PCIe BAR0 write-combining / HDP buffers on discrete GPUs.
+            unsafe {
+                let _ = ptr::read_volatile(self.host_ptr.add(offset));
+            }
+        }
         Ok(())
     }
 }
@@ -1192,14 +1207,8 @@ impl AqlQueue {
             ptr::write_bytes(ctrl_buf.host_ptr, 0, 4096);
         }
 
-        // 2b. Persistent 4 MiB GPU-cached kernarg ring (in public VRAM when available so K$/L2 cache it).
-        let kernarg_vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
-            | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
-            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-        let kernarg_buf = dev
-            .alloc_raw(KERNARG_RING_SIZE, kernarg_vram_flags, true, false)
-            .or_else(|_| dev.alloc_raw(KERNARG_RING_SIZE, gtt_flags, true, false))?;
+        // 2b. Persistent 4 MiB coherent GTT kernarg ring (avoids discrete GPU PCIe BAR0 HDP buffering).
+        let kernarg_buf = dev.alloc_raw(KERNARG_RING_SIZE, gtt_flags, true, false)?;
 
         // 3. EOP (End-of-Pipe) buffer in VRAM (4 KiB), falling back to GTT on APUs if needed.
         let eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM

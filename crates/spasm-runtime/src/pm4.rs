@@ -300,13 +300,10 @@ impl Pm4Queue {
             ptr::write_bytes(ctrl_buf.host_ptr, 0, 4096);
         }
 
-        let kernarg_vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
-            | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
-            | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-            | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-        let kernarg_buf = dev
-            .alloc_raw(PM4_KERNARG_RING_SIZE, kernarg_vram_flags, true, false)
-            .or_else(|_| dev.alloc_raw(PM4_KERNARG_RING_SIZE, gtt_flags, true, false))?;
+        // Allocate kernarg ring in coherent GTT (not PCIe BAR0 VRAM) so CPU writes
+        // never sit buffered in the discrete GPU's HDP write-combining cache when
+        // the doorbell rings.
+        let kernarg_buf = dev.alloc_raw(PM4_KERNARG_RING_SIZE, gtt_flags, true, false)?;
 
         let eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
@@ -375,11 +372,12 @@ impl Pm4Queue {
         }
         let doorbell_ptr = unsafe { (db_map as *const u8).add(db_in_page) as *const AtomicU64 };
 
-        // KFD >= 1.1 requires a process-wide 32 KiB (KFD_SIGNAL_EVENT_LIMIT * 8)
+        // KFD >= 1.1 requires a single process-wide 32 KiB (KFD_SIGNAL_EVENT_LIMIT * 8)
         // GTT signal page BO handle passed in `event_page_offset` on the first
-        // signal event creation; subsequent creations reuse the same signal page.
+        // signal event creation; subsequent creations (including on other GPUs) reuse
+        // the same signal page after mapping it into that GPU's VM.
         let (sync_event_id, sync_event_trigger, sync_event_slot_va) = {
-            let mut sp_guard = dev.signal_page.lock().unwrap();
+            let mut sp_guard = dev.ctx.signal_page.lock().unwrap();
             if sp_guard.is_none() {
                 if let Ok(ev_buf) = dev.alloc_raw(4096 * 8, gtt_flags, true, false) {
                     unsafe {
@@ -390,17 +388,37 @@ impl Pm4Queue {
                 }
             }
             if let Some(sp) = sp_guard.as_mut() {
-                let mut ev_args = KfdIoctlCreateEventArgs {
-                    event_page_offset: if sp.registered { 0 } else { sp.handle },
-                    event_type: KFD_IOC_EVENT_SIGNAL,
-                    auto_reset: 1,
-                    node_id: dev.info.gpu_id,
-                    ..Default::default()
-                };
-                if kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_CREATE_EVENT, &mut ev_args).is_ok() {
-                    sp.registered = true;
-                    let slot_va = sp.gpu_va + (ev_args.event_slot_index as u64) * 8;
-                    (Some(ev_args.event_id), ev_args.event_trigger_data, slot_va)
+                let mut mapped = sp.mapped_gpus.contains(&dev.info.gpu_id);
+                if !mapped {
+                    let mut gpu_ids = [dev.info.gpu_id];
+                    let mut map_args = KfdIoctlMapMemoryToGpuArgs {
+                        handle: sp.handle,
+                        device_ids_array_ptr: gpu_ids.as_mut_ptr() as u64,
+                        n_devices: 1,
+                        n_success: 0,
+                    };
+                    if kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mut map_args)
+                        .is_ok()
+                    {
+                        sp.mapped_gpus.push(dev.info.gpu_id);
+                        mapped = true;
+                    }
+                }
+                if mapped {
+                    let mut ev_args = KfdIoctlCreateEventArgs {
+                        event_page_offset: if sp.registered { 0 } else { sp.handle },
+                        event_type: KFD_IOC_EVENT_SIGNAL,
+                        auto_reset: 1,
+                        node_id: dev.info.gpu_id,
+                        ..Default::default()
+                    };
+                    if kfd_ioctl(dev.ctx.kfd_fd, AMDKFD_IOC_CREATE_EVENT, &mut ev_args).is_ok() {
+                        sp.registered = true;
+                        let slot_va = sp.gpu_va + (ev_args.event_slot_index as u64) * 8;
+                        (Some(ev_args.event_id), ev_args.event_trigger_data, slot_va)
+                    } else {
+                        (None, 0, 0)
+                    }
                 } else {
                     (None, 0, 0)
                 }
@@ -596,6 +614,9 @@ impl Pm4Queue {
         let fence_va = self.ctrl_buf.gpu_va() + 128;
         self.emit_release_mem(fence_va, seq, true, None);
         if self.sync_event_id.is_some() && self.sync_event_slot_va != 0 {
+            // Ensure fence_va == seq is globally visible before raising the KFD signal
+            // interrupt so the CPU wakeup cannot race ahead of fence_atomic >= seq.
+            self.emit_wait_reg_mem_ge(fence_va, seq as u32);
             self.emit_release_mem(
                 self.sync_event_slot_va,
                 1,
@@ -656,7 +677,7 @@ impl Pm4Queue {
                 let rem_ms = deadline
                     .saturating_duration_since(now)
                     .as_millis()
-                    .clamp(1, 1000) as u32;
+                    .clamp(1, 50) as u32;
                 let mut ev_data = KfdEventData {
                     last_event_age: self.sync_event_age,
                     event_id: ev_id,
@@ -829,20 +850,13 @@ impl Pm4Queue {
         }
         let kernarg_buf = if !cap.kernarg_bytes.is_empty() {
             let alloc_size = align_up(cap.kernarg_bytes.len(), 4096);
-            let kernarg_vram_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
-                | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
-                | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-                | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
             let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
                 | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
                 | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
                 | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
                 | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
                 | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-            let buf = self
-                .dev
-                .alloc_raw(alloc_size, kernarg_vram_flags, true, false)
-                .or_else(|_| self.dev.alloc_raw(alloc_size, gtt_flags, true, false))?;
+            let buf = self.dev.alloc_raw(alloc_size, gtt_flags, true, false)?;
             unsafe {
                 ptr::copy_nonoverlapping(
                     cap.kernarg_bytes.as_ptr(),
