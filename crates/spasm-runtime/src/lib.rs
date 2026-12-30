@@ -86,6 +86,7 @@ pub struct Context {
     kfd_version: (u32, u32),
     gpus: Vec<GpuNodeInfo>,
     va_next: AtomicU64,
+    pub(crate) opened_gpus: Mutex<Vec<u32>>,
     pub(crate) signal_page: Mutex<Option<SignalPage>>,
 }
 
@@ -126,6 +127,7 @@ impl Context {
             kfd_version,
             gpus,
             va_next: AtomicU64::new(0),
+            opened_gpus: Mutex::new(Vec::new()),
             signal_page: Mutex::new(None),
         }))
     }
@@ -421,6 +423,12 @@ impl Device {
             return Err(RuntimeError::Os("AMDKFD_IOC_SET_MEMORY_POLICY", e));
         }
 
+        if let Ok(mut opened) = ctx.opened_gpus.lock() {
+            if !opened.contains(&info.gpu_id) {
+                opened.push(info.gpu_id);
+            }
+        }
+
         Ok(Arc::new(Self {
             ctx,
             info,
@@ -467,6 +475,8 @@ impl Device {
             host_ptr: ptr as *mut u8,
             size: alloc_size,
             reserve_size: alloc_size,
+            is_gtt: false,
+            mapped_gpus: Mutex::new(Vec::new()),
         })
     }
 
@@ -515,9 +525,12 @@ impl Device {
             ),
             MemKind::HostCached => (gtt_cached_flags, true, false),
         };
-        match self.alloc_raw(size, flags, cpu_map, false) {
+        let share_all = kind == MemKind::HostCoherent;
+        match self.alloc_raw_ex(size, flags, cpu_map, false, share_all) {
             Ok(buf) => Ok(buf),
-            Err(_) if apu_gtt_fallback => self.alloc_raw(size, gtt_cached_flags, cpu_map, false),
+            Err(_) if apu_gtt_fallback => {
+                self.alloc_raw_ex(size, gtt_cached_flags, cpu_map, false, false)
+            }
             Err(e) => Err(e),
         }
     }
@@ -528,6 +541,17 @@ impl Device {
         flags: u32,
         cpu_map: bool,
         double_map: bool,
+    ) -> Result<GpuBuffer, RuntimeError> {
+        self.alloc_raw_ex(size, flags, cpu_map, double_map, false)
+    }
+
+    pub(crate) fn alloc_raw_ex(
+        self: &Arc<Self>,
+        size: usize,
+        flags: u32,
+        cpu_map: bool,
+        double_map: bool,
+        share_all_gpus: bool,
     ) -> Result<GpuBuffer, RuntimeError> {
         let alloc_size = align_up(size, 4096);
         let reserve_size = if double_map {
@@ -570,26 +594,60 @@ impl Device {
             return Err(RuntimeError::Os("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU", e));
         }
 
-        let mut gpu_ids = [self.info.gpu_id];
+        let is_gtt = (flags & KFD_IOC_ALLOC_MEM_FLAGS_GTT) != 0;
+        let mut gpu_ids = vec![self.info.gpu_id];
+        if share_all_gpus && is_gtt {
+            if let Ok(opened) = self.ctx.opened_gpus.lock() {
+                for &gid in opened.iter() {
+                    if !gpu_ids.contains(&gid) {
+                        gpu_ids.push(gid);
+                    }
+                }
+            }
+        }
         let mut map_args = KfdIoctlMapMemoryToGpuArgs {
             handle: args.handle,
             device_ids_array_ptr: gpu_ids.as_mut_ptr() as u64,
-            n_devices: 1,
+            n_devices: gpu_ids.len() as u32,
             n_success: 0,
         };
         if let Err(e) = kfd_ioctl(self.ctx.kfd_fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mut map_args) {
-            let mut free_args = KfdIoctlFreeMemoryOfGpuArgs {
-                handle: args.handle,
-            };
-            let _ = kfd_ioctl(
-                self.ctx.kfd_fd,
-                AMDKFD_IOC_FREE_MEMORY_OF_GPU,
-                &mut free_args,
-            );
-            unsafe {
-                munmap(va as *mut c_void, reserve_size);
+            if gpu_ids.len() > 1 {
+                // Fall back to mapping only the owning GPU if multi-GPU map failed.
+                gpu_ids.truncate(1);
+                map_args.device_ids_array_ptr = gpu_ids.as_mut_ptr() as u64;
+                map_args.n_devices = 1;
+                map_args.n_success = 0;
+                if let Err(e2) =
+                    kfd_ioctl(self.ctx.kfd_fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mut map_args)
+                {
+                    let mut free_args = KfdIoctlFreeMemoryOfGpuArgs {
+                        handle: args.handle,
+                    };
+                    let _ = kfd_ioctl(
+                        self.ctx.kfd_fd,
+                        AMDKFD_IOC_FREE_MEMORY_OF_GPU,
+                        &mut free_args,
+                    );
+                    unsafe {
+                        munmap(va as *mut c_void, reserve_size);
+                    }
+                    return Err(RuntimeError::Os("AMDKFD_IOC_MAP_MEMORY_TO_GPU", e2));
+                }
+            } else {
+                let mut free_args = KfdIoctlFreeMemoryOfGpuArgs {
+                    handle: args.handle,
+                };
+                let _ = kfd_ioctl(
+                    self.ctx.kfd_fd,
+                    AMDKFD_IOC_FREE_MEMORY_OF_GPU,
+                    &mut free_args,
+                );
+                unsafe {
+                    munmap(va as *mut c_void, reserve_size);
+                }
+                return Err(RuntimeError::Os("AMDKFD_IOC_MAP_MEMORY_TO_GPU", e));
             }
-            return Err(RuntimeError::Os("AMDKFD_IOC_MAP_MEMORY_TO_GPU", e));
         }
 
         let mut host_ptr = ptr::null_mut();
@@ -609,7 +667,7 @@ impl Device {
                 let mut unmap_args = KfdIoctlUnmapMemoryFromGpuArgs {
                     handle: args.handle,
                     device_ids_array_ptr: gpu_ids.as_mut_ptr() as u64,
-                    n_devices: 1,
+                    n_devices: gpu_ids.len() as u32,
                     n_success: 0,
                 };
                 let _ = kfd_ioctl(
@@ -678,6 +736,8 @@ impl Device {
             host_ptr,
             size: alloc_size,
             reserve_size,
+            is_gtt,
+            mapped_gpus: Mutex::new(gpu_ids),
         })
     }
 
@@ -773,6 +833,8 @@ pub struct GpuBuffer {
     host_ptr: *mut u8,
     size: usize,
     reserve_size: usize,
+    is_gtt: bool,
+    mapped_gpus: Mutex<Vec<u32>>,
 }
 
 unsafe impl Send for GpuBuffer {}
@@ -787,16 +849,49 @@ impl GpuBuffer {
         self.host_ptr
     }
 
+    pub(crate) fn ensure_mapped_on(&self, gpu_id: u32) -> bool {
+        if self.dev.is_cpu() || !self.is_gtt {
+            return self.dev.info.gpu_id == gpu_id;
+        }
+        let Ok(mut guard) = self.mapped_gpus.lock() else {
+            return false;
+        };
+        if guard.contains(&gpu_id) {
+            return true;
+        }
+        let mut ids = [gpu_id];
+        let mut map_args = KfdIoctlMapMemoryToGpuArgs {
+            handle: self.handle,
+            device_ids_array_ptr: ids.as_mut_ptr() as u64,
+            n_devices: 1,
+            n_success: 0,
+        };
+        if kfd_ioctl(
+            self.dev.ctx.kfd_fd,
+            AMDKFD_IOC_MAP_MEMORY_TO_GPU,
+            &mut map_args,
+        )
+        .is_ok()
+        {
+            guard.push(gpu_id);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn into_signal_page(self) -> SignalPage {
         let mut md = std::mem::ManuallyDrop::new(self);
-        let gpu_id = md.dev.info.gpu_id;
+        let mapped_gpus = unsafe { ptr::read(&md.mapped_gpus) }
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
         let sp = SignalPage {
             handle: md.handle,
             gpu_va: md.gpu_va,
             host_ptr: md.host_ptr,
             size: md.reserve_size,
             registered: false,
-            mapped_gpus: vec![gpu_id],
+            mapped_gpus,
         };
         // Drop only the Arc<Device> reference; KFD handle + VA stay owned by Context::signal_page.
         unsafe {
@@ -881,18 +976,24 @@ impl Drop for GpuBuffer {
             }
             return;
         }
-        let mut gpu_ids = [self.dev.info.gpu_id];
-        let mut unmap = KfdIoctlUnmapMemoryFromGpuArgs {
-            handle: self.handle,
-            device_ids_array_ptr: gpu_ids.as_mut_ptr() as u64,
-            n_devices: 1,
-            n_success: 0,
-        };
-        let _ = kfd_ioctl(
-            self.dev.ctx.kfd_fd,
-            AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU,
-            &mut unmap,
-        );
+        let mut gpu_ids = self
+            .mapped_gpus
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| vec![self.dev.info.gpu_id]);
+        if !gpu_ids.is_empty() {
+            let mut unmap = KfdIoctlUnmapMemoryFromGpuArgs {
+                handle: self.handle,
+                device_ids_array_ptr: gpu_ids.as_mut_ptr() as u64,
+                n_devices: gpu_ids.len() as u32,
+                n_success: 0,
+            };
+            let _ = kfd_ioctl(
+                self.dev.ctx.kfd_fd,
+                AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU,
+                &mut unmap,
+            );
+        }
         let mut free_args = KfdIoctlFreeMemoryOfGpuArgs {
             handle: self.handle,
         };
@@ -1621,7 +1722,7 @@ impl AqlQueue {
 
 /// Coherent GTT GPU timeline event for zero-CPU-stall PM4 / SDMA synchronization.
 pub struct Event {
-    dev: Arc<Device>,
+    _dev: Arc<Device>,
     buf: GpuBuffer,
     target_seq: AtomicU32,
 }
@@ -1639,21 +1740,21 @@ impl Event {
                 | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
                 | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
                 | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
-            dev.alloc_raw(4096, gtt_flags, true, false)?
+            dev.alloc_raw_ex(4096, gtt_flags, true, false, true)?
         };
         unsafe {
             ptr::write_bytes(buf.host_ptr, 0, 4096);
         }
         Ok(Self {
-            dev,
+            _dev: dev,
             buf,
             target_seq: AtomicU32::new(0),
         })
     }
 
     #[inline]
-    pub(crate) fn gpu_id(&self) -> u32 {
-        self.dev.info.gpu_id
+    pub(crate) fn ensure_mapped_on(&self, gpu_id: u32) -> bool {
+        self.buf.ensure_mapped_on(gpu_id)
     }
 
     #[inline]
@@ -1977,7 +2078,7 @@ impl SdmaQueue {
         if let Some(ev) = wait_ev {
             let target = ev.target();
             if target > 0 && !ev.is_complete() {
-                if ev.gpu_id() == self.dev.info.gpu_id {
+                if ev.ensure_mapped_on(self.dev.info.gpu_id) {
                     if self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 64 {
                         self.flush_and_sync_internal(120_000)?;
                     }
@@ -2019,7 +2120,7 @@ impl SdmaQueue {
 
         if let Some(ev) = signal_ev {
             let ev_seq = ev.next_target()?;
-            if ev.gpu_id() == self.dev.info.gpu_id {
+            if ev.ensure_mapped_on(self.dev.info.gpu_id) {
                 self.emit_fence_packet(ev.gpu_va(), ev_seq);
             } else {
                 self.ring_doorbell();
@@ -2044,7 +2145,7 @@ impl SdmaQueue {
         if target == 0 || ev.is_complete() {
             return Ok(());
         }
-        if ev.gpu_id() == self.dev.info.gpu_id {
+        if ev.ensure_mapped_on(self.dev.info.gpu_id) {
             if self.wptr_dwords - self.last_synced_wptr >= SDMA_RING_DWORDS - 64 {
                 self.flush_and_sync_internal(120_000)?;
             }
@@ -2070,7 +2171,7 @@ impl SdmaQueue {
         self.emit_fence_packet(fence_va, seq);
 
         let ev_seq = ev.next_target()?;
-        if ev.gpu_id() == self.dev.info.gpu_id {
+        if ev.ensure_mapped_on(self.dev.info.gpu_id) {
             self.emit_fence_packet(ev.gpu_va(), ev_seq);
             self.ring_doorbell();
             Ok(())

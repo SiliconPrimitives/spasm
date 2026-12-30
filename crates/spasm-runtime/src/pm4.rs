@@ -678,7 +678,7 @@ impl Pm4Queue {
             self.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
         }
         let seq = ev.next_target()?;
-        if ev.gpu_id() == self.dev.info.gpu_id {
+        if ev.ensure_mapped_on(self.dev.info.gpu_id) {
             self.emit_release_mem(ev.gpu_va(), seq as u64, true, None);
             self.in_flight += 1;
             self.unflushed_dispatches += 1;
@@ -703,7 +703,7 @@ impl Pm4Queue {
         if ev.is_complete() {
             return Ok(());
         }
-        if ev.gpu_id() == self.dev.info.gpu_id {
+        if ev.ensure_mapped_on(self.dev.info.gpu_id) {
             if self.wptr_dwords - self.last_synced_wptr >= PM4_RING_DWORDS - 4096 {
                 self.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
             }
