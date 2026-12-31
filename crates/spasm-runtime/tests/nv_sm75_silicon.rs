@@ -780,3 +780,516 @@ fn nv_sm75_spcl_masks_gather_i64_and_inline_asm() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires NVIDIA Turing (sm_75) GPU with /dev/nvidiactl"]
+fn nv_sm75_fp16x2_and_bit_ops() {
+    let (_ctx, dev) = open_nvidia_sm75();
+    let mut comp_q = dev.create_queue_kind(QueueKind::Compute).unwrap();
+
+    // Verify all new FP16x2 (HADD2/HMUL2/HFMA2/HSET2/HSETP2 + swizzles/SAT)
+    // and integer/bit ops (LEA/LEA.HI.X/BMSK/SGXT/FLO/BREV/IABS) on real TU116M silicon.
+    let src = r#"
+.arch sm75
+.kernarg 16
+    MOV R20, c[0][0x00]         ; out_u32 lo
+    MOV R21, c[0][0x04]         ; out_u32 hi
+    S2R R0, SR_TID.X
+    ISETP.NE.U32.AND P6, PT, R0, RZ, PT
+    @P6 EXIT
+
+    ; --- Packed FP16x2 ---
+    ; a = (1.5, -2.0) = (0x3e00, 0xc000) -> 0xc0003e00
+    ; b = (0.5,  3.0) = (0x3800, 0x4200) -> 0x42003800
+    ; c = (0.25, 4.0) = (0x3400, 0x4400) -> 0x44003400
+    ; d = (2.0,  0.5) = (0x4000, 0x3800) -> 0x38004000
+    ; e = (0.75,-1.0) = (0x3a00, 0xbc00) -> 0xbc003a00
+    MOV R1, 0xc0003e00
+    MOV R2, 0x42003800
+    MOV R3, 0x44003400
+    MOV R4, 0x38004000
+    MOV R5, 0xbc003a00
+
+    ; [0] HADD2: (1.5+0.5, -2.0+3.0) = (2.0, 1.0) = 0x3c004000
+    HADD2 R6, R1, R2
+    STG.E.SYS [R20.64 + 0x00], R6
+
+    ; [1] HADD2 with swizzles: a.H0_H0 + b.H1_H1 = (1.5+3.0, 1.5+3.0) = (4.5, 4.5) = 0x44804480
+    HADD2 R7, R1.H0_H0, R2.H1_H1
+    STG.E.SYS [R20.64 + 0x04], R7
+
+    ; [2] HMUL2.SAT: clamp((2.0*0.75, 0.5*-1.0), 0..1) = (1.0, 0.0) = 0x00003c00
+    HMUL2.SAT R8, R4, R5
+    STG.E.SYS [R20.64 + 0x08], R8
+
+    ; [3] HFMA2: (1.5*2.0+0.25, -2.0*0.5+4.0) = (3.25, 3.0) = 0x42004280
+    HFMA2 R9, R1, R4, R3
+    STG.E.SYS [R20.64 + 0x0c], R9
+
+    ; [4] HFMA2 swizzle + neg: a.H0_H0 * d.H1_H1 - c = (1.5*0.5-0.25, 1.5*0.5-4.0) = (0.5, -3.25) = 0xc2803800
+    HFMA2 R10, R1.H0_H0, R4.H1_H1, -R3
+    STG.E.SYS [R20.64 + 0x10], R10
+
+    ; [5] HSET2.GT.AND.BF: (1.5>0.5, -2.0>3.0) -> f16 (1.0, 0.0) = 0x00003c00
+    HSET2.GT.AND.BF R11, R1, R2
+    STG.E.SYS [R20.64 + 0x14], R11
+
+    ; [6] HSET2.LT.AND (int mask): (1.5<0.5, -2.0<3.0) -> (0x0000, 0xffff) = 0xffff0000
+    HSET2.LT.AND R12, R1, R2
+    STG.E.SYS [R20.64 + 0x18], R12
+
+    ; [7] HSETP2.GT.AND: P0 = (1.5>0.5)=1, P1 = (-2.0>3.0)=0 -> pack (P0 | P1<<1) = 1
+    HSETP2.GT.AND P0, P1, R1, R2, PT
+    MOV R13, 1
+    MOV R14, 2
+    SEL R15, R13, RZ, P0
+    SEL R16, R14, RZ, P1
+    IADD3 R15, R15, R16, RZ
+    STG.E.SYS [R20.64 + 0x1c], R15
+
+    ; --- Integer bit & address ops ---
+    ; [8] LEA: (0x123 << 3) + 0x45 = 0x95d
+    MOV R1, 0x123
+    MOV R2, 0x45
+    LEA R6, R1, R2, 3
+    STG.E.SYS [R20.64 + 0x20], R6
+
+    ; [9..10] 64-bit LEA + LEA.HI.X: (0x00000001_c0000001 << 2) + 0x00000002_10000003
+    ;   lo = (0xc0000001 << 2) + 0x10000003 = 0x00000004 + 0x10000003 = 0x10000007 (carry_out=0)
+    ;   Wait: use 0xc0000001<<2 = 0x00000004 + 0xfffffffd = 0x00000001 (carry=1!)
+    ;   hi = ((0x00000001_c0000001 >> 30) = 7) + 0x00000002 + carry(1) = 0x0000000a
+    MOV R1, 0xc0000001
+    MOV R2, 0x00000001
+    MOV R3, 0xfffffffd
+    MOV R4, 0x00000002
+    LEA R7, P2, R1, R3, 2
+    LEA.HI.X R8, R1, R4, R2, 2, P2
+    STG.E.SYS [R20.64 + 0x24], R7
+    STG.E.SYS [R20.64 + 0x28], R8
+
+    ; [11] BMSK: pos=4, width=8 -> 0x00000ff0
+    MOV R1, 4
+    BMSK R9, R1, 8
+    STG.E.SYS [R20.64 + 0x2c], R9
+
+    ; [12] SGXT.S32: sign-extend 8-bit 0x85 -> 0xffffff85
+    MOV R1, 0x85
+    SGXT.S32 R10, R1, 8
+    STG.E.SYS [R20.64 + 0x30], R10
+
+    ; [13] SGXT.U32: zero-extend 12-bit 0x12345 -> 0x345
+    MOV R1, 0x12345
+    SGXT.U32 R11, R1, 12
+    STG.E.SYS [R20.64 + 0x34], R11
+
+    ; [14] FLO.U32: highest set bit of 0x00100000 -> 20
+    MOV R1, 0x00100000
+    FLO.U32 R12, R1
+    STG.E.SYS [R20.64 + 0x38], R12
+
+    ; [15] FLO.U32.SH: leading zero count of 0x00100000 -> 11
+    FLO.U32.SH R13, R1
+    STG.E.SYS [R20.64 + 0x3c], R13
+
+    ; [16] BREV: bit-reverse 0x80000003 -> 0xc0000001
+    MOV R1, 0x80000003
+    BREV R14, R1
+    STG.E.SYS [R20.64 + 0x40], R14
+
+    ; [17] IABS: abs(-12345) -> 12345
+    MOV R1, 0xffffcfc7
+    IABS R15, R1
+    STG.E.SYS [R20.64 + 0x44], R15
+
+    EXIT
+"#;
+    let bc = assemble(src, Some(Arch::NvTuringSm75)).unwrap();
+    let kern = dev.load_kernel(&bc).unwrap();
+    let out = dev.alloc_buffer_ex(20 * 4, MemKind::HostCoherent).unwrap();
+    out.memset(0, 0, 20 * 4).unwrap();
+    let mut args = [0u8; 16];
+    args[0..8].copy_from_slice(&out.gpu_va().to_le_bytes());
+
+    comp_q
+        .dispatch_sync(&kern, [1, 1, 1], [32, 1, 1], Some(&args), 5_000)
+        .unwrap();
+
+    let got: Vec<u32> = download_vec(&out, 18);
+    assert_eq!(got[0], 0x3c00_4000, "HADD2");
+    assert_eq!(got[1], 0x4480_4480, "HADD2 swizzle");
+    assert_eq!(got[2], 0x0000_3c00, "HMUL2.SAT");
+    assert_eq!(got[3], 0x4200_4280, "HFMA2");
+    assert_eq!(got[4], 0xc280_3800, "HFMA2 swizzle+neg");
+    assert_eq!(got[5], 0x0000_3c00, "HSET2.GT.AND.BF");
+    assert_eq!(got[6], 0xffff_0000, "HSET2.LT.AND");
+    assert_eq!(got[7], 1, "HSETP2.GT.AND");
+    assert_eq!(got[8], 0x95d, "LEA");
+    assert_eq!(got[9], 0x0000_0001, "LEA lo with carry out");
+    assert_eq!(got[10], 0x0000_000a, "LEA.HI.X");
+    assert_eq!(got[11], 0x0000_0ff0, "BMSK");
+    assert_eq!(got[12], 0xffff_ff85, "SGXT.S32");
+    assert_eq!(got[13], 0x0000_0345, "SGXT.U32");
+    assert_eq!(got[14], 20, "FLO.U32");
+    assert_eq!(got[15], 11, "FLO.U32.SH");
+    assert_eq!(got[16], 0xc000_0001, "BREV");
+    assert_eq!(got[17], 12345, "IABS");
+}
+
+#[test]
+#[ignore = "requires NVIDIA Turing (sm_75) GPU with /dev/nvidiactl"]
+fn nv_sm75_atomics_warp_pred_and_clock() {
+    let (_ctx, dev) = open_nvidia_sm75();
+    let mut comp_q = dev.create_queue_kind(QueueKind::Compute).unwrap();
+
+    // Verify ATOMG.E.ADD.{U32,F32}, RED.E.ADD.U32, ATOMG.E.CAS.U32, ATOMS.CAS.U32,
+    // MEMBAR.GPU, WARPSYNC, PLOP3.LUT, MATCH.ANY, and CS2R SR_CLOCKLO.
+    let src = r#"
+.arch sm75
+.lds 64
+.kernarg 24
+    S2R R0, SR_TID.X            ; tid 0..63
+    MOV R20, c[0][0x00]         ; globals[8] (zero-initialized)
+    MOV R21, c[0][0x04]
+    MOV R22, c[0][0x08]         ; per_thread[64 * 4] (4 u32s per thread)
+    MOV R23, c[0][0x0c]
+
+    ; Init shared slot 0 = 0
+    ISETP.NE.U32.AND P0, PT, R0, RZ, PT
+    @!P0 STS.32 [RZ], RZ
+    BAR.SYNC 0
+
+    ; Read clock start
+    CS2R R18, SR_CLOCKLO
+
+    ; 1) ATOMG.E.ADD.U32.GPU at globals[0]
+    MOV R1, 1
+    ATOMG.E.ADD.U32.GPU R2, [R20.64 + 0x00], R1
+
+    ; 2) RED.E.ADD.U32.GPU at globals[1] (add tid)
+    RED.E.ADD.U32.GPU [R20.64 + 0x04], R0
+
+    ; 3) ATOMG.E.ADD.F32.GPU at globals[2] (add 0.5f = 0x3f000000)
+    MOV R3, 0x3f000000
+    ATOMG.E.ADD.F32.GPU R4, [R20.64 + 0x08], R3
+
+    ; 4) ATOMG.E.CAS.U32.GPU at globals[3]: try 0 -> 0xdeadbeef
+    MOV R5, 0xdeadbeef
+    ATOMG.E.CAS.U32.GPU R6, [R20.64 + 0x0c], RZ, R5
+
+    ; 5) ATOMS.CAS.U32 at smem[0]: try 0 -> 0xcafebabe
+    MOV R7, 0xcafebabe
+    ATOMS.CAS.U32 R8, [RZ], RZ, R7
+
+    ; 6) MEMBAR.GPU + WARPSYNC
+    MEMBAR.GPU
+    WARPSYNC 0xffffffff
+
+    ; 7) MATCH.ANY on group = tid & 3 (8 lanes per group in each 32-lane warp)
+    LOP3 R9, R0, 3, RZ, 0xc0
+    MATCH.ANY R10, R9
+
+    ; 8) PLOP3.LUT: P1=(tid&1!=0), P2=(tid&2!=0), P3=(tid&4!=0)
+    ;    P4 = P1 | P2 | P3 (lut 0xfe), P5 = P1 & P2 & P3 (lut 0x80)
+    LOP3 R11, R0, 1, RZ, 0xc0
+    LOP3 R12, R0, 2, RZ, 0xc0
+    LOP3 R13, R0, 4, RZ, 0xc0
+    ISETP.NE.U32.AND P1, PT, R11, RZ, PT
+    ISETP.NE.U32.AND P2, PT, R12, RZ, PT
+    ISETP.NE.U32.AND P3, PT, R13, RZ, PT
+    PLOP3.LUT P4, P5, P1, P2, P3, 0xfe, 0x80
+    MOV R14, 1
+    MOV R15, 2
+    SEL R16, R14, RZ, P4
+    SEL R17, R15, RZ, P5
+    IADD3 R16, R16, R17, RZ
+
+    ; Read clock end
+    CS2R R19, SR_CLOCKLO
+    IADD3 R19, R19, -R18, RZ
+
+    ; Store per-thread results: [old_add, (gcas==0?1:0) | (scas==0?2:0) | (plop<<2), match_mask, clk_delta]
+    ISETP.EQ.U32.AND P1, PT, R6, RZ, PT
+    ISETP.EQ.U32.AND P2, PT, R8, RZ, PT
+    SEL R11, R14, RZ, P1
+    SEL R12, R15, RZ, P2
+    SHF.L.U32.W R16, R16, 2, RZ
+    IADD3 R11, R11, R12, R16
+
+    IMAD.WIDE.U32 R22, R0, 16, R22
+    STG.E.SYS [R22.64 + 0x00], R2
+    STG.E.SYS [R22.64 + 0x04], R11
+    STG.E.SYS [R22.64 + 0x08], R10
+    STG.E.SYS [R22.64 + 0x0c], R19
+
+    ; Thread 0 also copies smem[0] to globals[4]
+    BAR.SYNC 0
+    @!P0 LDS.32 R1, [RZ]
+    @!P0 STG.E.SYS [R20.64 + 0x10], R1
+    EXIT
+"#;
+    let bc = assemble(src, Some(Arch::NvTuringSm75)).unwrap();
+    let kern = dev.load_kernel(&bc).unwrap();
+    let b_glob = dev.alloc_buffer_ex(8 * 4, MemKind::HostCoherent).unwrap();
+    let b_thr = dev.alloc_buffer_ex(64 * 16, MemKind::HostCoherent).unwrap();
+    b_glob.memset(0, 0, 8 * 4).unwrap();
+    b_thr.memset(0, 0, 64 * 16).unwrap();
+
+    let mut args = [0u8; 24];
+    args[0..8].copy_from_slice(&b_glob.gpu_va().to_le_bytes());
+    args[8..16].copy_from_slice(&b_thr.gpu_va().to_le_bytes());
+
+    comp_q
+        .dispatch_sync(&kern, [1, 1, 1], [64, 1, 1], Some(&args), 5_000)
+        .unwrap();
+
+    let glob: Vec<u32> = download_vec(&b_glob, 5);
+    let thr: Vec<u32> = download_vec(&b_thr, 64 * 4);
+
+    assert_eq!(glob[0], 64, "ATOMG.E.ADD.U32 sum");
+    assert_eq!(glob[1], 63 * 64 / 2, "RED.E.ADD.U32 sum");
+    assert_eq!(f32::from_bits(glob[2]), 32.0, "ATOMG.E.ADD.F32 sum");
+    assert_eq!(glob[3], 0xdead_beef, "ATOMG.E.CAS.U32 final");
+    assert_eq!(glob[4], 0xcafe_babe, "ATOMS.CAS.U32 final");
+
+    let mut seen_add = [false; 64];
+    let mut gcas_wins = 0u32;
+    let mut scas_wins = 0u32;
+    for tid in 0..64usize {
+        let old_add = thr[tid * 4];
+        let packed = thr[tid * 4 + 1];
+        let match_mask = thr[tid * 4 + 2];
+        let clk_delta = thr[tid * 4 + 3];
+
+        assert!(old_add < 64, "old_add out of range: {old_add}");
+        seen_add[old_add as usize] = true;
+        if (packed & 1) != 0 {
+            gcas_wins += 1;
+        }
+        if (packed & 2) != 0 {
+            scas_wins += 1;
+        }
+        let plop = packed >> 2;
+        let p1 = (tid & 1) != 0;
+        let p2 = (tid & 2) != 0;
+        let p3 = (tid & 4) != 0;
+        let exp_plop = (if p1 || p2 || p3 { 1 } else { 0 }) | (if p1 && p2 && p3 { 2 } else { 0 });
+        assert_eq!(plop, exp_plop, "PLOP3.LUT mismatch at tid={tid}");
+
+        let exp_match = 0x1111_1111u32 << (tid & 3);
+        assert_eq!(match_mask, exp_match, "MATCH.ANY mismatch at tid={tid}");
+        assert!(clk_delta > 0, "CS2R SR_CLOCKLO did not advance at tid={tid}");
+    }
+    assert!(seen_add.iter().all(|&b| b), "ATOMG.E.ADD.U32 did not produce unique 0..63");
+    assert_eq!(gcas_wins, 1, "ATOMG.E.CAS.U32 must have exactly 1 winner");
+    assert_eq!(scas_wins, 1, "ATOMS.CAS.U32 must have exactly 1 winner");
+}
+
+#[test]
+#[ignore = "requires NVIDIA Turing (sm_75) GPU with /dev/nvidiactl"]
+fn nv_sm75_uniform_datapath() {
+    let (_ctx, dev) = open_nvidia_sm75();
+    let mut comp_q = dev.create_queue_kind(QueueKind::Compute).unwrap();
+
+    // Verify Turing SM 7.5 uniform datapath (UR0..UR62, UP0..UP6) and vector ALU reading UR:
+    // S2UR, R2UR, UMOV, ULDC, ULDCG, UIADD3/.X, UIMAD/.WIDE, ULOP3, USHF, ULEA/.HI.X,
+    // UBMSK, USGXT, UFLO, UBREV, UPOPC, UPRMT, UISETP, USEL, UPLOP3, UVOTE,
+    // plus vector IADD3 / FADD / FFMA reading UR directly!
+    let src = r#"
+.arch sm75
+.kernarg 24
+    S2R R0, SR_TID.X
+    S2UR UR0, SR_CTAID.X        ; should be 0 for CTA 0, 1 for CTA 1
+
+    ; Load 64-bit input & output pointers straight into UR4:UR5 and UR6:UR7 via ULDC.64!
+    ULDC.64 UR4, c[0][0x00]
+    ULDC.64 UR6, c[0][0x08]
+
+    ; ULDCG.32 from in[1] (offset +4): in = [0x11111111, 0x00000020, 0x3f800000 (1.0f), 0x40000000 (2.0f)]
+    ULDCG.32 UR8, [UR4.64 + 0x04]  ; 0x20 (32)
+    ULDCG.32 UR28, [UR4.64 + 0x08] ; 1.0f
+    ULDCG.32 UR29, [UR4.64 + 0x0c] ; 2.0f
+
+    ; UMOV imm & reg
+    UMOV UR1, 0x100
+    UMOV UR2, UR1
+
+    ; R2UR: move GPR constant (0x55) to UR9
+    MOV R1, 0x55
+    R2UR UR9, R1
+
+    ; UIADD3: UR10 = UR8 (0x20) + UR1 (0x100) + UR9 (0x55) = 0x175
+    UIADD3 UR10, UR8, UR1, UR9
+
+    ; UIADD3 carry out + UIADD3.X: 0xfffffff0 + 0x20 = 0x10 (carry=1) -> hi = 10 + 1 = 11
+    UMOV UR3, 0xfffffff0
+    UIADD3 UR11, UP0, UR3, UR8, URZ
+    UIADD3.X UR12, URZ, 10, URZ, UP0
+
+    ; UIMAD.U32: 0x20 * 7 + 0x100 = 0x1e0
+    UIMAD.U32 UR13, UR8, 7, UR1
+
+    ; UIMAD.WIDE.U32: 0x80000000 * 4 + (0x00000001_00000005) = 0x00000003_00000005
+    UMOV UR30, 0x80000000
+    UMOV UR32, 0x00000005
+    UMOV UR33, 0x00000001
+    UIMAD.WIDE.U32 UR14, UR30, 4, UR32
+
+    ; ULOP3 XOR (a^b = 0xf0^0xcc = 0x3c): 0x100 ^ 0x55 = 0x155
+    ULOP3 UR16, UR1, UR9, URZ, 0x3c
+
+    ; USHF.L.U32.W: 0x20 << 4 = 0x200
+    USHF.L.U32.W UR17, UR8, 4, URZ
+
+    ; ULEA: (0x20 << 2) + 0x100 = 0x180
+    ULEA UR18, UR8, UR1, 2
+
+    ; UBMSK: pos=4, width=8 -> 0x0ff0
+    UMOV UR34, 4
+    UBMSK UR19, UR34, 8
+
+    ; USGXT.S32: 8-bit 0x85 -> 0xffffff85
+    UMOV UR35, 0x85
+    USGXT.S32 UR20, UR35, 8
+
+    ; UFLO.U32: 0x00100000 -> 20
+    UMOV UR36, 0x00100000
+    UFLO.U32 UR21, UR36
+
+    ; UBREV: 0x80000003 -> 0xc0000001
+    UMOV UR37, 0x80000003
+    UBREV UR22, UR37
+
+    ; UPOPC: 0x0f0f0f00 -> 12
+    UMOV UR38, 0x0f0f0f00
+    UPOPC UR23, UR38
+
+    ; UPRMT: merge 0x44332211 and 0x88776655 with 0x5410 -> 0x66552211
+    UMOV UR39, 0x44332211
+    UMOV UR40, 0x88776655
+    UPRMT UR24, UR39, 0x5410, UR40
+
+    ; UISETP + USEL + UPLOP3: UR8 (0x20) < UR1 (0x100) -> UP1 = true -> USEL picks UR8 (0x20)
+    UISETP.LT.S32.AND UP1, UPT, UR8, UR1, UPT
+    USEL UR25, UR8, UR1, UP1
+    ; UP0=true (carry from earlier), UP1=true -> UPLOP3 AND (0x80) = true, XOR (0x66) = false
+    UPLOP3.LUT UP2, UP3, UP0, UP1, UPT, 0x80, 0x66
+    UMOV UR41, 1
+    UMOV UR42, 2
+    USEL UR43, UR41, URZ, UP2
+    USEL UR44, UR42, URZ, UP3
+    UIADD3 UR43, UR43, UR44, URZ
+
+    ; UVOTE.ANY: P0 = (tid < 8) -> ballot = 0x000000ff
+    ISETP.LT.U32.AND P0, PT, R0, 8, PT
+    UVOTE.ANY UR26, P1, P0
+
+    ; Vector ALU directly reading UR!
+    ; R2 = tid + UR10 (0x175)
+    IADD3 R2, R0, UR10, RZ
+    ; R3 = 3.0f + UR28 (1.0f) = 4.0f
+    MOV R10, 0x40400000
+    FADD R3, R10, UR28
+    ; R4 = 3.0f * UR29 (2.0f) + 4.0f = 10.0f
+    FFMA R4, R10, UR29, R3
+
+    ; Only lane 0 of CTA 0 writes out[0..23]
+    ISETP.NE.U32.AND P5, PT, R0, RZ, PT
+    @P5 EXIT
+    MOV R20, UR0
+    ISETP.NE.U32.AND P6, PT, R20, RZ, PT
+    @P6 EXIT
+
+    MOV R22, UR6
+    MOV R23, UR7
+    MOV R1, UR0
+    STG.E.SYS [R22.64 + 0x00], R1   ; [0] S2UR CTAID.X = 0
+    MOV R1, UR2
+    STG.E.SYS [R22.64 + 0x04], R1   ; [1] UMOV = 0x100
+    MOV R1, UR8
+    STG.E.SYS [R22.64 + 0x08], R1   ; [2] ULDCG = 0x20
+    MOV R1, UR9
+    STG.E.SYS [R22.64 + 0x0c], R1   ; [3] R2UR = 0x55
+    MOV R1, UR10
+    STG.E.SYS [R22.64 + 0x10], R1   ; [4] UIADD3 = 0x175
+    MOV R1, UR11
+    STG.E.SYS [R22.64 + 0x14], R1   ; [5] UIADD3 lo = 0x10
+    MOV R1, UR12
+    STG.E.SYS [R22.64 + 0x18], R1   ; [6] UIADD3.X hi = 11
+    MOV R1, UR13
+    STG.E.SYS [R22.64 + 0x1c], R1   ; [7] UIMAD = 0x1e0
+    MOV R1, UR14
+    STG.E.SYS [R22.64 + 0x20], R1   ; [8] UIMAD.WIDE lo = 5
+    MOV R1, UR15
+    STG.E.SYS [R22.64 + 0x24], R1   ; [9] UIMAD.WIDE hi = 3
+    MOV R1, UR16
+    STG.E.SYS [R22.64 + 0x28], R1   ; [10] ULOP3 = 0x155
+    MOV R1, UR17
+    STG.E.SYS [R22.64 + 0x2c], R1   ; [11] USHF = 0x200
+    MOV R1, UR18
+    STG.E.SYS [R22.64 + 0x30], R1   ; [12] ULEA = 0x180
+    MOV R1, UR19
+    STG.E.SYS [R22.64 + 0x34], R1   ; [13] UBMSK = 0x0ff0
+    MOV R1, UR20
+    STG.E.SYS [R22.64 + 0x38], R1   ; [14] USGXT = 0xffffff85
+    MOV R1, UR21
+    STG.E.SYS [R22.64 + 0x3c], R1   ; [15] UFLO = 20
+    MOV R1, UR22
+    STG.E.SYS [R22.64 + 0x40], R1   ; [16] UBREV = 0xc0000001
+    MOV R1, UR23
+    STG.E.SYS [R22.64 + 0x44], R1   ; [17] UPOPC = 12
+    MOV R1, UR24
+    STG.E.SYS [R22.64 + 0x48], R1   ; [18] UPRMT = 0x66552211
+    MOV R1, UR25
+    STG.E.SYS [R22.64 + 0x4c], R1   ; [19] UISETP+USEL = 0x20
+    MOV R1, UR43
+    STG.E.SYS [R22.64 + 0x50], R1   ; [20] UPLOP3 = 1
+    MOV R1, UR26
+    STG.E.SYS [R22.64 + 0x54], R1   ; [21] UVOTE.ANY = 0x000000ff
+    STG.E.SYS [R22.64 + 0x58], R2   ; [22] IADD3 R+UR = 0x175
+    STG.E.SYS [R22.64 + 0x5c], R3   ; [23] FADD R+UR = 4.0f
+    STG.E.SYS [R22.64 + 0x60], R4   ; [24] FFMA R*UR+R = 10.0f
+    EXIT
+"#;
+    let bc = assemble(src, Some(Arch::NvTuringSm75)).unwrap();
+    let kern = dev.load_kernel(&bc).unwrap();
+    let b_in = dev.alloc_buffer_ex(16, MemKind::HostCoherent).unwrap();
+    let b_out = dev.alloc_buffer_ex(32 * 4, MemKind::HostCoherent).unwrap();
+    let inp: [u32; 4] = [0x1111_1111, 0x0000_0020, 1.0f32.to_bits(), 2.0f32.to_bits()];
+    upload_slice(&b_in, &inp);
+    b_out.memset(0, 0, 32 * 4).unwrap();
+
+    let mut args = [0u8; 24];
+    args[0..8].copy_from_slice(&b_in.gpu_va().to_le_bytes());
+    args[8..16].copy_from_slice(&b_out.gpu_va().to_le_bytes());
+
+    comp_q
+        .dispatch_sync(&kern, [2, 1, 1], [32, 1, 1], Some(&args), 5_000)
+        .unwrap();
+
+    let got: Vec<u32> = download_vec(&b_out, 25);
+    assert_eq!(got[0], 0, "S2UR SR_CTAID.X");
+    assert_eq!(got[1], 0x100, "UMOV");
+    assert_eq!(got[2], 0x20, "ULDCG.32");
+    assert_eq!(got[3], 0x55, "R2UR");
+    assert_eq!(got[4], 0x175, "UIADD3");
+    assert_eq!(got[5], 0x10, "UIADD3 carry lo");
+    assert_eq!(got[6], 11, "UIADD3.X carry hi");
+    assert_eq!(got[7], 0x1e0, "UIMAD.U32");
+    assert_eq!(got[8], 5, "UIMAD.WIDE.U32 lo");
+    assert_eq!(got[9], 3, "UIMAD.WIDE.U32 hi");
+    assert_eq!(got[10], 0x155, "ULOP3");
+    assert_eq!(got[11], 0x200, "USHF");
+    assert_eq!(got[12], 0x180, "ULEA");
+    assert_eq!(got[13], 0x0ff0, "UBMSK");
+    assert_eq!(got[14], 0xffff_ff85, "USGXT.S32");
+    assert_eq!(got[15], 20, "UFLO.U32");
+    assert_eq!(got[16], 0xc000_0001, "UBREV");
+    assert_eq!(got[17], 12, "UPOPC");
+    assert_eq!(got[18], 0x6655_2211, "UPRMT");
+    assert_eq!(got[19], 0x20, "UISETP+USEL");
+    assert_eq!(got[20], 1, "UPLOP3");
+    assert_eq!(got[21], 0x0000_00ff, "UVOTE.ANY");
+    assert_eq!(got[22], 0x175, "IADD3 reading UR");
+    assert_eq!(f32::from_bits(got[23]), 4.0, "FADD reading UR");
+    assert_eq!(f32::from_bits(got[24]), 10.0, "FFMA reading UR");
+}

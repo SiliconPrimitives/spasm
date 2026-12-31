@@ -27,33 +27,59 @@ fn max_gpr_in_inst(w: [u32; 4]) -> u32 {
             hi = hi.max(r as u32 + cnt as u32);
         }
     };
+    let mem_cnt = |mt: u8| -> u8 {
+        match mt {
+            5 => 2,
+            6 => 4,
+            _ => 1,
+        }
+    };
+    let atom_cnt = |aty: u8| -> u8 {
+        match aty {
+            2 | 5 | 6 => 2,
+            _ => 1,
+        }
+    };
     match op12 {
-        0x918 | 0x94d | 0xb1d | 0x947 => {}
+        // Control / fence / predicate / uniform-only ops touching no vector GPRs
+        0x918 | 0x94d | 0xb1d | 0x947 | 0x992 | 0x81c | 0x89c | 0x9c3 | 0x886 | 0xab9
+        | 0x8b8 | 0x882 | 0xc82 => {}
         0x919 => note(inst.get_bits(16, 23) as u8, 1),
-        0x981 | 0x984 => {
-            let mt = inst.get_bits(73, 75) as u8;
-            let cnt = match mt {
-                5 => 2,
-                6 => 4,
-                _ => 1,
-            };
+        0x805 => {
+            let cnt = if inst.get_bits(80, 80) != 0 { 2 } else { 1 };
+            note(inst.get_bits(16, 23) as u8, cnt);
+        }
+        0x3c2 => {
+            // R2UR udst, Rsrc
+            note(inst.get_bits(24, 31) as u8, 1);
+        }
+        0x981 | 0x984 | 0x983 => {
+            let cnt = mem_cnt(inst.get_bits(73, 75) as u8);
             note(inst.get_bits(16, 23) as u8, cnt);
             note(inst.get_bits(24, 31) as u8, if op12 == 0x981 { 2 } else { 1 });
         }
-        0x986 | 0x988 => {
-            let mt = inst.get_bits(73, 75) as u8;
-            let cnt = match mt {
-                5 => 2,
-                6 => 4,
-                _ => 1,
-            };
+        0x986 | 0x988 | 0x987 => {
+            let cnt = mem_cnt(inst.get_bits(73, 75) as u8);
             note(inst.get_bits(24, 31) as u8, if op12 == 0x986 { 2 } else { 1 });
             note(inst.get_bits(32, 39) as u8, cnt);
         }
-        0x98c => {
-            note(inst.get_bits(16, 23) as u8, 1);
-            note(inst.get_bits(24, 31) as u8, 1);
-            note(inst.get_bits(32, 39) as u8, 1);
+        0x98c | 0x9a8 => {
+            let cnt = atom_cnt(inst.get_bits(73, 75) as u8);
+            note(inst.get_bits(16, 23) as u8, cnt);
+            note(inst.get_bits(24, 31) as u8, if op12 == 0x9a8 { 2 } else { 1 });
+            note(inst.get_bits(32, 39) as u8, cnt);
+        }
+        0x98e => {
+            let cnt = atom_cnt(inst.get_bits(73, 75) as u8);
+            note(inst.get_bits(24, 31) as u8, 2);
+            note(inst.get_bits(32, 39) as u8, cnt);
+        }
+        0x38d | 0x3a9 => {
+            let cnt = atom_cnt(inst.get_bits(73, 75) as u8);
+            note(inst.get_bits(16, 23) as u8, cnt);
+            note(inst.get_bits(24, 31) as u8, if op12 == 0x3a9 { 2 } else { 1 });
+            note(inst.get_bits(32, 39) as u8, cnt);
+            note(inst.get_bits(64, 71) as u8, cnt);
         }
         0x389 => {
             note(inst.get_bits(16, 23) as u8, 1);
@@ -78,32 +104,67 @@ fn max_gpr_in_inst(w: [u32; 4]) -> u32 {
         0x806 => {
             note(inst.get_bits(16, 23) as u8, 1);
         }
+        0x3a1 => {
+            // MATCH.ANY / MATCH.ALL
+            let scnt = if inst.get_bits(73, 73) != 0 { 2 } else { 1 };
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(24, 31) as u8, scnt);
+        }
         0xb82 => {
-            let mt = inst.get_bits(73, 75) as u8;
-            let cnt = match mt {
-                5 => 2,
-                6 => 4,
-                _ => 1,
-            };
+            let cnt = mem_cnt(inst.get_bits(73, 75) as u8);
             note(inst.get_bits(16, 23) as u8, cnt);
+            note(inst.get_bits(24, 31) as u8, 1);
         }
         _ => {
+            // Uniform ALU opcodes touch only UR/UP registers, never vector GPRs.
+            if matches!(
+                op9,
+                0x087
+                    | 0x08c
+                    | 0x090
+                    | 0x091
+                    | 0x092
+                    | 0x096
+                    | 0x099
+                    | 0x09a
+                    | 0x09b
+                    | 0x0a4
+                    | 0x0a5
+                    | 0x0bd
+                    | 0x0be
+                    | 0x0bf
+            ) {
+                return 0;
+            }
             let form = inst.get_bits(9, 11) as u8;
-            // Standard ALU instructions write dst in 16..23 (IMAD.WIDE writes 2 regs)
-            if op9 != 0x00c && op9 != 0x00b {
+            // Destination GPR in 16..23 (absent for predicate-only / sync ops; 2 regs for IMAD.WIDE).
+            if !matches!(op9, 0x00b | 0x00c | 0x034 | 0x148) {
                 let cnt = if op9 == 0x025 { 2 } else { 1 };
                 note(inst.get_bits(16, 23) as u8, cnt);
             }
-            note(inst.get_bits(24, 31) as u8, 1);
+            // Src0 GPR in 24..31 (absent for s1-only unary/sync ops).
+            if !matches!(
+                op9,
+                0x002 | 0x013 | 0x100 | 0x101 | 0x104 | 0x105 | 0x106 | 0x107 | 0x108 | 0x109 | 0x148
+            ) {
+                note(inst.get_bits(24, 31) as u8, 1);
+            }
+            // Src1 GPR in 32..39 ONLY for form 1 (forms 6/7 hold UR in 32..37!).
             if form == 1 {
                 note(inst.get_bits(32, 39) as u8, 1);
             }
-            if form == 1 || form == 2 || form == 3 || form == 4 || form == 5 {
-                let has_s2 = matches!(op9, 0x010 | 0x012 | 0x016 | 0x019 | 0x023 | 0x024 | 0x025 | 0x026);
-                if has_s2 {
-                    let s2_cnt = if op9 == 0x025 && (form == 1 || form == 4 || form == 5) { 2 } else { 1 };
-                    note(inst.get_bits(64, 71) as u8, s2_cnt);
-                }
+            // Slot2 GPR in 64..71 for 3-source vector ALU ops.
+            let is_3src = matches!(
+                op9,
+                0x010 | 0x011 | 0x012 | 0x016 | 0x019 | 0x023 | 0x024 | 0x025 | 0x026 | 0x031
+            );
+            if is_3src {
+                let s2_cnt = if op9 == 0x025 && matches!(form, 1 | 4 | 5 | 6) {
+                    2
+                } else {
+                    1
+                };
+                note(inst.get_bits(64, 71) as u8, s2_cnt);
             }
         }
     }
@@ -134,7 +195,7 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredNv, IsaError> {
 
     // Pass 2: emit words + resolve BRA relative offsets + track max GPR count.
     let mut words = Vec::with_capacity(pc_bytes / 4);
-    let mut max_regs = 16u32;
+    let mut max_regs = 0u32;
     let mut cur_bytes = 0usize;
     for op in &decoded.ops {
         match *op {
@@ -288,5 +349,217 @@ loop:
         assert!(dis.contains("VOTE"));
         assert!(dis.contains("POPC"));
         assert!(dis.contains("ATOMS"));
+    }
+
+    #[test]
+    fn sm75_all_opcodes_assemble_disassemble_reassemble_roundtrip() {
+        // Exercises every supported SM 7.5 mnemonic, operand form (GPR/UR/Imm/CBuf),
+        // FP16x2 swizzles & modifiers, atomics, local mem, sync, predicates, and uniform ALU.
+        let src = r#"
+.arch sm75
+.lds 512
+.kernarg 64
+    NOP
+    S2R R0, SR_TID.X
+    S2R R1, SR_CTAID.X
+    CS2R R2, SR_CLOCKLO
+    CS2R.64 R4, SR_CLOCKLO
+    MOV R6, 0x3f800000
+    MOV R7, c[0][0x10]
+    MOV R8, R6
+    MOV R9, UR4
+    LDC.32 R10, c[0][0x20]
+    LDC.64 R12, c[0][0x28]
+    ; Vector integer & bit ALU
+    IADD3 R1, R0, R2, R3
+    IADD3 R1, P0, R0, 42, RZ
+    IADD3.X R2, R1, R3, RZ, P0
+    IADD3 R3, R0, UR4, R2
+    IMAD.U32 R4, R0, R1, R2
+    IMAD.S32 R5, R0, 7, R2
+    IMAD.WIDE.U32 R6, R0, 4, R4
+    IMAD.WIDE.S32 R8, R0, R1, R6
+    IDP4A.U8.S8 R10, R1, R2, R3
+    IDP4A.S8.S8 R11, R1, 0x01020304, R3
+    LOP3 R12, R1, R2, R3, 0x96
+    SHF.L.U32.W R13, R1, 5, RZ
+    SHF.R.S32.W.HI R14, RZ, 3, R13
+    SHF.R.U64.HI R15, R1, R2, R3
+    LEA R1, R2, R3, 2
+    LEA R1, P1, R2, R3, 4
+    LEA.HI R2, R1, R3, R4, 3
+    LEA.HI.X R3, P2, R1, R2, R4, 2, P1
+    BMSK R4, R1, R2
+    BMSK.W R5, R1, 8
+    SGXT.S32 R6, R1, 16
+    SGXT.U32 R7, R1, 12
+    FLO.U32 R8, R1
+    FLO.S32.SH R9, R1
+    BREV R10, R1
+    IABS R11, R1
+    POPC R12, R1
+    PRMT R13, R1, 0x3210, R2
+    SEL R14, R1, R2, P0
+    IMNMX.U32 R15, R1, R2, PT
+    IMNMX.S32 R15, R1, R2, !PT
+    ISETP.LT.S32.AND P0, PT, R1, R2, PT
+    ISETP.GE.U32.OR P1, PT, R1, c[0][0x18], PT
+    ; Vector FP32 & MUFU & conversions
+    FADD R1, R2, R3
+    FADD R1, R2, UR5
+    FADD R1, R2, 0x3f800000
+    FMUL R2, R1, R3
+    FMUL R2, -|R1|, c[0][0x14]
+    FFMA R3, R1, R2, R4
+    FFMA R3, R1, UR4, R4
+    FMNMX R4, R1, R2, PT
+    FSETP.GT.AND P2, PT, R1, R2, PT
+    FSETP.NUM.XOR P3, PT, R1, R2, PT
+    MUFU.RCP R5, R1
+    MUFU.RSQ R6, R1
+    MUFU.SIN R7, R1
+    MUFU.COS R8, R1
+    MUFU.EX2 R9, R1
+    MUFU.LG2 R10, R1
+    MUFU.SQRT R11, R1
+    MUFU.TANH R12, R1
+    F2I.S32.F32.RZ R13, R5
+    F2I.U32.F32.RN R14, R5
+    I2F.F32.S32.RN R15, R13
+    I2F.F32.U32.RP R15, R14
+    F2F.F16.F32.RN R1, R15
+    F2F.F32.F16.RN R2, R1
+    FRND.F32.RM R3, R2
+    ; Packed FP16x2
+    HADD2 R4, R1, R2
+    HADD2.SAT.F32.FTZ R5, R1.H0_H0, R2.H1_H1
+    HADD2 R6, R1, UR6.H0_H0
+    HMUL2 R7, R1, R2
+    HMUL2.DNZ.SAT.FTZ R8, -|R1|.H1_H1, R2.H0_H0
+    HFMA2 R9, R1, R2, R3
+    HFMA2.DNZ.SAT.F32.FTZ R10, R1.H0_H0, UR7.H1_H1, -R3
+    HSET2.GT.AND.BF.FTZ R11, R1, R2
+    HSET2.EQ.OR R12, R1, UR6
+    HSETP2.LT.AND.H_AND.FTZ P0, P1, R1, R2, PT
+    HSETP2.GE.XOR P2, PT, R1, UR6, PT
+    ; Warp, predicate, sync, memory & atomics
+    SHFL.BFLY R1, R2, 16, 0x1f
+    SHFL.IDX P0, R1, R2, R3, 0x1f
+    SHFL.UP R1, R2, 1, R4
+    SHFL.DOWN R1, R2, R3, R4
+    VOTE.ANY R5, P1, P0
+    VOTE.ALL R6, P2, !P1
+    MATCH.ANY R7, R1
+    MATCH.ALL.U64 R8, P3, R4
+    PLOP3.LUT P4, P5, P0, !P1, P2, 0xfe, 0x80
+    MEMBAR.CTA
+    MEMBAR.GPU
+    MEMBAR.SYS
+    WARPSYNC 0xffffffff
+    WARPSYNC R1
+    BAR.SYNC 0
+    LDG.E.32.SYS R1, [R4.64]
+    LDG.E.128.GPU R8, [R4.64 + 0x20]
+    STG.E.64.SYS [R4.64 + 0x10], R6
+    LDS.32 R1, [R0 + 0x40]
+    STS.64 [R0 + 0x80], R6
+    LDL.32 R2, [R0 + 0x10]
+    STL.32 [R0 + 0x10], R2
+    ATOMS.ADD.U32 R3, [R0 + 0x10], R1
+    ATOMS.CAS.U32 R4, [R0 + 0x10], R1, R2
+    ATOMG.E.ADD.U32.GPU R5, [R4.64 + 0x4], R1
+    ATOMG.E.ADD.F32.SYS R6, [R4.64], R2
+    RED.E.ADD.U32.GPU [R4.64 + 0x8], R1
+    ATOMG.E.CAS.U32.GPU R7, [R4.64 + 0xc], R1, R2
+    ; Uniform datapath (UR0..UR62, UP0..UP6)
+    S2UR UR0, SR_CTAID.X
+    R2UR UR1, R0
+    UMOV UR2, 0x12345678
+    UMOV UR3, UR2
+    ULDC.32 UR4, c[0][0x00]
+    ULDC.64 UR6, c[0][0x08]
+    ULDCG.32 UR8, [UR6.64 + 0x10]
+    UIADD3 UR9, UR0, UR1, UR2
+    UIADD3 UR10, UP0, UR0, 100, URZ
+    UIADD3.X UR11, UR9, UR10, URZ, UP0
+    UIMAD.U32 UR12, UR0, UR1, UR2
+    UIMAD.WIDE.U32 UR14, UR0, 4, UR6
+    ULOP3 UR16, UR0, UR1, UR2, 0x96
+    USHF.L.U32.W UR17, UR0, 3, URZ
+    USHF.R.S32.W.HI UR18, URZ, 2, UR17
+    ULEA UR19, UR0, UR1, 2
+    ULEA UR20, UP1, UR0, UR1, 3
+    ULEA.HI.X UR21, UP2, UR0, UR1, UR2, 2, UP1
+    UBMSK UR22, UR0, 8
+    UBMSK.W UR23, UR0, UR1
+    USGXT.S32 UR24, UR0, 16
+    USGXT.U32 UR25, UR0, 12
+    UFLO.U32 UR26, UR0
+    UFLO.S32.SH UR27, UR1
+    UBREV UR28, UR0
+    UPOPC UR29, UR0
+    UPRMT UR30, UR0, 0x3210, UR1
+    UISETP.LT.S32.AND UP3, UPT, UR0, UR1, UPT
+    USEL UR31, UR0, UR1, UP3
+    UPLOP3.LUT UP4, UP5, UP0, !UP1, UP3, 0xfe, 0x80
+    UVOTE.ANY UR32, P6, P0
+    @P0 EXIT
+    EXIT
+"#;
+        let bc1 = assemble(src, Some(Arch::NvTuringSm75)).expect("first assemble failed");
+        let l1 = lower_detailed(&bc1).expect("first lower failed");
+        let dis1 = disassemble_to_string(&l1.words).expect("disassemble failed");
+
+        // Ensure zero `.raw` fallbacks anywhere in the disassembly!
+        assert!(
+            !dis1.contains(".raw"),
+            "unexpected .raw fallback in disassembly:\n{dis1}"
+        );
+
+        // Strip leading `0000: ` PC prefix from every line and reassemble verbatim (including `[d=..., wr=..., rd=..., wt=...]`).
+        let mut reasm_src = String::from(".arch sm75\n.lds 512\n.kernarg 64\n");
+        for line in dis1.lines() {
+            let (_, body) = line.split_once(": ").expect("expected PC prefix");
+            reasm_src.push_str(body);
+            reasm_src.push('\n');
+        }
+        let bc2 = assemble(&reasm_src, Some(Arch::NvTuringSm75))
+            .unwrap_or_else(|e| panic!("reassemble failed: {e}\n--- dis1 ---\n{dis1}"));
+        let l2 = lower_detailed(&bc2).expect("second lower failed");
+
+        assert_eq!(l1.words.len(), l2.words.len(), "instruction count mismatch");
+        for (i, (c1, c2)) in l1
+            .words
+            .chunks_exact(4)
+            .zip(l2.words.chunks_exact(4))
+            .enumerate()
+        {
+            assert_eq!(
+                c1,
+                c2,
+                "bit-exact roundtrip mismatch at inst {i}:\n  orig: {}\n  re:   {}",
+                sm75::disassemble_inst(sm75::Inst([c1[0], c1[1], c1[2], c1[3]])),
+                sm75::disassemble_inst(sm75::Inst([c2[0], c2[1], c2[2], c2[3]])),
+            );
+        }
+    }
+
+    #[test]
+    fn max_gpr_uniform_only_does_not_inflate_regs() {
+        // Using UR50..UR60 should not inflate vector GPR reg_count above the 16-reg minimum.
+        let src = r#"
+.arch sm75
+    UMOV UR50, 123
+    UMOV UR51, 456
+    UIADD3 UR52, UR50, UR51, URZ
+    ULDC.64 UR54, c[0][0x00]
+    ULDCG.32 UR56, [UR54.64]
+    MOV R2, UR52
+    IADD3 R3, R2, UR56, RZ
+    EXIT
+"#;
+        let bc = assemble(src, Some(Arch::NvTuringSm75)).unwrap();
+        let lowered = lower_detailed(&bc).unwrap();
+        assert_eq!(lowered.reg_count, 16, "uniform regs inflated vector reg_count");
     }
 }
