@@ -218,6 +218,60 @@ pub enum MufuOp {
     Tanh = 9,
 }
 
+/// Warp shuffle mode (`SHFL.<IDX|UP|DOWN|BFLY>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShflOp {
+    Idx = 0,
+    Up = 1,
+    Down = 2,
+    Bfly = 3,
+}
+
+/// Warp vote mode (`VOTE.<ALL|ANY|EQ>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VoteOp {
+    All = 0,
+    Any = 1,
+    Eq = 2,
+}
+
+/// Floating-point rounding mode for `F2I`, `I2F`, `F2F`, `FRND`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RndMode {
+    Rn = 0,
+    Rm = 1,
+    Rp = 2,
+    Rz = 3,
+}
+
+/// Atomic data type for `ATOMS` on SM 7.5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AtomType {
+    U32 = 0,
+    I32 = 1,
+    U64 = 2,
+    F32 = 3,
+}
+
+/// Atomic operation for `ATOMS` on SM 7.5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AtomOp {
+    Add = 0,
+    Min = 1,
+    Max = 2,
+    Inc = 3,
+    Dec = 4,
+    And = 5,
+    Or = 6,
+    Xor = 7,
+    Exch = 8,
+}
+
 /// Known `S2R` special register indices (from Mesa NAK `nak_private.h`).
 pub const SR_LANEID: u8 = 0x00;
 pub const SR_TID_X: u8 = 0x21;
@@ -427,12 +481,14 @@ pub fn encode_ldc(
     i
 }
 
-pub fn encode_iadd3(
+pub fn encode_iadd3_full(
     guard: Guard,
     dst: u8,
     mut s0: AluSrc,
     mut s1: AluSrc,
     mut s2: AluSrc,
+    overflow_pd: u8,
+    carry_in: Option<(u8, bool)>,
     sched: Sched,
 ) -> Result<Inst, String> {
     // SM75 IADD3 requires s0 and s2 to be GPRs; only s1 may be Imm32/CBuf (form 4/5).
@@ -444,17 +500,34 @@ pub fn encode_iadd3(
     }
     let mut i = Inst::default();
     encode_alu(&mut i, 0x010, Some(dst), Some(s0), Some(s1), Some(s2))?;
-    // pred carry-in 0 & 1 = !PT (False)
+    // pred carry-in 0 (87..90, inv 90) & carry-in 1 (77..80, inv 80 = !PT)
     i.set_bits(77, 79, 7);
     i.set_bits(80, 80, 1);
-    i.set_bits(87, 89, 7);
-    i.set_bits(90, 90, 1);
-    // overflow dst0 & dst1 = PT
-    i.set_bits(81, 83, 7);
+    if let Some((cp, cinv)) = carry_in {
+        i.set_bits(74, 74, 1); // .X
+        i.set_bits(87, 89, (cp & 7) as u64);
+        i.set_bits(90, 90, cinv as u64);
+    } else {
+        i.set_bits(87, 89, 7);
+        i.set_bits(90, 90, 1);
+    }
+    // overflow dst0 (81..83) & dst1 (84..86 = PT)
+    i.set_bits(81, 83, (overflow_pd & 7) as u64);
     i.set_bits(84, 86, 7);
     i.set_pred(guard.pred, guard.inv);
     i.set_sched(sched);
     Ok(i)
+}
+
+pub fn encode_iadd3(
+    guard: Guard,
+    dst: u8,
+    s0: AluSrc,
+    s1: AluSrc,
+    s2: AluSrc,
+    sched: Sched,
+) -> Result<Inst, String> {
+    encode_iadd3_full(guard, dst, s0, s1, s2, 7, None, sched)
 }
 
 pub fn encode_imad(
@@ -526,17 +599,293 @@ pub fn encode_shf(
     right: bool,
     signed: bool,
     wrap: bool,
+    dst_high: bool,
+    is_64: bool,
     sched: Sched,
 ) -> Result<Inst, String> {
     let mut i = Inst::default();
     encode_alu(&mut i, 0x019, Some(dst), Some(low), Some(shift), Some(high))?;
-    let dtype = if signed { 2u64 } else { 3u64 }; // I32=2, U32=3
+    let dtype = match (is_64, signed) {
+        (true, true) => 0u64,   // I64
+        (true, false) => 1u64,  // U64
+        (false, true) => 2u64,  // I32
+        (false, false) => 3u64, // U32
+    };
     i.set_bits(73, 74, dtype);
     i.set_bits(75, 75, wrap as u64);
     i.set_bits(76, 76, right as u64);
+    i.set_bits(80, 80, dst_high as u64);
     i.set_pred(guard.pred, guard.inv);
     i.set_sched(sched);
     Ok(i)
+}
+
+pub fn encode_shfl(
+    guard: Guard,
+    op: ShflOp,
+    dst: u8,
+    pred_dst: u8,
+    src_reg: u8,
+    lane: AluSrc,
+    c: AluSrc,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    match (lane, c) {
+        (AluSrc::Reg { reg: lr, .. }, AluSrc::Reg { reg: cr, .. }) => {
+            i.set_bits(0, 11, 0x389);
+            i.set_bits(32, 39, lr as u64);
+            i.set_bits(64, 71, cr as u64);
+        }
+        (AluSrc::Reg { reg: lr, .. }, AluSrc::Imm32(imm_c)) => {
+            i.set_bits(0, 11, 0x589);
+            i.set_bits(32, 39, lr as u64);
+            i.set_bits(40, 52, (imm_c & 0x1FFF) as u64);
+        }
+        (AluSrc::Imm32(imm_l), AluSrc::Reg { reg: cr, .. }) => {
+            i.set_bits(0, 11, 0x989);
+            i.set_bits(53, 57, (imm_l & 0x1F) as u64);
+            i.set_bits(64, 71, cr as u64);
+        }
+        (AluSrc::Imm32(imm_l), AluSrc::Imm32(imm_c)) => {
+            i.set_bits(0, 11, 0xf89);
+            i.set_bits(40, 52, (imm_c & 0x1FFF) as u64);
+            i.set_bits(53, 57, (imm_l & 0x1F) as u64);
+        }
+        _ => return Err("SHFL lane and c must be GPR or Imm32".into()),
+    }
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, src_reg as u64);
+    i.set_bits(58, 59, op as u64);
+    i.set_bits(81, 83, (pred_dst & 7) as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_vote(
+    guard: Guard,
+    op: VoteOp,
+    ballot_dst: u8,
+    pred_dst: u8,
+    pred_src: u8,
+    pred_src_inv: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x806);
+    i.set_bits(16, 23, ballot_dst as u64);
+    i.set_bits(72, 73, op as u64);
+    i.set_bits(81, 83, (pred_dst & 7) as u64);
+    i.set_bits(87, 89, (pred_src & 7) as u64);
+    i.set_bits(90, 90, pred_src_inv as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_popc(
+    guard: Guard,
+    dst: u8,
+    src: AluSrc,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x109, Some(dst), None, Some(src), None)?;
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_sel(
+    guard: Guard,
+    dst: u8,
+    mut s0: AluSrc,
+    mut s1: AluSrc,
+    mut cond_pred: u8,
+    mut cond_inv: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    if !matches!(s0, AluSrc::Reg { .. }) && matches!(s1, AluSrc::Reg { .. }) {
+        std::mem::swap(&mut s0, &mut s1);
+        cond_inv = !cond_inv;
+    }
+    if cond_pred > 7 {
+        cond_pred = 7;
+    }
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x007, Some(dst), Some(s0), Some(s1), None)?;
+    i.set_bits(87, 89, (cond_pred & 7) as u64);
+    i.set_bits(90, 90, cond_inv as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_fmnmx(
+    guard: Guard,
+    dst: u8,
+    mut s0: AluSrc,
+    mut s1: AluSrc,
+    min_pred: u8,
+    min_inv: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    if !matches!(s0, AluSrc::Reg { .. }) && matches!(s1, AluSrc::Reg { .. }) {
+        std::mem::swap(&mut s0, &mut s1);
+    }
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x009, Some(dst), Some(s0), Some(s1), None)?;
+    i.set_bits(87, 89, (min_pred & 7) as u64);
+    i.set_bits(90, 90, min_inv as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_imnmx(
+    guard: Guard,
+    dst: u8,
+    mut s0: AluSrc,
+    mut s1: AluSrc,
+    signed: bool,
+    min_pred: u8,
+    min_inv: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    if !matches!(s0, AluSrc::Reg { .. }) && matches!(s1, AluSrc::Reg { .. }) {
+        std::mem::swap(&mut s0, &mut s1);
+    }
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x017, Some(dst), Some(s0), Some(s1), None)?;
+    i.set_bits(73, 73, signed as u64);
+    i.set_bits(87, 89, (min_pred & 7) as u64);
+    i.set_bits(90, 90, min_inv as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_prmt(
+    guard: Guard,
+    dst: u8,
+    s0: AluSrc,
+    sel: AluSrc,
+    s1: AluSrc,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x016, Some(dst), Some(s0), Some(sel), Some(s1))?;
+    i.set_bits(72, 74, 0); // PrmtMode::Index
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_f2i(
+    guard: Guard,
+    dst: u8,
+    src: AluSrc,
+    dst_signed: bool,
+    dst_bytes: u8,
+    src_bytes: u8,
+    rnd: RndMode,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x105, Some(dst), None, Some(src), None)?;
+    i.set_bits(72, 72, dst_signed as u64);
+    i.set_bits(75, 76, dst_bytes.ilog2() as u64);
+    i.set_bits(78, 79, rnd as u64);
+    i.set_bits(84, 85, src_bytes.ilog2() as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_i2f(
+    guard: Guard,
+    dst: u8,
+    src: AluSrc,
+    src_signed: bool,
+    dst_bytes: u8,
+    src_bytes: u8,
+    rnd: RndMode,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x106, Some(dst), None, Some(src), None)?;
+    i.set_bits(60, 61, 0);
+    i.set_bits(74, 74, src_signed as u64);
+    i.set_bits(75, 76, dst_bytes.ilog2() as u64);
+    i.set_bits(78, 79, rnd as u64);
+    i.set_bits(84, 85, src_bytes.ilog2() as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_f2f(
+    guard: Guard,
+    dst: u8,
+    src: AluSrc,
+    dst_bytes: u8,
+    src_bytes: u8,
+    rnd: RndMode,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x104, Some(dst), None, Some(src), None)?;
+    i.set_bits(75, 76, dst_bytes.ilog2() as u64);
+    i.set_bits(78, 79, rnd as u64);
+    i.set_bits(84, 85, src_bytes.ilog2() as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_frnd(
+    guard: Guard,
+    dst: u8,
+    src: AluSrc,
+    bytes: u8,
+    rnd: RndMode,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x107, Some(dst), None, Some(src), None)?;
+    i.set_bits(75, 76, bytes.ilog2() as u64);
+    i.set_bits(78, 79, rnd as u64);
+    i.set_bits(84, 85, bytes.ilog2() as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_atoms(
+    guard: Guard,
+    dst: u8,
+    addr_reg: u8,
+    offset: i32,
+    data_reg: u8,
+    atom_op: AtomOp,
+    atom_type: AtomType,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x98c);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, addr_reg as u64);
+    i.set_bits(32, 39, data_reg as u64);
+    i.set_bits(40, 63, (offset as u32 as u64) & 0xFF_FFFF);
+    i.set_bits(64, 69, 63); // URZ
+    i.set_bits(73, 75, atom_type as u64);
+    i.set_bits(78, 79, 0); // OffsetStride::X1
+    i.set_bits(87, 90, atom_op as u64);
+    i.set_bits(91, 91, 1); // SM75 UGPR mode
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
 }
 
 pub fn encode_isetp(
@@ -792,6 +1141,17 @@ pub fn disassemble_to_string(words: &[u32]) -> String {
             0x986 => format!("STG.E [{}.64], {}", fmt_reg(s0), fmt_reg(s1)),
             0x984 => format!("LDS {}, [{}]", fmt_reg(dst), fmt_reg(s0)),
             0x988 => format!("STS [{}], {}", fmt_reg(s0), fmt_reg(s1)),
+            0x98c => format!("ATOMS {}, [{}], {}", fmt_reg(dst), fmt_reg(s0), fmt_reg(s1)),
+            0x389 | 0x589 | 0x989 | 0xf89 => {
+                let sop = match inst.get_bits(58, 59) {
+                    0 => "IDX",
+                    1 => "UP",
+                    2 => "DOWN",
+                    _ => "BFLY",
+                };
+                format!("SHFL.{sop} {}, {}, ...", fmt_reg(dst), fmt_reg(s0))
+            }
+            0x806 => format!("VOTE {}, P{}, ...", fmt_reg(dst), inst.get_bits(81, 83)),
             0xb82 => format!(
                 "LDC {}, c[0x{:x}][0x{:x}]",
                 fmt_reg(dst),
@@ -868,6 +1228,18 @@ pub fn disassemble_to_string(words: &[u32]) -> String {
                     inst.get_bits(81, 83),
                     fmt_reg(s0)
                 ),
+                0x007 => format!("SEL {}, {}, ..., P{}", fmt_reg(dst), fmt_reg(s0), inst.get_bits(87, 89)),
+                0x009 => format!("FMNMX {}, {}, ...", fmt_reg(dst), fmt_reg(s0)),
+                0x017 => format!("IMNMX {}, {}, ...", fmt_reg(dst), fmt_reg(s0)),
+                0x016 => format!("PRMT {}, {}, ..., {}", fmt_reg(dst), fmt_reg(s0), fmt_reg(s2)),
+                0x012 => format!("LOP3 {}, {}, ..., 0x{:02x}", fmt_reg(dst), fmt_reg(s0), inst.get_bits(72, 79)),
+                0x019 => format!("SHF {}, {}, ..., {}", fmt_reg(dst), fmt_reg(s0), fmt_reg(s2)),
+                0x104 => format!("F2F {}, {}", fmt_reg(dst), fmt_reg(s1)),
+                0x105 => format!("F2I {}, {}", fmt_reg(dst), fmt_reg(s1)),
+                0x106 => format!("I2F {}, {}", fmt_reg(dst), fmt_reg(s1)),
+                0x107 => format!("FRND {}, {}", fmt_reg(dst), fmt_reg(s1)),
+                0x108 => format!("MUFU {}, {}", fmt_reg(dst), fmt_reg(s1)),
+                0x109 => format!("POPC {}, {}", fmt_reg(dst), fmt_reg(s1)),
                 _ => format!(
                     ".raw 0x{:08x} 0x{:08x} 0x{:08x} 0x{:08x}",
                     chunk[0], chunk[1], chunk[2], chunk[3]

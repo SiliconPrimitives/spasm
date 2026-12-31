@@ -8,6 +8,7 @@
 pub mod ast;
 pub mod ir;
 pub mod lexer;
+pub mod lower_nv;
 pub mod lower_rdna;
 pub mod lower_x86_64;
 pub mod opt;
@@ -188,6 +189,8 @@ where
         lower_x86_64::lower_to_x86_64(&checked, arch)
     } else if arch.is_rdna35() || arch.is_rdna4() {
         lower_rdna::lower_to_rdna(&checked, arch)
+    } else if arch.is_nvidia() {
+        lower_nv::lower_to_nv(&checked, arch)
     } else {
         Err(LangError::new(
             0,
@@ -466,6 +469,7 @@ mod tests {
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
             Arch::X86_64Avx2,
+            Arch::NvTuringSm75,
         ] {
             for defs in [vec![], vec![("HAS_WEIGHT".to_owned(), "1".to_owned())]] {
                 let bc = compile_to_bytecode(RMS_NORM_SPCL, arch, &defs)
@@ -483,6 +487,7 @@ mod tests {
                 Arch::Rdna4Gfx1201,
                 Arch::X86_64Avx512,
                 Arch::X86_64Avx2,
+                Arch::NvTuringSm75,
             ] {
                 let bc = compile_to_bytecode(src, arch, &[])
                     .unwrap_or_else(|e| panic!("failed for {}: {e}", arch.model()));
@@ -547,6 +552,7 @@ mod tests {
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
             Arch::X86_64Avx2,
+            Arch::NvTuringSm75,
         ] {
             let bc = compile_to_bytecode(src, arch, &[]).unwrap();
             assert!(!bc.is_empty());
@@ -632,6 +638,7 @@ mod tests {
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
             Arch::X86_64Avx2,
+            Arch::NvTuringSm75,
         ] {
             let bc = compile_to_bytecode(src, arch, &[])
                 .unwrap_or_else(|e| panic!("failed for {}: {e}", arch.model()));
@@ -708,7 +715,13 @@ mod tests {
                 other => Err(format!("not found: {other}")),
             }
         };
-        for arch in [Arch::Rdna35Gfx1150, Arch::Rdna4Gfx1201, Arch::X86_64Avx512, Arch::X86_64Avx2] {
+        for arch in [
+            Arch::Rdna35Gfx1150,
+            Arch::Rdna4Gfx1201,
+            Arch::X86_64Avx512,
+            Arch::X86_64Avx2,
+            Arch::NvTuringSm75,
+        ] {
             let bc = compile_to_bytecode_with_includes(Some("main.spcl"), main, arch, &[], resolver)
                 .unwrap();
             assert!(!bc.is_empty());
@@ -758,6 +771,7 @@ mod tests {
                 Arch::Rdna4Gfx1201,
                 Arch::X86_64Avx512,
                 Arch::X86_64Avx2,
+                Arch::NvTuringSm75,
             ] {
                 let bc = compile_to_bytecode(src, arch, &defs)
                     .unwrap_or_else(|e| panic!("failed op={op} arch={}: {e}", arch.model()));
@@ -784,6 +798,7 @@ mod tests {
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
             Arch::X86_64Avx2,
+            Arch::NvTuringSm75,
         ] {
             let bc = compile_to_bytecode(src, arch, &[])
                 .unwrap_or_else(|e| panic!("failed u16/i16 arch={}: {e}", arch.model()));
@@ -811,6 +826,7 @@ mod tests {
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
             Arch::X86_64Avx2,
+            Arch::NvTuringSm75,
         ] {
             let bc = compile_to_bytecode(src, arch, &[])
                 .unwrap_or_else(|e| panic!("failed u8/i8/mul_hi arch={}: {e}", arch.model()));

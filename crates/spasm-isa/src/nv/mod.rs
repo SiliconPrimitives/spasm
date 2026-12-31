@@ -50,6 +50,34 @@ fn max_gpr_in_inst(w: [u32; 4]) -> u32 {
             note(inst.get_bits(24, 31) as u8, if op12 == 0x986 { 2 } else { 1 });
             note(inst.get_bits(32, 39) as u8, cnt);
         }
+        0x98c => {
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(32, 39) as u8, 1);
+        }
+        0x389 => {
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(32, 39) as u8, 1);
+            note(inst.get_bits(64, 71) as u8, 1);
+        }
+        0x589 => {
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(32, 39) as u8, 1);
+        }
+        0x989 => {
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(64, 71) as u8, 1);
+        }
+        0xf89 => {
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(24, 31) as u8, 1);
+        }
+        0x806 => {
+            note(inst.get_bits(16, 23) as u8, 1);
+        }
         0xb82 => {
             let mt = inst.get_bits(73, 75) as u8;
             let cnt = match mt {
@@ -60,12 +88,23 @@ fn max_gpr_in_inst(w: [u32; 4]) -> u32 {
             note(inst.get_bits(16, 23) as u8, cnt);
         }
         _ => {
+            let form = inst.get_bits(9, 11) as u8;
             // Standard ALU instructions write dst in 16..23 (IMAD.WIDE writes 2 regs)
             if op9 != 0x00c && op9 != 0x00b {
                 let cnt = if op9 == 0x025 { 2 } else { 1 };
                 note(inst.get_bits(16, 23) as u8, cnt);
             }
             note(inst.get_bits(24, 31) as u8, 1);
+            if form == 1 {
+                note(inst.get_bits(32, 39) as u8, 1);
+            }
+            if form == 1 || form == 2 || form == 3 || form == 4 || form == 5 {
+                let has_s2 = matches!(op9, 0x010 | 0x012 | 0x016 | 0x019 | 0x023 | 0x024 | 0x025 | 0x026);
+                if has_s2 {
+                    let s2_cnt = if op9 == 0x025 && (form == 1 || form == 4 || form == 5) { 2 } else { 1 };
+                    note(inst.get_bits(64, 71) as u8, s2_cnt);
+                }
+            }
         }
     }
     hi
@@ -212,5 +251,42 @@ loop:
         assert_eq!(lowered.words.len(), 5 * 4);
         let dis = disassemble_to_string(&lowered.words).unwrap();
         assert!(dis.contains("@P0 BRA -48"), "unexpected dis:\n{dis}");
+    }
+
+    #[test]
+    fn assemble_sm75_extended_spcl_ops() {
+        let src = r#"
+.arch sm75
+.lds 256
+    SHFL.BFLY R2, R1, 16, 0x1f
+    SHFL.IDX R3, R1, R0, 0x1f
+    ISETP.NE.U32.AND P0, PT, R2, RZ, PT
+    VOTE.ANY R4, P1, P0
+    POPC R5, R4
+    SEL R6, R2, R3, P0
+    FMNMX R7, R2, R3, PT
+    FMNMX R8, R2, R3, !PT
+    IMNMX.S32 R9, R2, R3, PT
+    F2I.S32.F32.RZ R10, R7
+    I2F.F32.S32.RN R11, R10
+    F2F.F16.F32.RN R12, R11
+    F2F.F32.F16.RN R13, R12
+    FRND.F32.RM R14, R13
+    PRMT R15, R2, 0x3210, R3
+    IADD3 R16, P2, R2, R3, RZ
+    IADD3.X R17, R4, R5, RZ, P2
+    SHF.R.S32.W.HI R18, RZ, 3, R17
+    ATOMS.ADD.U32 R19, [R0 + 16], R1
+    EXIT
+"#;
+        let bc = assemble(src, Some(Arch::NvTuringSm75)).unwrap();
+        let lowered = lower_detailed(&bc).unwrap();
+        assert_eq!(lowered.words.len(), 20 * 4);
+        assert!(lowered.reg_count >= 24); // max R19 -> 20 + 2 = 22 -> align 8 = 24
+        let dis = disassemble_to_string(&lowered.words).unwrap();
+        assert!(dis.contains("SHFL.BFLY"));
+        assert!(dis.contains("VOTE"));
+        assert!(dis.contains("POPC"));
+        assert!(dis.contains("ATOMS"));
     }
 }
