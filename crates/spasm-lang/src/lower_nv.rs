@@ -1117,13 +1117,23 @@ impl<'a> NvEmitter<'a> {
                     MathOp::Log2 => self.line(format!("MUFU.LG2 R{d}, {sr}")),
                     MathOp::Tanh => self.line(format!("MUFU.TANH R{d}, {sr}")),
                     MathOp::Sin => {
-                        // MUFU.SIN takes turns (radians / (2*pi)) on SM75.
-                        self.line(format!("FMUL R5, {sr}, 0x3e22f983"));
+                        // Cody-Waite range reduction into [-0.5, 0.5] turns before MUFU.SIN:
+                        //   k = round(x / (2*pi))
+                        //   r = fma(k, two_pi_hi - 2*pi, fma(k, -two_pi_hi, x))
+                        //   t = r / (2*pi)
+                        self.line(format!("FMUL R6, {sr}, 0x3e22f983"));
+                        self.line("FRND.F32.RN R6, R6");
+                        self.line(format!("FFMA R5, R6, 0xc0c90fdb, {sr}"));
+                        self.line("FFMA R5, R6, 0x343bbd2e, R5");
+                        self.line("FMUL R5, R5, 0x3e22f983");
                         self.line(format!("MUFU.SIN R{d}, R5"));
                     }
                     MathOp::Cos => {
-                        // MUFU.COS takes turns (radians / (2*pi)) on SM75.
-                        self.line(format!("FMUL R5, {sr}, 0x3e22f983"));
+                        self.line(format!("FMUL R6, {sr}, 0x3e22f983"));
+                        self.line("FRND.F32.RN R6, R6");
+                        self.line(format!("FFMA R5, R6, 0xc0c90fdb, {sr}"));
+                        self.line("FFMA R5, R6, 0x343bbd2e, R5");
+                        self.line("FMUL R5, R5, 0x3e22f983");
                         self.line(format!("MUFU.COS R{d}, R5"));
                     }
                     MathOp::Floor => self.line(format!("FRND.F32.RM R{d}, {sr}")),

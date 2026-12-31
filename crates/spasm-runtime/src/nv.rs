@@ -1341,7 +1341,9 @@ impl NvDevice {
         kernarg_size: u32,
     ) -> Result<NvKernel, RuntimeError> {
         let code_bytes = words.len() * 4;
-        let buf_size = align_up(code_bytes.max(256), 4096);
+        // Include a trailing 4 KiB guard page so Turing's SM instruction prefetcher
+        // (GPCCLIENT_GCC) never faults past the end of the mapped code buffer.
+        let buf_size = align_up(code_bytes + 4096, 4096);
         let code_buf = self.alloc_buffer(buf_size, MemKind::DeviceVisible)?;
         unsafe {
             ptr::write_bytes(code_buf.host_ptr, 0, buf_size);

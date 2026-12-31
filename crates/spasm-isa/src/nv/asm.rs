@@ -214,10 +214,10 @@ fn split_operands(s: &str) -> Vec<&str> {
 
 /// Lightweight dependency tracker for automatic Turing `sm_75` barrier/stall scheduling.
 struct AutoSched {
-    /// For each GPR 0..255: optional pending variable-latency write barrier `0..6`.
-    gpr_wr_bar: [Option<u8>; 256],
-    /// For each GPR 0..255: optional pending decoupled read barrier `0..6` (e.g. STG/STS).
-    gpr_rd_bar: [Option<u8>; 256],
+    /// For each GPR 0..255: bitmask of pending variable-latency write barriers (`0..6`).
+    gpr_wr_bar: [u8; 256],
+    /// For each GPR 0..255: bitmask of pending decoupled read barriers (`0..6`) for WAR tracking.
+    gpr_rd_bar: [u8; 256],
     /// Next rotating scoreboard barrier index (`0..6`).
     next_bar: u8,
     /// Last instructions' fixed-latency destination GPRs `(base, count, cycles_needed)`.
@@ -229,8 +229,8 @@ struct AutoSched {
 impl AutoSched {
     fn new() -> Self {
         Self {
-            gpr_wr_bar: [None; 256],
-            gpr_rd_bar: [None; 256],
+            gpr_wr_bar: [0; 256],
+            gpr_rd_bar: [0; 256],
             next_bar: 0,
             prev_writes: Vec::new(),
             pred_pending: [0; 8],
@@ -240,9 +240,7 @@ impl AutoSched {
     fn all_pending_bar_mask(&self) -> u8 {
         let mut mask = 0u8;
         for &slot in self.gpr_wr_bar.iter().chain(self.gpr_rd_bar.iter()) {
-            if let Some(b) = slot {
-                mask |= 1u8 << b;
-            }
+            mask |= slot;
         }
         mask
     }
@@ -262,18 +260,15 @@ impl AutoSched {
         if mask == 0 {
             return;
         }
+        let keep = !mask;
         for slot in self.gpr_wr_bar.iter_mut().chain(self.gpr_rd_bar.iter_mut()) {
-            if let Some(b) = *slot {
-                if (mask & (1u8 << b)) != 0 {
-                    *slot = None;
-                }
-            }
+            *slot &= keep;
         }
     }
 
     fn clear_all(&mut self) {
-        self.gpr_wr_bar = [None; 256];
-        self.gpr_rd_bar = [None; 256];
+        self.gpr_wr_bar = [0; 256];
+        self.gpr_rd_bar = [0; 256];
         self.prev_writes.clear();
         self.pred_pending = [0; 8];
     }
@@ -282,12 +277,7 @@ impl AutoSched {
         let b = self.next_bar;
         self.next_bar = (self.next_bar + 1) % 6;
         let bit = 1u8 << b;
-        let in_use = self
-            .gpr_wr_bar
-            .iter()
-            .chain(self.gpr_rd_bar.iter())
-            .any(|&slot| slot == Some(b));
-        if in_use {
+        if (self.all_pending_bar_mask() & bit) != 0 {
             self.retire_bars(bit);
             (b, bit)
         } else {
@@ -303,9 +293,7 @@ impl AutoSched {
                 continue;
             }
             for r in base..base.saturating_add(cnt) {
-                if let Some(b) = self.gpr_wr_bar[r as usize] {
-                    mask |= 1u8 << b;
-                }
+                mask |= self.gpr_wr_bar[r as usize];
             }
         }
         // WAW on variable-latency write barriers + WAR on decoupled read barriers
@@ -314,12 +302,8 @@ impl AutoSched {
                 continue;
             }
             for r in base..base.saturating_add(cnt) {
-                if let Some(b) = self.gpr_wr_bar[r as usize] {
-                    mask |= 1u8 << b;
-                }
-                if let Some(b) = self.gpr_rd_bar[r as usize] {
-                    mask |= 1u8 << b;
-                }
+                mask |= self.gpr_wr_bar[r as usize];
+                mask |= self.gpr_rd_bar[r as usize];
             }
         }
         self.retire_bars(mask);
@@ -390,19 +374,32 @@ impl AutoSched {
             return;
         }
         for r in base..base.saturating_add(cnt) {
-            self.gpr_wr_bar[r as usize] = None;
+            self.gpr_wr_bar[r as usize] = 0;
         }
         self.prev_writes.push((base, cnt, latency));
     }
 
     fn record_var_write(&mut self, base: u8, cnt: u8) -> (u8, u8) {
         let (b, reuse_wt) = self.alloc_bar();
+        let bit = 1u8 << b;
         if base != 255 {
             for r in base..base.saturating_add(cnt) {
-                self.gpr_wr_bar[r as usize] = Some(b);
+                self.gpr_wr_bar[r as usize] |= bit;
             }
         }
         (b, reuse_wt)
+    }
+
+    fn record_reads_on_bar(&mut self, read_regs: &[(u8, u8)], b: u8) {
+        let bit = 1u8 << b;
+        for &(base, cnt) in read_regs {
+            if base == 255 {
+                continue;
+            }
+            for r in base..base.saturating_add(cnt) {
+                self.gpr_rd_bar[r as usize] |= bit;
+            }
+        }
     }
 
     fn record_decoupled_reads(&mut self, read_regs: &[(u8, u8)]) -> (Option<u8>, u8) {
@@ -411,14 +408,7 @@ impl AutoSched {
             return (None, 0);
         }
         let (b, reuse_wt) = self.alloc_bar();
-        for &(base, cnt) in read_regs {
-            if base == 255 {
-                continue;
-            }
-            for r in base..base.saturating_add(cnt) {
-                self.gpr_rd_bar[r as usize] = Some(b);
-            }
-        }
+        self.record_reads_on_bar(read_regs, b);
         (Some(b), reuse_wt)
     }
 
@@ -1074,9 +1064,8 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
                 reads.push((data, 1));
                 if dst != 255 {
                     var_write = Some((dst, 1));
-                } else {
-                    decoupled_read = true;
                 }
+                decoupled_read = true;
                 let sc = manual_sched.unwrap_or(Sched::default());
                 Emitted::Raw(encode_atoms(guard, dst, addr, off, data, aop, aty, sc))
             }
@@ -1204,6 +1193,7 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
                 let scope = parse_mem_scope(&parts[1..]);
                 reads.push((addr, 2));
                 var_write = Some((dst, mt.regs()));
+                decoupled_read = true;
                 let sc = manual_sched.unwrap_or(Sched::default());
                 Emitted::Raw(encode_ldg(guard, dst, addr, off, mt, scope, sc))
             }
@@ -1233,6 +1223,7 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
                 let mt = parse_mem_type(&parts[1..]);
                 reads.push((addr, 1));
                 var_write = Some((dst, mt.regs()));
+                decoupled_read = true;
                 let sc = manual_sched.unwrap_or(Sched::default());
                 Emitted::Raw(encode_lds(guard, dst, addr, off, mt, sc))
             }
@@ -1328,6 +1319,12 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
                 extra_wt |= rwt;
                 b
             } else {
+                // Non-LSU variable-latency ops (MUFU, SHFL, F2F/F2I/I2F/FRND, POPC) also read
+                // operands asynchronously; track WAR on their write barrier (which always completes
+                // after source reads) without allocating a separate rd_bar.
+                if let Some(wb) = wr_bar {
+                    sched_state.record_reads_on_bar(&reads, wb);
+                }
                 None
             };
             let wt_mask = wt_mask | extra_wt;
