@@ -36,9 +36,14 @@ impl GpuNodeInfo {
         spasm_isa::Arch::from_u32(self.gfx_target_version)
     }
 
-    /// True if this device is a host CPU rather than a KFD GPU.
+    /// True if this device is a host CPU rather than a GPU.
     pub fn is_cpu(&self) -> bool {
         self.arch().is_some_and(spasm_isa::Arch::is_cpu)
+    }
+
+    /// True if this device is an NVIDIA GPU managed via `/dev/nvidiactl`.
+    pub fn is_nvidia(&self) -> bool {
+        self.arch().is_some_and(spasm_isa::Arch::is_nvidia)
     }
 
     /// Lowercase PCI bus ID formatted as `"domain:bus:device.function"` (e.g. `"0000:09:00.0"`),
@@ -215,7 +220,7 @@ fn is_apu_sysfs_fallback(
 }
 
 /// Detect whether any DRM display connector attached to `renderD<minor>` is connected.
-fn render_node_has_connected_display(render_minor: u32) -> bool {
+pub(crate) fn render_node_has_connected_display(render_minor: u32) -> bool {
     let drm_dir = format!("/sys/class/drm/renderD{render_minor}/device/drm");
     let Ok(entries) = fs::read_dir(&drm_dir) else {
         return false;

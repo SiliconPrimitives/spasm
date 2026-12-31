@@ -1067,6 +1067,22 @@ fn assemble_expanded(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>
     }
 
     let mut arch = default_arch;
+    // Detect NVIDIA `.arch` early so the Turing SASS assembler handles the expanded stream directly.
+    for raw_line in source.lines() {
+        let s = strip_comment(raw_line);
+        if let Some(rest) = s.strip_prefix(".arch") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Some(parsed) = parse_arch_name(tok) {
+                    arch = Some(parsed);
+                }
+            }
+        }
+    }
+    if let Some(a) = arch {
+        if a.is_nvidia() {
+            return crate::nv::asm::assemble_sm75(source, a);
+        }
+    }
     let mut lds_bytes: u32 = 0;
     let mut kernarg_size: u32 = 0;
     let mut wg_dims: u8 = 1;

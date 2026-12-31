@@ -2,6 +2,7 @@ pub mod asm;
 mod asm_rdna;
 mod asm_rdna35;
 mod decode_rdna;
+pub mod nv;
 pub mod pack;
 pub mod preprocess;
 pub mod rdna35;
@@ -32,6 +33,7 @@ pub enum Arch {
     X86_64Baseline = 0x0086_0000,
     X86_64Avx2 = 0x0086_0002,
     X86_64Avx512 = 0x0086_0005,
+    NvTuringSm75 = 0x0075_0000,
 }
 
 impl Arch {
@@ -46,6 +48,7 @@ impl Arch {
             0x0086_0000 => Some(Self::X86_64Baseline),
             0x0086_0002 => Some(Self::X86_64Avx2),
             0x0086_0005 => Some(Self::X86_64Avx512),
+            0x0075_0000 => Some(Self::NvTuringSm75),
             _ => None,
         }
     }
@@ -61,6 +64,7 @@ impl Arch {
             "x86_64" | "x86-64" | "amd64" => Some(Self::X86_64Baseline),
             "x86_64_avx2" | "x86-64-avx2" | "avx2" => Some(Self::X86_64Avx2),
             "x86_64_avx512" | "x86-64-avx512" | "avx512" => Some(Self::X86_64Avx512),
+            "sm75" | "sm_75" | "turing" | "tu116" | "nv_sm75" => Some(Self::NvTuringSm75),
             _ => None,
         }
     }
@@ -74,6 +78,7 @@ impl Arch {
             | Self::Rdna4Gfx1200
             | Self::Rdna4Gfx1201 => "amd",
             Self::X86_64Baseline | Self::X86_64Avx2 | Self::X86_64Avx512 => "cpu",
+            Self::NvTuringSm75 => "nvidia",
         }
     }
 
@@ -86,6 +91,7 @@ impl Arch {
             | Self::Rdna4Gfx1200
             | Self::Rdna4Gfx1201 => "rdna",
             Self::X86_64Baseline | Self::X86_64Avx2 | Self::X86_64Avx512 => "x86_64",
+            Self::NvTuringSm75 => "turing",
         }
     }
 
@@ -99,6 +105,7 @@ impl Arch {
             Self::X86_64Baseline => "x86_64",
             Self::X86_64Avx2 => "avx2",
             Self::X86_64Avx512 => "avx512",
+            Self::NvTuringSm75 => "sm75",
         }
     }
 
@@ -113,6 +120,7 @@ impl Arch {
             Self::X86_64Baseline => "x86_64",
             Self::X86_64Avx2 => "x86_64_avx2",
             Self::X86_64Avx512 => "x86_64_avx512",
+            Self::NvTuringSm75 => "sm75",
         }
     }
 
@@ -127,6 +135,7 @@ impl Arch {
             Self::X86_64Baseline => &["cpu/x86_64", "cpu", "common"],
             Self::X86_64Avx2 => &["cpu/x86_64/avx2", "cpu/x86_64", "cpu", "common"],
             Self::X86_64Avx512 => &["cpu/x86_64/avx512", "cpu/x86_64/avx2", "cpu/x86_64", "cpu", "common"],
+            Self::NvTuringSm75 => &["nvidia/turing/sm75", "nvidia/turing", "nvidia", "common"],
         }
     }
 
@@ -168,6 +177,10 @@ impl Arch {
         self.is_x86_64()
     }
 
+    pub fn is_nvidia(self) -> bool {
+        matches!(self, Self::NvTuringSm75)
+    }
+
     /// True if a device running `self` can execute bytecode compiled for `kernel_arch`.
     pub fn can_execute(self, kernel_arch: Arch) -> bool {
         match (self, kernel_arch) {
@@ -176,6 +189,7 @@ impl Arch {
             (Self::X86_64Avx512, b) if b.is_x86_64() => true,
             (Self::X86_64Avx2, Self::X86_64Baseline | Self::X86_64Avx2) => true,
             (Self::X86_64Baseline, Self::X86_64Baseline) => true,
+            (Self::NvTuringSm75, Self::NvTuringSm75) => true,
             _ => false,
         }
     }
@@ -325,6 +339,18 @@ pub enum Op {
         kind: u8,
         label: u32,
     },
+    /// Pre-encoded 128-bit NVIDIA SASS instruction (`[u32; 4]`).
+    NvRaw {
+        words: [u32; 4],
+    },
+    /// Symbolic NVIDIA SASS branch (`BRA`) resolved at lowering time.
+    NvBranch {
+        pred: u8,
+        pred_inv: bool,
+        delay: u8,
+        wt_mask: u8,
+        label: u32,
+    },
 }
 
 const BYTECODE_MAGIC: [u8; 4] = *b"SPMB";
@@ -351,6 +377,8 @@ const TAG_RDNA35_RAW: u8 = 0x30;
 const TAG_RDNA35_BRANCH_RAW: u8 = 0x31;
 const TAG_X86_64_RAW: u8 = 0x40;
 const TAG_X86_64_BRANCH: u8 = 0x41;
+const TAG_NV_RAW: u8 = 0x50;
+const TAG_NV_BRANCH: u8 = 0x51;
 
 /// Programmatic kernel builder emitting a flat instruction stream into bytecode.
 #[derive(Debug, Clone)]
@@ -786,6 +814,38 @@ impl Builder {
         Ok(())
     }
 
+    pub fn emit_nv_raw(&mut self, words: [u32; 4]) -> Result<(), IsaError> {
+        if !self.arch.is_nvidia() {
+            return Err(IsaError::UnsupportedArch(self.arch as u32));
+        }
+        self.ops.push(Op::NvRaw { words });
+        Ok(())
+    }
+
+    pub fn emit_nv_branch(
+        &mut self,
+        pred: u8,
+        pred_inv: bool,
+        delay: u8,
+        wt_mask: u8,
+        label: u32,
+    ) -> Result<(), IsaError> {
+        if !self.arch.is_nvidia() {
+            return Err(IsaError::UnsupportedArch(self.arch as u32));
+        }
+        if label >= self.next_label {
+            return Err(IsaError::InvalidInstruction("unknown branch target label"));
+        }
+        self.ops.push(Op::NvBranch {
+            pred,
+            pred_inv,
+            delay,
+            wt_mask,
+            label,
+        });
+        Ok(())
+    }
+
     /// Serialize the instruction stream into flat `spasm` bytecode.
     pub fn finalize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(24 + self.ops.len() * 10);
@@ -1013,6 +1073,25 @@ impl Builder {
                 Op::X86_64Branch { kind, label } => {
                     out.push(TAG_X86_64_BRANCH);
                     out.push(kind);
+                    out.extend_from_slice(&label.to_le_bytes());
+                }
+                Op::NvRaw { words } => {
+                    out.push(TAG_NV_RAW);
+                    for w in words {
+                        out.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+                Op::NvBranch {
+                    pred,
+                    pred_inv,
+                    delay,
+                    wt_mask,
+                    label,
+                } => {
+                    out.push(TAG_NV_BRANCH);
+                    out.push((pred & 7) | ((pred_inv as u8) << 3));
+                    out.push(delay);
+                    out.push(wt_mask);
                     out.extend_from_slice(&label.to_le_bytes());
                 }
             }
@@ -1565,6 +1644,28 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
                 let label = read_u32(bytes, &mut pos)?;
                 ops.push(Op::X86_64Branch { kind, label });
             }
+            TAG_NV_RAW => {
+                let w0 = read_u32(bytes, &mut pos)?;
+                let w1 = read_u32(bytes, &mut pos)?;
+                let w2 = read_u32(bytes, &mut pos)?;
+                let w3 = read_u32(bytes, &mut pos)?;
+                ops.push(Op::NvRaw {
+                    words: [w0, w1, w2, w3],
+                });
+            }
+            TAG_NV_BRANCH => {
+                let p = read_u8(bytes, &mut pos)?;
+                let delay = read_u8(bytes, &mut pos)?;
+                let wt_mask = read_u8(bytes, &mut pos)?;
+                let label = read_u32(bytes, &mut pos)?;
+                ops.push(Op::NvBranch {
+                    pred: p & 7,
+                    pred_inv: (p & 8) != 0,
+                    delay,
+                    wt_mask,
+                    label,
+                });
+            }
             _ => return Err(IsaError::InvalidBytecode("unknown instruction tag")),
         }
     }
@@ -1622,7 +1723,18 @@ pub fn bytecode_arch(bytes: &[u8]) -> Result<Arch, IsaError> {
 /// Lower `spasm` bytecode for its target architecture (RDNA 3.5, RDNA4, or x86-64).
 pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredKernel, IsaError> {
     let arch = bytecode_arch(bytecode)?;
-    if arch.is_x86_64() {
+    if arch.is_nvidia() {
+        let l = nv::lower_detailed(bytecode)?;
+        Ok(LoweredKernel {
+            arch,
+            words: l.words,
+            code: Vec::new(),
+            vgpr_count: l.reg_count,
+            lds_bytes: l.lds_bytes,
+            kernarg_size: l.kernarg_size,
+            kernel_flags: l.kernel_flags,
+        })
+    } else if arch.is_x86_64() {
         let l = x86_64::lower_detailed(bytecode)?;
         Ok(LoweredKernel {
             arch,
@@ -1683,7 +1795,9 @@ pub fn lower_to_words(bytecode: &[u8]) -> Result<(Vec<u32>, u32, u32, u32), IsaE
 /// Disassemble `spasm` bytecode by lowering it to native machine code and decoding it.
 pub fn disassemble_bytecode(bytecode: &[u8]) -> Result<String, IsaError> {
     let l = lower_detailed(bytecode)?;
-    if l.arch.is_x86_64() {
+    if l.arch.is_nvidia() {
+        nv::disassemble_to_string(&l.words)
+    } else if l.arch.is_x86_64() {
         x86_64::disassemble_to_string(&l.code)
     } else if l.arch.is_rdna35() {
         rdna35::disassemble_to_string(&l.words, false)

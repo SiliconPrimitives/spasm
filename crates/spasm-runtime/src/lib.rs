@@ -1,6 +1,7 @@
 pub mod aql;
 pub mod cpu;
 pub mod kfd;
+pub mod nv;
 pub mod pm4;
 pub mod topology;
 
@@ -114,6 +115,10 @@ impl Context {
             }
         }
 
+        for nv_gpu in nv::discover_nvidia_gpus() {
+            gpus.push(nv_gpu);
+        }
+
         if let Some(cpu_info) = cpu::discover_cpu() {
             gpus.push(cpu_info);
         }
@@ -146,6 +151,9 @@ impl Context {
         if info.is_cpu() {
             let avail = topology::system_mem_available();
             return Ok(if avail > 0 { avail } else { info.vram_bytes });
+        }
+        if info.is_nvidia() {
+            return nv::query_available_vram(info.node_id, info.gpu_id).or(Ok(info.vram_bytes));
         }
         let mut args = KfdIoctlGetAvailableMemoryArgs {
             available: 0,
@@ -332,12 +340,13 @@ pub(crate) struct SignalPage {
 
 unsafe impl Send for SignalPage {}
 
-/// An open KFD GPU device bound to its `/dev/dri/renderD*` VM.
+/// An open GPU (KFD or NVIDIA) or host CPU device.
 pub struct Device {
     ctx: Arc<Context>,
     info: GpuNodeInfo,
     drm_fd: c_int,
     va_alloc: Mutex<VaAllocator>,
+    nv: Option<Arc<nv::NvDevice>>,
 }
 
 impl Device {
@@ -348,6 +357,17 @@ impl Device {
                 info,
                 drm_fd: -1,
                 va_alloc: Mutex::new(VaAllocator::new(0, 0)),
+                nv: None,
+            }));
+        }
+        if info.is_nvidia() {
+            let nv_dev = nv::NvDevice::open(&info)?;
+            return Ok(Arc::new(Self {
+                ctx,
+                info,
+                drm_fd: -1,
+                va_alloc: Mutex::new(VaAllocator::new(0, 0)),
+                nv: Some(nv_dev),
             }));
         }
         let render_path = CString::new(format!("/dev/dri/renderD{}", info.drm_render_minor))
@@ -434,6 +454,7 @@ impl Device {
             info,
             drm_fd,
             va_alloc: Mutex::new(VaAllocator::new(ap.gpuvm_base, ap.gpuvm_limit)),
+            nv: None,
         }))
     }
 
@@ -447,6 +468,10 @@ impl Device {
 
     pub fn is_cpu(&self) -> bool {
         self.info.is_cpu()
+    }
+
+    pub fn is_nvidia(&self) -> bool {
+        self.info.is_nvidia()
     }
 
     pub fn alloc_buffer(self: &Arc<Self>, size: usize) -> Result<GpuBuffer, RuntimeError> {
@@ -477,6 +502,7 @@ impl Device {
             reserve_size: alloc_size,
             is_gtt: false,
             mapped_gpus: Mutex::new(Vec::new()),
+            nv_buf: None,
         })
     }
 
@@ -490,6 +516,23 @@ impl Device {
         }
         if self.is_cpu() {
             return self.alloc_cpu_buffer(size);
+        }
+        if let Some(nv_dev) = &self.nv {
+            let nb = nv_dev.alloc_buffer(size, kind)?;
+            let gpu_va = nb.gpu_va;
+            let host_ptr = nb.host_ptr;
+            let actual_size = nb.size;
+            return Ok(GpuBuffer {
+                dev: Arc::clone(self),
+                handle: 0,
+                gpu_va,
+                host_ptr,
+                size: actual_size,
+                reserve_size: actual_size,
+                is_gtt: false,
+                mapped_gpus: Mutex::new(Vec::new()),
+                nv_buf: Some(nb),
+            });
         }
         let gtt_cached_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
             | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
@@ -738,6 +781,7 @@ impl Device {
             reserve_size,
             is_gtt,
             mapped_gpus: Mutex::new(gpu_ids),
+            nv_buf: None,
         })
     }
 
@@ -768,6 +812,13 @@ impl Device {
             let ck = cpu::CpuKernel::from_code(&l.code, l.lds_bytes)?;
             return Ok(Kernel {
                 inner: KernelInner::Cpu(Arc::new(ck)),
+                lds_bytes: l.lds_bytes,
+            });
+        }
+        if let Some(nv_dev) = &self.nv {
+            let nk = nv_dev.load_kernel(&l.words, l.vgpr_count, l.lds_bytes, l.kernarg_size)?;
+            return Ok(Kernel {
+                inner: KernelInner::Nv(nk),
                 lds_bytes: l.lds_bytes,
             });
         }
@@ -816,7 +867,7 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if self.is_cpu() {
+        if self.is_cpu() || self.is_nvidia() {
             return;
         }
         unsafe {
@@ -835,6 +886,7 @@ pub struct GpuBuffer {
     reserve_size: usize,
     is_gtt: bool,
     mapped_gpus: Mutex<Vec<u32>>,
+    nv_buf: Option<nv::NvBuffer>,
 }
 
 unsafe impl Send for GpuBuffer {}
@@ -970,6 +1022,10 @@ impl GpuBuffer {
 
 impl Drop for GpuBuffer {
     fn drop(&mut self) {
+        if self.nv_buf.is_some() {
+            // NvBuffer's own Drop unmaps GPU/CPU VA and frees the RM handle.
+            return;
+        }
         if self.dev.is_cpu() {
             unsafe {
                 munmap(self.host_ptr as *mut c_void, self.reserve_size);
@@ -1017,6 +1073,7 @@ enum KernelInner {
         wave64: bool,
     },
     Cpu(Arc<cpu::CpuKernel>),
+    Nv(nv::NvKernel),
 }
 
 pub struct Kernel {
@@ -1029,6 +1086,7 @@ impl Kernel {
         match &self.inner {
             KernelInner::Gpu { code_buf, .. } => code_buf.gpu_va(),
             KernelInner::Cpu(ck) => ck.entry_va(),
+            KernelInner::Nv(nk) => nk.code_buf.gpu_va,
         }
     }
 
@@ -1036,6 +1094,7 @@ impl Kernel {
         match &self.inner {
             KernelInner::Gpu { code_buf, .. } => code_buf.gpu_va() + rdna4::CODE_ENTRY_OFFSET as u64,
             KernelInner::Cpu(ck) => ck.entry_va(),
+            KernelInner::Nv(nk) => nk.code_buf.gpu_va,
         }
     }
 
@@ -1046,51 +1105,62 @@ impl Kernel {
     pub fn rsrc1(&self) -> u32 {
         match &self.inner {
             KernelInner::Gpu { rsrc1, .. } => *rsrc1,
-            KernelInner::Cpu(_) => 0,
+            KernelInner::Cpu(_) | KernelInner::Nv(_) => 0,
         }
     }
 
     pub fn rsrc2(&self) -> u32 {
         match &self.inner {
             KernelInner::Gpu { rsrc2, .. } => *rsrc2,
-            KernelInner::Cpu(_) => 0,
+            KernelInner::Cpu(_) | KernelInner::Nv(_) => 0,
         }
     }
 
     pub fn rsrc3(&self) -> u32 {
         match &self.inner {
             KernelInner::Gpu { rsrc3, .. } => *rsrc3,
-            KernelInner::Cpu(_) => 0,
+            KernelInner::Cpu(_) | KernelInner::Nv(_) => 0,
         }
     }
 
     pub fn is_wave64(&self) -> bool {
         match &self.inner {
             KernelInner::Gpu { wave64, .. } => *wave64,
-            KernelInner::Cpu(_) => false,
+            KernelInner::Cpu(_) | KernelInner::Nv(_) => false,
         }
     }
 
     pub(crate) fn as_cpu(&self) -> Option<&Arc<cpu::CpuKernel>> {
         match &self.inner {
             KernelInner::Cpu(ck) => Some(ck),
-            KernelInner::Gpu { .. } => None,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_nv(&self) -> Option<&nv::NvKernel> {
+        match &self.inner {
+            KernelInner::Nv(nk) => Some(nk),
+            _ => None,
         }
     }
 }
 
-/// User-mode execution queue (PM4 compute, HSA AQL compute, SDMA copy, or host CPU pool).
+/// User-mode execution queue (PM4 compute, HSA AQL compute, SDMA copy, NVIDIA GPFIFO, or host CPU pool).
 pub enum Queue {
     Aql(AqlQueue),
     Pm4(pm4::Pm4Queue),
     Copy(SdmaQueue),
     Cpu(cpu::CpuQueue),
+    Nv(nv::NvQueue),
 }
 
 impl Queue {
     fn new(dev: Arc<Device>, kind: QueueKind) -> Result<Self, RuntimeError> {
         if dev.is_cpu() {
             return Ok(Self::Cpu(cpu::CpuQueue::new(kind, dev.info.cu_count)));
+        }
+        if let Some(nv_dev) = &dev.nv {
+            return Ok(Self::Nv(nv::NvQueue::new(Arc::clone(nv_dev), kind)?));
         }
         match kind {
             QueueKind::Compute => {
@@ -1113,6 +1183,7 @@ impl Queue {
             Self::Pm4(q) => q.flush(),
             Self::Copy(q) => q.flush(),
             Self::Cpu(q) => q.flush(),
+            Self::Nv(q) => q.flush(),
         }
     }
 
@@ -1128,6 +1199,10 @@ impl Queue {
                 q.sync(timeout_ms)?;
                 Ok(0)
             }
+            Self::Nv(q) => {
+                q.sync(timeout_ms)?;
+                Ok(0)
+            }
         }
     }
 
@@ -1137,6 +1212,7 @@ impl Queue {
             Self::Pm4(q) => q.sync(timeout_ms),
             Self::Copy(q) => q.sync(timeout_ms),
             Self::Cpu(q) => q.sync(timeout_ms),
+            Self::Nv(q) => q.sync(timeout_ms),
         }
     }
 
@@ -1146,6 +1222,7 @@ impl Queue {
             Self::Pm4(q) => q.record_event(ev),
             Self::Copy(q) => q.record_event(ev),
             Self::Cpu(q) => q.record_event(ev),
+            Self::Nv(q) => q.record_event(ev),
         }
     }
 
@@ -1155,6 +1232,7 @@ impl Queue {
             Self::Pm4(q) => q.wait_event(ev),
             Self::Copy(q) => q.wait_event(ev),
             Self::Cpu(q) => q.wait_event(ev),
+            Self::Nv(q) => q.wait_event(ev),
         }
     }
 
@@ -1162,6 +1240,7 @@ impl Queue {
         match self {
             Self::Copy(q) => q.copy(dst_va, src_va, size),
             Self::Cpu(q) => q.copy(dst_va, src_va, size),
+            Self::Nv(q) => q.copy(dst_va, src_va, size),
             Self::Aql(_) | Self::Pm4(_) => {
                 Err(RuntimeError::Unsupported("queue copy requires SPASM_QUEUE_COPY"))
             }
@@ -1194,6 +1273,12 @@ impl Queue {
         match self {
             Self::Aql(q) => q.dispatch_async_ex(kernel, groups, workgroup, dynamic_lds_bytes, kernarg, barrier, defer_doorbell),
             Self::Pm4(q) => q.dispatch_async_ex(kernel, groups, workgroup, dynamic_lds_bytes, kernarg, barrier, defer_doorbell),
+            Self::Nv(q) => {
+                let nk = kernel
+                    .as_nv()
+                    .ok_or(RuntimeError::InvalidArg("non-NVIDIA kernel dispatched on NVIDIA queue"))?;
+                q.dispatch_async_ex(nk, groups, workgroup, dynamic_lds_bytes, kernarg, barrier, defer_doorbell)
+            }
             Self::Cpu(q) => {
                 let ck = kernel
                     .as_cpu()
@@ -1216,6 +1301,14 @@ impl Queue {
         match self {
             Self::Aql(q) => q.dispatch_sync(kernel, groups, workgroup, kernarg, timeout_ms),
             Self::Pm4(q) => q.dispatch_sync(kernel, groups, workgroup, kernarg, timeout_ms),
+            Self::Nv(q) => {
+                let nk = kernel
+                    .as_nv()
+                    .ok_or(RuntimeError::InvalidArg("non-NVIDIA kernel dispatched on NVIDIA queue"))?;
+                q.dispatch_async_ex(nk, groups, workgroup, 0, kernarg, true, false)?;
+                q.sync(timeout_ms)?;
+                Ok(0)
+            }
             Self::Cpu(q) => {
                 let ck = kernel
                     .as_cpu()
@@ -1229,7 +1322,7 @@ impl Queue {
 
     pub fn capture_begin(&mut self) -> Result<(), RuntimeError> {
         match self {
-            Self::Aql(_) | Self::Copy(_) => Err(RuntimeError::Unsupported("capture requires compute queue")),
+            Self::Aql(_) | Self::Copy(_) | Self::Nv(_) => Err(RuntimeError::Unsupported("capture requires PM4 or CPU compute queue")),
             Self::Pm4(q) => q.capture_begin(),
             Self::Cpu(q) => q.capture_begin(),
         }
@@ -1237,7 +1330,7 @@ impl Queue {
 
     pub fn capture_end(&mut self) -> Result<Option<CmdBuf>, RuntimeError> {
         match self {
-            Self::Aql(_) | Self::Copy(_) => Ok(None),
+            Self::Aql(_) | Self::Copy(_) | Self::Nv(_) => Ok(None),
             Self::Pm4(q) => Ok(q.capture_end()?.map(CmdBuf::Pm4)),
             Self::Cpu(q) => Ok(q.capture_end()?.map(CmdBuf::Cpu)),
         }
@@ -1734,6 +1827,8 @@ impl Event {
     fn new(dev: Arc<Device>) -> Result<Self, RuntimeError> {
         let buf = if dev.is_cpu() {
             dev.alloc_cpu_buffer(4096)?
+        } else if dev.is_nvidia() {
+            dev.alloc_buffer_ex(4096, MemKind::HostCoherent)?
         } else {
             let gtt_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
                 | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE

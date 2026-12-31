@@ -2416,6 +2416,15 @@ where
                         self.symbols.remove("__X86_64__");
                         self.symbols.remove("__AVX2__");
                         self.symbols.remove("__AVX512__");
+                    } else if arch_tok.starts_with("sm75") || arch_tok.starts_with("sm_75") || arch_tok == "turing" || arch_tok == "tu116" || arch_tok == "nv_sm75" {
+                        self.arch_gen = None;
+                        self.symbols.remove("__GFX11__");
+                        self.symbols.remove("__GFX12__");
+                        self.symbols.remove("__X86_64__");
+                        self.symbols.remove("__AVX2__");
+                        self.symbols.remove("__AVX512__");
+                        self.symbols.insert("__NVIDIA__".to_owned(), 1);
+                        self.symbols.insert("__SM75__".to_owned(), 1);
                     } else if arch_tok.starts_with("x86") || arch_tok == "amd64" || arch_tok == "avx2" || arch_tok == "avx512" {
                         self.arch_gen = None;
                         self.symbols.remove("__GFX11__");

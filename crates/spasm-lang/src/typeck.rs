@@ -24,6 +24,7 @@ impl TargetProps {
             Arch::X86_64Avx512 => 16,
             Arch::X86_64Avx2 => 8,
             Arch::X86_64Baseline => 4,
+            Arch::NvTuringSm75 => 32,
         };
         Self { arch, lane_width }
     }
@@ -3086,6 +3087,7 @@ pub fn select_asm_target<'a>(arch: Arch, targets: &'a [(String, String)]) -> Opt
         Arch::X86_64Avx512 => &["avx512", "x86_64_avx512", "x86_64"],
         Arch::X86_64Avx2 => &["avx2", "x86_64_avx2", "x86_64"],
         Arch::X86_64Baseline => &["x86_64"],
+        Arch::NvTuringSm75 => &["sm75", "turing", "nvidia"],
     };
     for &p in prefs {
         if let Some((_, body)) = targets.iter().find(|(t, _)| t.eq_ignore_ascii_case(p)) {

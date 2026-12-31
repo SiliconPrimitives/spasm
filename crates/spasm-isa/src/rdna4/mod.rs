@@ -259,6 +259,11 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredRdna4, IsaError> {
                     "x86-64 instruction op cannot be lowered for RDNA4 target",
                 ));
             }
+            Op::NvRaw { .. } | Op::NvBranch { .. } => {
+                return Err(IsaError::InvalidInstruction(
+                    "NVIDIA instruction op cannot be lowered for RDNA4 target",
+                ));
+            }
         }
     }
 
