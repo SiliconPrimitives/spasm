@@ -1490,3 +1490,170 @@ kernel test_f16x2(out_lo: ptr<f32>, out_hi: ptr<f32>) {
         assert!((got_hi[l] - exp_hi).abs() < 1e-2, "hi[{l}]: got {} exp {exp_hi}", got_hi[l]);
     }
 }
+
+#[test]
+#[ignore = "requires NVIDIA Turing (sm_75) GPU with /dev/nvidiactl"]
+fn nv_sm75_fp64_convergence_and_misc_isa() {
+    let (_ctx, dev) = open_nvidia_sm75();
+    let mut comp_q = dev.create_queue_kind(QueueKind::Compute).unwrap();
+
+    // Exercises real SM 7.5 hardware execution of newly added Turing ISA instructions:
+    // - FP64: I2F.F64.S32, F2F.F64.F32, DADD, DMUL, DFMA, DSETP, FRND.F64.RM,
+    //         F2I.S64.F64.RZ, I2F.F64.S64.RN, F2F.F32.F64.RN
+    // - FP32: FSET.GT, FSWZADD.RN
+    // - Convergence & barrier: BSSY, BSYNC, BCLEAR, BMOV (GPR<->B), BAR.SYNC RZ, RZ
+    // - Sleep & cache & indexed LDC: NANOSLEEP, CCTL.PF1, indexed LDC.32
+    let src = r#"
+.arch sm75
+.kernarg 24
+    S2R R0, SR_TID.X
+    ULDC.64 UR4, c[0][0x00]         ; out_f64 (32 * 8B)
+    ULDC.64 UR6, c[0][0x08]         ; out_u32 (32 * 8 * 4B = 1024B)
+
+    ; Indexed LDC.32: load kernarg[0x10] (= 0x4242_1234) using Ridx = 0x10
+    MOV R1, 0x10
+    LDC.32 R2, c[0x0][R1 + 0x00]
+
+    ; Cache prefetch hint on output buffer
+    MOV R4, UR4
+    MOV R5, UR5
+    CCTL.PF1 [R4.64 + 0x00]
+
+    ; NANOSLEEP + clock check
+    CS2R R6, SR_CLOCKLO
+    NANOSLEEP 0x40
+    CS2R R7, SR_CLOCKLO
+    IADD3 R7, R7, -R6, RZ           ; R7 = elapsed cycles (> 0)
+
+    ; FP64 arithmetic pipeline:
+    ; a = (double)(tid + 1)
+    IADD3 R8, R0, 1, RZ
+    I2F.F64.S32.RN R10, R8          ; R10:R11 = a
+    ; b = (double)2.5f
+    MOV R9, 0x40200000              ; 2.5f
+    F2F.F64.F32.RN R12, R9          ; R12:R13 = 2.5
+    ; c = (double)1.25f
+    MOV R9, 0x3fa00000              ; 1.25f
+    F2F.F64.F32.RN R14, R9          ; R14:R15 = 1.25
+    ; d_sum = a + b
+    DADD R16, R10, R12              ; R16:R17 = a + 2.5
+    ; d_prod = d_sum * b
+    DMUL R18, R16, R12              ; R18:R19 = (a + 2.5) * 2.5
+    ; d_fma = d_prod * b + c = (a + 2.5) * 6.25 + 1.25
+    DFMA R20, R18, R12, R14         ; R20:R21 = final f64
+    ; DSETP: P0 = (d_fma > 50.0)
+    MOV R9, 0x42480000              ; 50.0f
+    F2F.F64.F32.RN R22, R9          ; R22:R23 = 50.0
+    DSETP.GT.AND P0, PT, R20, R22, PT
+    SEL R24, 1, RZ, P0              ; R24 = (d_fma > 50.0) ? 1 : 0
+    ; FRND.F64.RM (floor) -> F2I.S64.F64.RZ -> I2F.F64.S64.RN -> F2F.F32.F64.RN
+    FRND.F64.RM R26, R20
+    F2I.S64.F64.RZ R28, R26
+    I2F.F64.S64.RN R26, R28
+    F2F.F32.F64.RN R25, R26         ; R25 = (f32)(floor(d_fma))
+
+    ; FP32 FSET & FSWZADD
+    I2F.F32.U32.RN R30, R0          ; (f32)tid
+    MOV R31, 0x40400000             ; 3.0f
+    FSET.GT.AND R32, R30, R31       ; 0xffffffff if tid > 3 else 0
+    MOV R33, 0x40000000             ; 2.0f
+    FSWZADD.RN R34, R30, R33, 0x00  ; all lanes Add: (f32)tid + 2.0f
+
+    ; Explicit convergence barrier (BSSY / BRA / BSYNC) + BCLEAR / BMOV
+    BCLEAR B1
+    BMOV R35, B1                    ; cleared barrier register reads 0
+    ISETP.LT.U32.AND P1, PT, R0, 16, PT
+    BSSY B0, conv_point
+    @P1 BRA then_path
+    IADD3 R36, R0, 100, RZ
+    BRA conv_point
+then_path:
+    IADD3 R36, R0, 200, RZ
+conv_point:
+    BSYNC B0
+    ; General 0x31d BAR.SYNC RZ, RZ
+    BAR.SYNC RZ, RZ
+
+    ; Store out_f64[tid] = d_fma (R20:R21)
+    MOV R40, UR4
+    MOV R41, UR5
+    IMAD.WIDE.U32 R40, R0, 8, R40
+    STG.E.64.SYS [R40.64], R20
+
+    ; Store 8 u32 results per thread into out_u32[tid * 8 + k]
+    MOV R42, UR6
+    MOV R43, UR7
+    IMAD.WIDE.U32 R42, R0, 32, R42
+    STG.E.32.SYS [R42.64 + 0x00], R2    ; indexed LDC.32 (0x4242_1234)
+    STG.E.32.SYS [R42.64 + 0x04], R7    ; NANOSLEEP elapsed cycles > 0
+    STG.E.32.SYS [R42.64 + 0x08], R24   ; DSETP (d_fma > 50.0)
+    STG.E.32.SYS [R42.64 + 0x0c], R25   ; floor(d_fma) round-tripped via S64->F64->F32
+    STG.E.32.SYS [R42.64 + 0x10], R28   ; low 32 bits of (i64)floor(d_fma)
+    STG.E.32.SYS [R42.64 + 0x14], R32   ; FSET.GT (tid > 3)
+    STG.E.32.SYS [R42.64 + 0x18], R34   ; FSWZADD (tid + 2.0f)
+    IADD3 R37, R36, R35, RZ             ; BSSY/BSYNC result + BMOV(cleared=0)
+    STG.E.32.SYS [R42.64 + 0x1c], R37
+    EXIT
+"#;
+    let bc = assemble(src, Some(Arch::NvTuringSm75)).unwrap();
+    let kern = dev.load_kernel(&bc).unwrap();
+
+    let b_f64 = dev.alloc_buffer_ex(32 * 8, MemKind::HostCoherent).unwrap();
+    let b_u32 = dev.alloc_buffer_ex(32 * 32, MemKind::HostCoherent).unwrap();
+    b_f64.memset(0, 0, 32 * 8).unwrap();
+    b_u32.memset(0, 0, 32 * 32).unwrap();
+
+    let mut args = [0u8; 24];
+    args[0..8].copy_from_slice(&b_f64.gpu_va().to_le_bytes());
+    args[8..16].copy_from_slice(&b_u32.gpu_va().to_le_bytes());
+    args[16..20].copy_from_slice(&0x4242_1234u32.to_le_bytes());
+
+    comp_q
+        .dispatch_sync(&kern, [1, 1, 1], [32, 1, 1], Some(&args), 5_000)
+        .unwrap();
+
+    let got_f64: Vec<f64> = download_vec(&b_f64, 32);
+    let got_u32: Vec<u32> = download_vec(&b_u32, 32 * 8);
+
+    for tid in 0..32usize {
+        let a = (tid + 1) as f64;
+        let exp_f64 = ((a + 2.5) * 2.5) * 2.5 + 1.25;
+        let exp_floor = exp_f64.floor();
+        assert_eq!(got_f64[tid], exp_f64, "FP64 DADD/DMUL/DFMA mismatch at tid={tid}");
+
+        let base = tid * 8;
+        assert_eq!(got_u32[base], 0x4242_1234, "indexed LDC.32 mismatch at tid={tid}");
+        assert!(got_u32[base + 1] > 0, "NANOSLEEP did not advance clock at tid={tid}");
+        assert_eq!(
+            got_u32[base + 2],
+            if exp_f64 > 50.0 { 1 } else { 0 },
+            "DSETP mismatch at tid={tid}"
+        );
+        assert_eq!(
+            f32::from_bits(got_u32[base + 3]),
+            exp_floor as f32,
+            "FRND.F64/F2I.S64/I2F.F64/F2F.F32 mismatch at tid={tid}"
+        );
+        assert_eq!(
+            got_u32[base + 4],
+            exp_floor as i64 as u32,
+            "F2I.S64.F64 mismatch at tid={tid}"
+        );
+        assert_eq!(
+            got_u32[base + 5],
+            if tid > 3 { 1.0f32.to_bits() } else { 0 },
+            "FSET.GT mismatch at tid={tid}"
+        );
+        assert_eq!(
+            f32::from_bits(got_u32[base + 6]),
+            (tid as f32) + 2.0,
+            "FSWZADD mismatch at tid={tid}"
+        );
+        let exp_conv = if tid < 16 { tid + 200 } else { tid + 100 } as u32;
+        assert_eq!(
+            got_u32[base + 7],
+            exp_conv,
+            "BSSY/BSYNC/BCLEAR/BMOV mismatch at tid={tid}"
+        );
+    }
+}

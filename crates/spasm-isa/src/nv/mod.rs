@@ -43,7 +43,144 @@ fn max_gpr_in_inst(w: [u32; 4]) -> u32 {
     match op12 {
         // Control / fence / predicate / uniform-only ops touching no vector GPRs
         0x918 | 0x94d | 0xb1d | 0x947 | 0x992 | 0x81c | 0x89c | 0x9c3 | 0x886 | 0xab9
-        | 0x8b8 | 0x882 | 0xc82 => {}
+        | 0x8b8 | 0x882 | 0xc82 | 0x941 | 0x942 | 0x945 | 0x95b | 0x3d0 | 0x3d3 | 0x9d4 => {}
+        0x31d => {
+            // BAR.SYNC / ARV / RED / SCAN
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(32, 39) as u8, 1);
+        }
+        0x355 => {
+            // BMOV Rd, Bn (or BCLEAR with dst=RZ)
+            note(inst.get_bits(16, 23) as u8, 1);
+        }
+        0x356 => {
+            // BMOV Bn, Rs
+            note(inst.get_bits(32, 39) as u8, 1);
+        }
+        0x98f => {
+            // CCTL [Raddr.64 + off]
+            note(inst.get_bits(24, 31) as u8, 2);
+        }
+        0x83b => {
+            // LDSM.16.<M88|MT88>.<1|2|4>
+            let cnt = match inst.get_bits(72, 73) {
+                1 => 2,
+                2 => 4,
+                _ => 1,
+            };
+            note(inst.get_bits(16, 23) as u8, cnt);
+            note(inst.get_bits(24, 31) as u8, 1);
+        }
+        0x23a => {
+            // MOVM.16.MT88
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(24, 31) as u8, 1);
+        }
+        0x23c => {
+            // HMMA.1688 / HMMA.16816
+            let is_16816 = inst.get_bits(75, 75) != 0;
+            let dcnt = if inst.get_bits(76, 76) != 0 { 4 } else { 2 };
+            let acnt = if is_16816 { 4 } else { 2 };
+            let bcnt = if is_16816 { 2 } else { 1 };
+            note(inst.get_bits(16, 23) as u8, dcnt);
+            note(inst.get_bits(24, 31) as u8, acnt);
+            note(inst.get_bits(32, 39) as u8, bcnt);
+            note(inst.get_bits(64, 71) as u8, dcnt);
+        }
+        0x237 => {
+            // IMMA.8816 / IMMA.8832
+            note(inst.get_bits(16, 23) as u8, 2);
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(32, 39) as u8, 1);
+            note(inst.get_bits(64, 71) as u8, 2);
+        }
+        0x822 => {
+            // FSWZADD: dst=16..23, s0=24..31, subop=32..39, s1=64..71
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(64, 71) as u8, 1);
+        }
+        0x582 => {
+            // Bindless LDC
+            let cnt = mem_cnt(inst.get_bits(73, 75) as u8);
+            note(inst.get_bits(16, 23) as u8, cnt);
+            note(inst.get_bits(64, 71) as u8, 1);
+        }
+        0xb60 | 0x361 | 0xb66 | 0x367 | 0xb63 | 0x364 | 0xb69 | 0x36a | 0xb6c | 0x36d
+        | 0xb6f | 0x370 => {
+            let mask = inst.get_bits(72, 75) as u8;
+            let dcnt = (mask.count_ones() as u8).max(1);
+            note(inst.get_bits(16, 23) as u8, dcnt);
+            note(inst.get_bits(64, 71) as u8, 2);
+            note(inst.get_bits(24, 31) as u8, 4);
+            if !matches!(op12, 0xb6f | 0x370) {
+                note(inst.get_bits(32, 39) as u8, 4);
+            }
+        }
+        0x99a | 0x998 => {
+            let cnt = if op12 == 0x99a {
+                mem_cnt(inst.get_bits(73, 75) as u8)
+            } else {
+                (inst.get_bits(72, 75).count_ones() as u8).max(1)
+            };
+            note(inst.get_bits(16, 23) as u8, cnt);
+            note(inst.get_bits(24, 31) as u8, 4);
+            note(inst.get_bits(64, 71) as u8, 1);
+        }
+        0x99e | 0x99c => {
+            let cnt = if op12 == 0x99e {
+                mem_cnt(inst.get_bits(73, 75) as u8)
+            } else {
+                (inst.get_bits(72, 75).count_ones() as u8).max(1)
+            };
+            note(inst.get_bits(24, 31) as u8, 4);
+            note(inst.get_bits(32, 39) as u8, cnt);
+            note(inst.get_bits(64, 71) as u8, 1);
+        }
+        0x394 | 0x396 | 0x3a0 => {
+            let cnt = atom_cnt(inst.get_bits(73, 75) as u8);
+            if op12 != 0x3a0 {
+                note(inst.get_bits(16, 23) as u8, cnt);
+            }
+            note(inst.get_bits(24, 31) as u8, 4);
+            note(inst.get_bits(32, 39) as u8, if op12 == 0x396 { cnt * 2 } else { cnt });
+            note(inst.get_bits(64, 71) as u8, 1);
+        }
+        0x920 | 0x923 => {
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(24, 31) as u8, 1);
+        }
+        0x927 => {
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(32, 39) as u8, 1);
+        }
+        0x321 => {
+            let comps = (inst.get_bits(74, 75) as u8) + 1;
+            note(inst.get_bits(16, 23) as u8, comps);
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(32, 39) as u8, 1);
+        }
+        0x322 => {
+            let comps = (inst.get_bits(74, 75) as u8) + 1;
+            note(inst.get_bits(24, 31) as u8, 1);
+            note(inst.get_bits(32, 39) as u8, comps);
+            note(inst.get_bits(64, 71) as u8, 1);
+        }
+        0x326 => {
+            note(inst.get_bits(16, 23) as u8, 1);
+            note(inst.get_bits(32, 39) as u8, 1);
+        }
+        0x3ad | 0x925 => {
+            note(inst.get_bits(16, 23) as u8, 1);
+        }
+        0x3d1 => {
+            note(inst.get_bits(32, 39) as u8, 4);
+            note(inst.get_bits(64, 71) as u8, 4);
+        }
+        0x3d2 => {
+            note(inst.get_bits(16, 23) as u8, 4);
+            note(inst.get_bits(64, 71) as u8, 4);
+        }
         0x919 => note(inst.get_bits(16, 23) as u8, 1),
         0x805 => {
             let cnt = if inst.get_bits(80, 80) != 0 { 2 } else { 1 };
@@ -147,29 +284,74 @@ fn max_gpr_in_inst(w: [u32; 4]) -> u32 {
                 return 0;
             }
             let form = inst.get_bits(9, 11) as u8;
-            // Destination GPR in 16..23 (absent for predicate-only / sync ops; 2 regs for IMAD.WIDE).
-            if !matches!(op9, 0x00b | 0x00c | 0x034 | 0x148) {
-                let cnt = if op9 == 0x025 { 2 } else { 1 };
+            let is_fp64 = matches!(op9, 0x028 | 0x029 | 0x02a | 0x02b);
+            let is_cvt64 = matches!(op9, 0x110 | 0x111 | 0x112 | 0x113);
+            // Destination GPR in 16..23 (absent for predicate-only / sync ops; 2 regs for IMAD.WIDE / FP64 / 64-bit cvt).
+            if !matches!(op9, 0x00b | 0x00c | 0x02a | 0x034 | 0x148 | 0x15d) {
+                let cnt = if op9 == 0x025 || matches!(op9, 0x028 | 0x029 | 0x02b) {
+                    2
+                } else if is_cvt64 && inst.get_bits(75, 76) == 3 {
+                    2
+                } else {
+                    1
+                };
                 note(inst.get_bits(16, 23) as u8, cnt);
             }
             // Src0 GPR in 24..31 (absent for s1-only unary/sync ops).
             if !matches!(
                 op9,
-                0x002 | 0x013 | 0x100 | 0x101 | 0x104 | 0x105 | 0x106 | 0x107 | 0x108 | 0x109 | 0x148
+                0x002
+                    | 0x013
+                    | 0x100
+                    | 0x101
+                    | 0x104
+                    | 0x105
+                    | 0x106
+                    | 0x107
+                    | 0x108
+                    | 0x109
+                    | 0x110
+                    | 0x111
+                    | 0x112
+                    | 0x113
+                    | 0x148
+                    | 0x15d
             ) {
-                note(inst.get_bits(24, 31) as u8, 1);
+                note(inst.get_bits(24, 31) as u8, if is_fp64 { 2 } else { 1 });
             }
             // Src1 GPR in 32..39 ONLY for form 1 (forms 6/7 hold UR in 32..37!).
             if form == 1 {
-                note(inst.get_bits(32, 39) as u8, 1);
+                let s1_cnt = if is_fp64 {
+                    2
+                } else if is_cvt64
+                    && ((op9 == 0x113 && inst.get_bits(75, 76) == 3)
+                        || (op9 != 0x113 && inst.get_bits(84, 85) == 3))
+                {
+                    2
+                } else {
+                    1
+                };
+                note(inst.get_bits(32, 39) as u8, s1_cnt);
             }
-            // Slot2 GPR in 64..71 for 3-source vector ALU ops.
+            // Slot2 GPR in 64..71 for 3-source vector ALU ops (plus DADD / DSETP s2 form).
             let is_3src = matches!(
                 op9,
-                0x010 | 0x011 | 0x012 | 0x016 | 0x019 | 0x023 | 0x024 | 0x025 | 0x026 | 0x031
+                0x010
+                    | 0x011
+                    | 0x012
+                    | 0x016
+                    | 0x019
+                    | 0x023
+                    | 0x024
+                    | 0x025
+                    | 0x026
+                    | 0x029
+                    | 0x02a
+                    | 0x02b
+                    | 0x031
             );
             if is_3src {
-                let s2_cnt = if op9 == 0x025 && matches!(form, 1 | 4 | 5 | 6) {
+                let s2_cnt = if is_fp64 || (op9 == 0x025 && matches!(form, 1 | 4 | 5 | 6)) {
                     2
                 } else {
                     1
@@ -521,6 +703,112 @@ loop:
     USEL UR31, UR0, UR1, UP3
     UPLOP3.LUT UP4, UP5, UP0, !UP1, UP3, 0xfe, 0x80
     UVOTE.ANY UR32, P6, P0
+    ; FP64 + 64-bit conversions + FSET + FSWZADD
+    DADD R16, R18, R20
+    DADD.RM R16, -|R18|, R20
+    DMUL R16, R18, R20
+    DMUL.RP R16, R18, -R20
+    DFMA R16, R18, R20, R22
+    DFMA.RZ R16, R18, R20, -R22
+    DSETP.LT.AND P0, P1, R16, R18, PT
+    DSETP.GEU.OR P2, PT, R16, -|R18|, P0
+    F2F.F64.F32.RN R16, R1
+    F2F.F32.F64.RM R2, R16
+    F2I.S64.F64.RZ R18, R16
+    F2I.U64.F32.RN R20, R2
+    I2F.F64.S64.RN R16, R18
+    I2F.F64.U32.RP R16, R3
+    FRND.F64.RM R16, R18
+    FSET.GT.AND R3, R1, R2
+    FSET.LTU.OR.BF.FTZ R4, -R1, |R2|
+    FSWZADD.RN R5, R1, R2, 0x39
+    FSWZADD.NDV.FTZ.RM R6, R1, R2, 0x1b
+    ; Convergence, barriers, sleep, cache control, matrix ISA
+    BAR.SYNC R1, R2
+    BAR.ARV R1, R2
+    BAR.RED.POPC R4, R1, RZ, P0
+    BAR.RED.AND P1, R1, RZ, !P0
+    BAR.RED.OR P2, R1, RZ, P0
+    BAR.SCAN R1, R2
+    BCLEAR B0
+    BMOV R5, B1
+    BMOV.CLEAR R6, B2
+    BMOV B3, R5
+    BMOV.CLEAR B4, R6
+    BSSY B0, +0x20
+    BSYNC B0
+    BSYNC B1, P0
+    BREAK B0
+    BREAK B2, !P1
+    NANOSLEEP 0x40
+    NANOSLEEP R1
+    CCTL.PF1 [R4.64 + 0x40]
+    CCTL.WB [R4.64]
+    CCTL.IVALL [R4.64]
+    LDSM.16.M88.1 R8, [R0 + 0x20]
+    LDSM.16.MT88.4 R8, [UR4 + R0 + 0x40]
+    MOVM.16.MT88 R7, R8
+    HMMA.1688.F32 R8, R12, R14, R16
+    HMMA.16816.F16 R8, R12, R16, R18
+    IMMA.8816.S8.U8 R8, R10, R11, R12
+    IMMA.8832.S4.S4.SAT R8, R10, R11, R12
+    ; Indexed & bindless LDC / ULDC
+    LDC.32 R1, c[0x0][R2 + 0x10]
+    LDC.64.IL R4, c[0x2][R2 + 0x20]
+    LDC.128 R8, cx[UR4][R2 + 0x30]
+    LDC.32 R3, cx[UR4][0x40]
+    ULDC.64 UR8, cx[UR4][0x10]
+    ; Texture ops (bound & bindless)
+    TEX.2D.LZ R4, R8, c[0x0][0x20], 0xf
+    TEX.B.2D.AOFFI.NDV.DC.LB.NODEP.EL P0, R4, R6, R8, R12, 0xf
+    TLD.2D.LZ R4, R8, R12, c[0x0][0x40], 0xf
+    TLD.B.ARRAY_2D.MS.LL.EF R4, R8, R12, 0x3
+    TLD4.2D.CR R4, R8, c[0x0][0x60], 0xf
+    TLD4.B.CUBE.CA.PTP.DC.LU P1, R4, R8, R12, 0xf
+    TMML.2D.NDV R4, R8, c[0x0][0x80], 0x3
+    TMML.B.3D.NODEP R4, R6, R8, R12, 0xf
+    TXD.2D.AOFFI R4, R8, R12, c[0x0][0xa0], 0xf
+    TXD.B.2D.NA P2, R4, R8, R12, 0xf
+    TXQ.DIMENSION R4, R8, c[0x0][0xc0], 0x7
+    TXQ.B.TEXTURE_TYPE.NODEP R4, R6, R8, 0x1
+    ; Surface ops (binary, formatted, atomics, reductions)
+    SULD.D.2D.32.GPU R4, R8, R12
+    SULD.P.2D_ARRAY.SYS.EL P0, R4, R8, R12, 0xf
+    SUST.D.1D_BUFFER.64.CTA R8, R4, R12
+    SUST.P.3D.NA R8, R4, R12, 0x3
+    SUATOM.2D.ADD.U32.GPU R4, R8, R12, R14
+    SUATOM.2D.CAS.U64.SYS P1, R4, R8, R12, R14
+    SURED.1D.MAX.S32.GPU R8, R12, R14
+    ; Graphics / Attribute / Interpolation / Geometry / Pixel ops
+    AL2P R4, [R0 + 0x10]
+    AL2P.O R5, [0x20]
+    ALD.128.O R4, [R0 + 0x10], R2
+    ALD.64.P.PHYS R8, [0x40]
+    AST.96 [R0 + 0x20], R4, R2
+    AST.P [0x80], R4
+    IPA.PASS R4, [0x10]
+    IPA.CONSTANT.CENTROID R5, [0x20], R2
+    IPA.STATE.OFFSET R6, [0x30], R3
+    LDTRAM R4, [0x10]
+    LDTRAM.C R5, [0x20]
+    ISBERD.B32.ATTRIBUTE R4, R0
+    ISBERD.U16.PATCH.SKEW.O R5, R1
+    ISBEWR.U8.MAP.O R0, R4
+    KILL
+    PIXLD.COVMASK R4
+    PIXLD.INNER_COVERAGE R5
+    OUT.EMIT R4, R5, 0
+    OUT.CUT R4, R5, R6
+    OUT.EMIT.CUT R4, R5, 1
+    OUT.FINAL R5
+    ; Turing Ray-Tracing / TTU ops
+    TTUOPEN
+    TTUOPEN.DUAL
+    TTUST [0x10], R4, R8
+    TTULD R4, [0x20]
+    TTULD.CLOSE R4, R8, [0x30]
+    TTUGO
+    TTUMACROFUSE 0x15
     @P0 EXIT
     EXIT
 "#;
@@ -579,5 +867,125 @@ loop:
         let bc = assemble(src, Some(Arch::NvTuringSm75)).unwrap();
         let lowered = lower_detailed(&bc).unwrap();
         assert_eq!(lowered.reg_count, 16, "uniform regs inflated vector reg_count");
+    }
+
+    #[test]
+    fn sm75_new_isa_bit_exact_encodings() {
+        // Verify raw SM 7.5 instruction bit fields directly against MIT Mesa NAK definitions.
+        let one = |line: &str| -> sm75::Inst {
+            let src = format!(".arch sm75\n{line}\n");
+            let bc = assemble(&src, Some(Arch::NvTuringSm75)).unwrap();
+            let l = lower_detailed(&bc).unwrap();
+            assert_eq!(l.words.len(), 4, "expected 1 inst for '{line}'");
+            sm75::Inst([l.words[0], l.words[1], l.words[2], l.words[3]])
+        };
+
+        // HMMA.16816.F32 R8, R12, R16, R20
+        let hmma = one("HMMA.16816.F32 R8, R12, R16, R20");
+        assert_eq!(hmma.get_bits(0, 11), 0x23c);
+        assert_eq!(hmma.get_bits(16, 23), 8);
+        assert_eq!(hmma.get_bits(24, 31), 12);
+        assert_eq!(hmma.get_bits(32, 39), 16);
+        assert_eq!(hmma.get_bits(64, 71), 20);
+        assert_eq!(hmma.get_bits(75, 75), 1); // M16N8K16
+        assert_eq!(hmma.get_bits(76, 76), 1); // F32 dst
+        assert_eq!(hmma.get_bits(82, 83), 0); // F16 src
+
+        // IMMA.8832.S4.U4.SAT R4, R6, R8, R10
+        let imma = one("IMMA.8832.S4.U4.SAT R4, R6, R8, R10");
+        assert_eq!(imma.get_bits(0, 11), 0x237);
+        assert_eq!(imma.get_bits(74, 74), 1); // SRC1.COL
+        assert_eq!(imma.get_bits(75, 75), 0); // shape bit 0
+        assert_eq!(imma.get_bits(85, 86), 1); // shape bits 1..2 (M8N8K32 = 2)
+        assert_eq!(imma.get_bits(76, 76), 1); // A signed
+        assert_eq!(imma.get_bits(78, 78), 0); // B unsigned
+        assert_eq!(imma.get_bits(82, 82), 1); // SAT
+        assert_eq!(imma.get_bits(83, 83), 1); // A 4-bit
+        assert_eq!(imma.get_bits(84, 84), 1); // B 4-bit
+
+        // LDSM.16.MT88.4 R8, [UR4 + R2 + 0x40]
+        let ldsm = one("LDSM.16.MT88.4 R8, [UR4 + R2 + 0x40]");
+        assert_eq!(ldsm.get_bits(0, 11), 0x83b);
+        assert_eq!(ldsm.get_bits(16, 23), 8);
+        assert_eq!(ldsm.get_bits(24, 31), 2);
+        assert_eq!(ldsm.get_bits(32, 37), 4);
+        assert_eq!(ldsm.get_bits(40, 63), 0x40);
+        assert_eq!(ldsm.get_bits(72, 73), 2); // 4 matrices
+        assert_eq!(ldsm.get_bits(78, 79), 1); // MT88
+        assert_eq!(ldsm.get_bits(91, 91), 1); // UGPR active
+
+        // MOVM.16.MT88 R3, R4
+        let movm = one("MOVM.16.MT88 R3, R4");
+        assert_eq!(movm.get_bits(0, 11), 0x23a);
+        assert_eq!(movm.get_bits(16, 23), 3);
+        assert_eq!(movm.get_bits(24, 31), 4);
+        assert_eq!(movm.get_bits(78, 79), 0);
+
+        // DFMA.RZ R4, R6, R8, -R10
+        let dfma = one("DFMA.RZ R4, R6, R8, -R10");
+        assert_eq!(dfma.get_bits(0, 8), 0x02b);
+        assert_eq!(dfma.get_bits(16, 23), 4);
+        assert_eq!(dfma.get_bits(24, 31), 6);
+        assert_eq!(dfma.get_bits(32, 39), 8);
+        assert_eq!(dfma.get_bits(64, 71), 10);
+        assert_eq!(dfma.get_bits(75, 75), 1); // neg src2
+        assert_eq!(dfma.get_bits(78, 79), 3); // RZ
+
+        // BSSY with label target + BSYNC
+        let bssy_src = ".arch sm75\n    BSSY B0, conv\n    NOP\nconv:\n    BSYNC B0\n    EXIT\n";
+        let bc = assemble(bssy_src, Some(Arch::NvTuringSm75)).unwrap();
+        let l = lower_detailed(&bc).unwrap();
+        let i0 = sm75::Inst([l.words[0], l.words[1], l.words[2], l.words[3]]);
+        assert_eq!(i0.get_bits(0, 11), 0x945);
+        assert_eq!(i0.get_bits(16, 19), 0); // B0
+        // target at PC=32, cur=0, rel_bytes = 32 - 0 - 16 = 16 -> rel_words = 4
+        assert_eq!(i0.get_bits(34, 63), 4);
+
+        // Bindless LDC & ULDC
+        let bldc = one("LDC.64 R4, cx[UR2][R1 + 0x20]");
+        assert_eq!(bldc.get_bits(0, 11), 0x582);
+        assert_eq!(bldc.get_bits(16, 23), 4);
+        assert_eq!(bldc.get_bits(24, 29), 2);
+        assert_eq!(bldc.get_bits(38, 53), 0x20);
+        assert_eq!(bldc.get_bits(64, 71), 1);
+        assert_eq!(bldc.get_bits(73, 75), 5); // B64
+        assert_eq!(bldc.get_bits(91, 91), 1);
+
+        let buldc = one("ULDC.64 UR8, cx[UR2][0x10]");
+        assert_eq!(buldc.get_bits(0, 11), 0xab9);
+        assert_eq!(buldc.get_bits(16, 21), 8);
+        assert_eq!(buldc.get_bits(24, 29), 2);
+        assert_eq!(buldc.get_bits(38, 53), 0x10);
+        assert_eq!(buldc.get_bits(91, 91), 1);
+
+        // TEX.B.2D.AOFFI.LZ P0, R4, R6, R8, R12, 0xf
+        let tex = one("TEX.B.2D.AOFFI.LZ P0, R4, R6, R8, R12, 0xf");
+        assert_eq!(tex.get_bits(0, 11), 0x361);
+        assert_eq!(tex.get_bits(59, 59), 1); // .B
+        assert_eq!(tex.get_bits(61, 63), 1); // 2D
+        assert_eq!(tex.get_bits(16, 23), 4);
+        assert_eq!(tex.get_bits(64, 71), 6);
+        assert_eq!(tex.get_bits(24, 31), 8);
+        assert_eq!(tex.get_bits(32, 39), 12);
+        assert_eq!(tex.get_bits(72, 75), 0xf);
+        assert_eq!(tex.get_bits(76, 76), 1); // AOFFI
+        assert_eq!(tex.get_bits(81, 83), 0); // P0
+        assert_eq!(tex.get_bits(87, 89), 1); // LZ
+
+        // SULD.P.2D.GPU R4, R8, R12, 0xf
+        let suld = one("SULD.P.2D.GPU R4, R8, R12, 0xf");
+        assert_eq!(suld.get_bits(0, 11), 0x998);
+        assert_eq!(suld.get_bits(61, 63), 3); // ImageDim::D2
+        assert_eq!(suld.get_bits(72, 75), 0xf);
+        assert_eq!(suld.get_bits(77, 78), 2); // GPU
+        assert_eq!(suld.get_bits(79, 80), 2); // Strong
+
+        // TTULD.CLOSE R4, R8, [0x30]
+        let ttuld = one("TTULD.CLOSE R4, R8, [0x30]");
+        assert_eq!(ttuld.get_bits(0, 11), 0x3d2);
+        assert_eq!(ttuld.get_bits(16, 23), 4);
+        assert_eq!(ttuld.get_bits(40, 55), 0x30);
+        assert_eq!(ttuld.get_bits(64, 71), 8);
+        assert_eq!(ttuld.get_bits(74, 74), 1); // CLOSE
     }
 }

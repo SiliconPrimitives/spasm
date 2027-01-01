@@ -220,6 +220,204 @@ pub enum MemOrder {
     Strong = 2,
 }
 
+/// Cache control operation for `CCTL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CctlOp {
+    Pf1 = 0,
+    Pf2 = 1,
+    Wb = 2,
+    Iv = 3,
+    IvAll = 4,
+    Rs = 5,
+    IvAllP = 6,
+    WbAll = 7,
+    WbAllP = 8,
+}
+
+/// CTA barrier mode for `BAR` (`0x31d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BarMode {
+    Sync = 0,
+    Arv = 1,
+    Red = 2,
+    Scan = 3,
+}
+
+/// CTA barrier reduction op for `BAR.RED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BarRedOp {
+    Popc = 0,
+    And = 1,
+    Or = 2,
+}
+
+/// Shared memory matrix load layout for `LDSM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LdsmLayout {
+    M88 = 0,
+    Mt88 = 1,
+}
+
+/// Half-precision Tensor Core MMA shape for `HMMA` (SM 7.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HmmaShape {
+    M16N8K8 = 0,
+    M16N8K16 = 1,
+}
+
+/// Integer Tensor Core MMA shape for `IMMA` (SM 7.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ImmaShape {
+    M8N8K16 = 0,
+    M8N8K32 = 2,
+}
+
+/// L2/L1 cache eviction priority on Turing (`SM 7.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MemEvict {
+    First = 0,
+    Normal = 1,
+    Last = 2,
+    LastUse = 3,
+    Unchanged = 4,
+    NoAllocate = 5,
+}
+
+/// Constant-buffer load indexing mode for bound `LDC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LdcMode {
+    Indexed = 0,
+    IndexedLinear = 1,
+    IndexedSegmented = 2,
+    IndexedSegmentedLinear = 3,
+}
+
+/// Texture dimensionality for `TEX`/`TLD`/`TLD4`/`TMML`/`TXD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TexDim {
+    D1 = 0,
+    D2 = 1,
+    D3 = 2,
+    Cube = 3,
+    Array1D = 4,
+    Array2D = 5,
+    ArrayCube = 7,
+}
+
+/// Texture LOD mode for `TEX` and `TLD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TexLodMode {
+    Auto = 0,
+    Zero = 1,
+    Bias = 2,
+    Lod = 3,
+    Clamp = 4,
+    BiasClamp = 5,
+}
+
+/// Texture offset mode for `TEX`/`TLD`/`TLD4`/`TXD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TexOffsetMode {
+    None = 0,
+    AddOffI = 1,
+    PerPx = 2,
+}
+
+/// Texture handle reference (bound constant buffer vs. bindless `.B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TexRef {
+    CBuf { bank: u8, offset: u16 },
+    Bindless,
+}
+
+/// Texture query selector for `TXQ`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TexQuery {
+    Dimension = 0,
+    TextureType = 1,
+    SamplerPos = 2,
+}
+
+/// Surface image dimensionality for `SULD`/`SUST`/`SUATOM`/`SURED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ImageDim {
+    D1 = 0,
+    D1Buffer = 1,
+    D1Array = 2,
+    D2 = 3,
+    D2Array = 4,
+    D3 = 5,
+}
+
+/// Surface access mode: binary (`SULD.D`/`SUST.D`) vs. formatted (`SULD.P`/`SUST.P`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageAccess {
+    Binary(MemType),
+    Formatted(u8),
+}
+
+/// Interpolation sample location for `IPA`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InterpLoc {
+    Default = 0,
+    Centroid = 1,
+    Offset = 2,
+}
+
+/// Interpolation frequency for `IPA`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InterpFreq {
+    Pass = 0,
+    Constant = 1,
+    State = 2,
+}
+
+/// ISBE access type for `ISBERD`/`ISBEWR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IsbeAccess {
+    Map = 0,
+    Patch = 1,
+    Primitive = 2,
+    Attribute = 3,
+}
+
+/// Pixel attribute selector for `PIXLD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PixVal {
+    MsCount = 0,
+    CovMask = 1,
+    CentroidOffset = 2,
+    MyIndex = 3,
+    InnerCoverage = 4,
+}
+
+/// Geometry shader output operation for `OUT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OutType {
+    Final = 0,
+    Emit = 1,
+    Cut = 2,
+    EmitThenCut = 3,
+}
+
 /// Integer comparison mode for `ISETP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -633,6 +831,266 @@ pub fn encode_bar_sync(guard: Guard, sched: Sched) -> Inst {
     i
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bar(
+    guard: Guard,
+    mode: BarMode,
+    red_op: BarRedOp,
+    dst: u8,
+    pdst: u8,
+    bar_reg: u8,
+    cnt_reg: u8,
+    psrc: u8,
+    psrc_inv: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x31d);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, bar_reg as u64);
+    i.set_bits(32, 39, cnt_reg as u64);
+    i.set_bits(74, 75, red_op as u64);
+    i.set_bits(77, 78, mode as u64);
+    i.set_bits(81, 83, (pdst & 7) as u64);
+    i.set_bits(87, 89, (psrc & 7) as u64);
+    i.set_bits(90, 90, psrc_inv as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_bclear(guard: Guard, bar: u8, sched: Sched) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x355);
+    i.set_bits(16, 23, 255); // RZ
+    i.set_bits(24, 27, (bar & 0xF) as u64);
+    i.set_bits(84, 84, 1); // .CLEAR
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_bmov_to_gpr(
+    guard: Guard,
+    dst: u8,
+    bar: u8,
+    clear: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x355);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 27, (bar & 0xF) as u64);
+    i.set_bits(84, 84, clear as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_bmov_to_bar(
+    guard: Guard,
+    bar: u8,
+    src_reg: u8,
+    clear: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x356);
+    i.set_bits(24, 27, (bar & 0xF) as u64);
+    i.set_bits(32, 39, src_reg as u64);
+    i.set_bits(84, 84, clear as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_bssy(
+    guard: Guard,
+    bar: u8,
+    rel_bytes: i64,
+    cond_pred: u8,
+    cond_inv: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    if rel_bytes % 4 != 0 {
+        return Err("BSSY target offset must be 4-byte aligned".into());
+    }
+    let rel_words = rel_bytes / 4;
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x945);
+    i.set_bits(16, 19, (bar & 0xF) as u64);
+    i.set_bits(34, 63, (rel_words as u64) & 0x3FFF_FFFF);
+    i.set_bits(87, 89, (cond_pred & 7) as u64);
+    i.set_bits(90, 90, cond_inv as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_bsync(
+    guard: Guard,
+    bar: u8,
+    cond_pred: u8,
+    cond_inv: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x941);
+    i.set_bits(16, 19, (bar & 0xF) as u64);
+    i.set_bits(87, 89, (cond_pred & 7) as u64);
+    i.set_bits(90, 90, cond_inv as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_break(
+    guard: Guard,
+    bar: u8,
+    cond_pred: u8,
+    cond_inv: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x942);
+    i.set_bits(16, 19, (bar & 0xF) as u64);
+    i.set_bits(87, 89, (cond_pred & 7) as u64);
+    i.set_bits(90, 90, cond_inv as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_nanosleep(guard: Guard, time: AluSrc, sched: Sched) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x15d, None, None, Some(time), None)?;
+    i.set_bits(87, 89, 7); // PT
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_cctl(
+    guard: Guard,
+    op: CctlOp,
+    addr_reg: u8,
+    offset: i32,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x98f);
+    i.set_bits(24, 31, addr_reg as u64);
+    i.set_bits(32, 63, offset as u32 as u64);
+    i.set_bits(87, 90, op as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ldsm(
+    guard: Guard,
+    dst: u8,
+    addr_reg: u8,
+    uaddr: Option<u8>,
+    offset: i32,
+    mat_count: u8,
+    layout: LdsmLayout,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let cnt_enc = match mat_count {
+        1 => 0u64,
+        2 => 1u64,
+        4 => 2u64,
+        _ => return Err(format!("invalid LDSM matrix count {mat_count} (expected 1, 2, or 4)")),
+    };
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x83b);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, addr_reg as u64);
+    i.set_bits(32, 37, uaddr.unwrap_or(63) as u64);
+    i.set_bits(40, 63, (offset as u32 as u64) & 0xFF_FFFF);
+    i.set_bits(72, 73, cnt_enc);
+    i.set_bits(78, 79, layout as u64);
+    i.set_bits(91, 91, uaddr.is_some() as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_movm(guard: Guard, dst: u8, src_reg: u8, sched: Sched) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x23a);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, src_reg as u64);
+    i.set_bits(78, 79, 0); // MT88
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hmma(
+    guard: Guard,
+    dst: u8,
+    src_a: u8,
+    src_b: u8,
+    src_c: u8,
+    shape: HmmaShape,
+    dst_f32: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x23c);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, src_a as u64);
+    i.set_bits(32, 39, src_b as u64);
+    i.set_bits(64, 71, src_c as u64);
+    let sv = shape as u64;
+    i.set_bits(75, 75, sv & 1);
+    i.set_bits(78, 78, (sv >> 1) & 1);
+    i.set_bits(76, 76, dst_f32 as u64);
+    i.set_bits(82, 83, 0); // F16 source on SM75
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_imma(
+    guard: Guard,
+    dst: u8,
+    src_a: u8,
+    src_b: u8,
+    src_c: u8,
+    shape: ImmaShape,
+    a_signed: bool,
+    b_signed: bool,
+    a_4bit: bool,
+    b_4bit: bool,
+    sat: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x237);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, src_a as u64);
+    i.set_bits(32, 39, src_b as u64);
+    i.set_bits(64, 71, src_c as u64);
+    i.set_bits(74, 74, 1); // SRC1.COL
+    let sv = shape as u64;
+    i.set_bits(75, 75, sv & 1);
+    i.set_bits(85, 86, (sv >> 1) & 3);
+    i.set_bits(76, 76, a_signed as u64);
+    i.set_bits(78, 78, b_signed as u64);
+    i.set_bits(82, 82, sat as u64);
+    i.set_bits(83, 83, a_4bit as u64);
+    i.set_bits(84, 84, b_4bit as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
 pub fn encode_bra(guard: Guard, rel_bytes: i64, sched: Sched) -> Result<Inst, String> {
     if (rel_bytes & 3) != 0 {
         return Err("BRA relative offset must be 4-byte aligned".into());
@@ -668,13 +1126,14 @@ pub fn encode_mov(guard: Guard, dst: u8, src: AluSrc, sched: Sched) -> Result<In
     Ok(i)
 }
 
-pub fn encode_ldc(
+pub fn encode_ldc_ex(
     guard: Guard,
     dst: u8,
     mem_type: MemType,
     bank: u8,
     offset: u16,
     idx_reg: u8,
+    mode: LdcMode,
     sched: Sched,
 ) -> Inst {
     let mut i = Inst::default();
@@ -684,8 +1143,51 @@ pub fn encode_ldc(
     i.set_bits(38, 53, offset as u64);
     i.set_bits(54, 58, (bank & 0x1F) as u64);
     i.set_bits(73, 75, mem_type as u64);
-    i.set_bits(78, 79, 0); // Indexed
+    i.set_bits(78, 79, mode as u64);
     i.set_bits(91, 91, 0); // Bound
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_ldc(
+    guard: Guard,
+    dst: u8,
+    mem_type: MemType,
+    bank: u8,
+    offset: u16,
+    idx_reg: u8,
+    sched: Sched,
+) -> Inst {
+    encode_ldc_ex(
+        guard,
+        dst,
+        mem_type,
+        bank,
+        offset,
+        idx_reg,
+        LdcMode::Indexed,
+        sched,
+    )
+}
+
+pub fn encode_ldc_bindless(
+    guard: Guard,
+    dst: u8,
+    mem_type: MemType,
+    uhandle: u8,
+    offset: u16,
+    idx_reg: u8,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x582);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 29, (uhandle & 0x3F) as u64);
+    i.set_bits(38, 53, offset as u64);
+    i.set_bits(64, 71, idx_reg as u64);
+    i.set_bits(73, 75, mem_type as u64);
+    i.set_bits(91, 91, 1); // Bindless
     i.set_pred(guard.pred, guard.inv);
     i.set_sched(sched);
     i
@@ -1006,7 +1508,8 @@ pub fn encode_f2i(
     sched: Sched,
 ) -> Result<Inst, String> {
     let mut i = Inst::default();
-    encode_alu(&mut i, 0x105, Some(dst), None, Some(src), None)?;
+    let op = if dst_bytes > 4 || src_bytes > 4 { 0x111 } else { 0x105 };
+    encode_alu(&mut i, op, Some(dst), None, Some(src), None)?;
     i.set_bits(72, 72, dst_signed as u64);
     i.set_bits(75, 76, dst_bytes.ilog2() as u64);
     i.set_bits(78, 79, rnd as u64);
@@ -1027,7 +1530,8 @@ pub fn encode_i2f(
     sched: Sched,
 ) -> Result<Inst, String> {
     let mut i = Inst::default();
-    encode_alu(&mut i, 0x106, Some(dst), None, Some(src), None)?;
+    let op = if dst_bytes > 4 || src_bytes > 4 { 0x112 } else { 0x106 };
+    encode_alu(&mut i, op, Some(dst), None, Some(src), None)?;
     i.set_bits(60, 61, 0);
     i.set_bits(74, 74, src_signed as u64);
     i.set_bits(75, 76, dst_bytes.ilog2() as u64);
@@ -1048,7 +1552,8 @@ pub fn encode_f2f(
     sched: Sched,
 ) -> Result<Inst, String> {
     let mut i = Inst::default();
-    encode_alu(&mut i, 0x104, Some(dst), None, Some(src), None)?;
+    let op = if dst_bytes > 4 || src_bytes > 4 { 0x110 } else { 0x104 };
+    encode_alu(&mut i, op, Some(dst), None, Some(src), None)?;
     i.set_bits(75, 76, dst_bytes.ilog2() as u64);
     i.set_bits(78, 79, rnd as u64);
     i.set_bits(84, 85, src_bytes.ilog2() as u64);
@@ -1066,7 +1571,8 @@ pub fn encode_frnd(
     sched: Sched,
 ) -> Result<Inst, String> {
     let mut i = Inst::default();
-    encode_alu(&mut i, 0x107, Some(dst), None, Some(src), None)?;
+    let op = if bytes > 4 { 0x113 } else { 0x107 };
+    encode_alu(&mut i, op, Some(dst), None, Some(src), None)?;
     i.set_bits(75, 76, bytes.ilog2() as u64);
     i.set_bits(78, 79, rnd as u64);
     i.set_bits(84, 85, bytes.ilog2() as u64);
@@ -1142,6 +1648,133 @@ pub fn encode_fsetp(
     i.set_bits(81, 83, (pdst & 7) as u64);
     i.set_bits(84, 86, 7);
     i.set_bits(87, 89, 7);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_fset(
+    guard: Guard,
+    dst: u8,
+    cmp: FloatCmp,
+    ftz: bool,
+    s0: AluSrc,
+    s1: AluSrc,
+    psrc: u8,
+    psrc_inv: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x00a, Some(dst), Some(s0), Some(s1), None)?;
+    i.set_bits(76, 79, cmp as u64);
+    i.set_bits(80, 80, ftz as u64);
+    i.set_bits(87, 89, (psrc & 7) as u64);
+    i.set_bits(90, 90, psrc_inv as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_fswzadd(
+    guard: Guard,
+    dst: u8,
+    s0_reg: u8,
+    s1_reg: u8,
+    subop: u8,
+    ndv: bool,
+    rnd: RndMode,
+    ftz: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x822);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, s0_reg as u64);
+    i.set_bits(32, 39, subop as u64);
+    i.set_bits(64, 71, s1_reg as u64);
+    i.set_bits(77, 77, ndv as u64);
+    i.set_bits(78, 79, rnd as u64);
+    i.set_bits(80, 80, ftz as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_dadd(
+    guard: Guard,
+    dst: u8,
+    s0: AluSrc,
+    s1: AluSrc,
+    rnd: RndMode,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x029, Some(dst), Some(s0), None, Some(s1))?;
+    i.set_bits(78, 79, rnd as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_dmul(
+    guard: Guard,
+    dst: u8,
+    s0: AluSrc,
+    s1: AluSrc,
+    rnd: RndMode,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x028, Some(dst), Some(s0), Some(s1), None)?;
+    i.set_bits(78, 79, rnd as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_dfma(
+    guard: Guard,
+    dst: u8,
+    s0: AluSrc,
+    s1: AluSrc,
+    s2: AluSrc,
+    rnd: RndMode,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x02b, Some(dst), Some(s0), Some(s1), Some(s2))?;
+    i.set_bits(78, 79, rnd as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_dsetp(
+    guard: Guard,
+    pdst: u8,
+    cmp: FloatCmp,
+    combine: PredCombine,
+    s0: AluSrc,
+    s1: AluSrc,
+    accum: u8,
+    accum_inv: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    if matches!(s1, AluSrc::Reg { .. }) {
+        encode_alu(&mut i, 0x02a, None, Some(s0), Some(s1), None)?;
+    } else {
+        encode_alu(&mut i, 0x02a, None, Some(s0), None, Some(s1))?;
+    }
+    i.set_bits(74, 75, combine as u64);
+    i.set_bits(76, 79, cmp as u64);
+    i.set_bits(81, 83, (pdst & 7) as u64);
+    i.set_bits(84, 86, 7);
+    i.set_bits(87, 89, (accum & 7) as u64);
+    i.set_bits(90, 90, accum_inv as u64);
     i.set_pred(guard.pred, guard.inv);
     i.set_sched(sched);
     Ok(i)
@@ -1970,6 +2603,26 @@ pub fn encode_uldc(
     i
 }
 
+pub fn encode_uldc_bindless(
+    guard: Guard,
+    udst: u8,
+    mem_type: MemType,
+    uhandle: u8,
+    offset: u16,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0xab9);
+    i.set_bits(16, 21, (udst & 0x3F) as u64);
+    i.set_bits(24, 29, (uhandle & 0x3F) as u64);
+    i.set_bits(38, 53, offset as u64);
+    i.set_bits(73, 75, mem_type as u64);
+    i.set_bits(91, 91, 1);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
 pub fn encode_uldcg(
     guard: Guard,
     udst: u8,
@@ -2304,6 +2957,662 @@ pub fn encode_uvote(
 }
 
 // =========================================================================
+// Texture, Surface, Graphics/Attribute, and Turing RT (TTU) Encoders
+// =========================================================================
+
+fn set_tex_ref(i: &mut Inst, op_cbuf: u64, op_bindless: u64, tex_ref: TexRef) -> Result<(), String> {
+    match tex_ref {
+        TexRef::CBuf { bank, offset } => {
+            if offset % 4 != 0 {
+                return Err(format!("texture cbuf offset 0x{offset:x} must be 4-byte aligned"));
+            }
+            i.set_bits(0, 11, op_cbuf);
+            i.set_bits(40, 53, (offset / 4) as u64);
+            i.set_bits(54, 58, (bank & 0x1F) as u64);
+        }
+        TexRef::Bindless => {
+            i.set_bits(0, 11, op_bindless);
+            i.set_bits(59, 59, 1);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_tex(
+    guard: Guard,
+    dst0: u8,
+    dst1: u8,
+    fault_pred: u8,
+    src0: u8,
+    src1: u8,
+    tex_ref: TexRef,
+    dim: TexDim,
+    channel_mask: u8,
+    lod_mode: TexLodMode,
+    aoffi: bool,
+    ndv: bool,
+    z_cmpr: bool,
+    scalar: bool,
+    nodep: bool,
+    evict: MemEvict,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    set_tex_ref(&mut i, 0xb60, 0x361, tex_ref)?;
+    i.set_bits(16, 23, dst0 as u64);
+    i.set_bits(24, 31, src0 as u64);
+    i.set_bits(32, 39, src1 as u64);
+    i.set_bits(60, 60, scalar as u64);
+    i.set_bits(61, 63, dim as u64);
+    i.set_bits(64, 71, dst1 as u64);
+    i.set_bits(72, 75, (channel_mask & 0xF) as u64);
+    i.set_bits(76, 76, aoffi as u64);
+    i.set_bits(77, 77, ndv as u64);
+    i.set_bits(78, 78, z_cmpr as u64);
+    i.set_bits(81, 83, (fault_pred & 7) as u64);
+    i.set_bits(84, 86, evict as u64);
+    i.set_bits(87, 89, lod_mode as u64);
+    i.set_bits(90, 90, nodep as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_tld(
+    guard: Guard,
+    dst0: u8,
+    dst1: u8,
+    fault_pred: u8,
+    src0: u8,
+    src1: u8,
+    tex_ref: TexRef,
+    dim: TexDim,
+    channel_mask: u8,
+    lod_mode: TexLodMode,
+    aoffi: bool,
+    is_ms: bool,
+    scalar: bool,
+    nodep: bool,
+    evict: MemEvict,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    set_tex_ref(&mut i, 0xb66, 0x367, tex_ref)?;
+    i.set_bits(16, 23, dst0 as u64);
+    i.set_bits(24, 31, src0 as u64);
+    i.set_bits(32, 39, src1 as u64);
+    i.set_bits(60, 60, scalar as u64);
+    i.set_bits(61, 63, dim as u64);
+    i.set_bits(64, 71, dst1 as u64);
+    i.set_bits(72, 75, (channel_mask & 0xF) as u64);
+    i.set_bits(76, 76, aoffi as u64);
+    i.set_bits(78, 78, is_ms as u64);
+    i.set_bits(81, 83, (fault_pred & 7) as u64);
+    i.set_bits(84, 86, evict as u64);
+    i.set_bits(87, 89, lod_mode as u64);
+    i.set_bits(90, 90, nodep as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_tld4(
+    guard: Guard,
+    dst0: u8,
+    dst1: u8,
+    fault_pred: u8,
+    src0: u8,
+    src1: u8,
+    tex_ref: TexRef,
+    dim: TexDim,
+    channel_mask: u8,
+    comp: u8,
+    offset_mode: TexOffsetMode,
+    z_cmpr: bool,
+    scalar: bool,
+    nodep: bool,
+    evict: MemEvict,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    set_tex_ref(&mut i, 0xb63, 0x364, tex_ref)?;
+    i.set_bits(16, 23, dst0 as u64);
+    i.set_bits(24, 31, src0 as u64);
+    i.set_bits(32, 39, src1 as u64);
+    i.set_bits(60, 60, scalar as u64);
+    i.set_bits(61, 63, dim as u64);
+    i.set_bits(64, 71, dst1 as u64);
+    i.set_bits(72, 75, (channel_mask & 0xF) as u64);
+    i.set_bits(76, 77, offset_mode as u64);
+    i.set_bits(78, 78, z_cmpr as u64);
+    i.set_bits(81, 83, (fault_pred & 7) as u64);
+    i.set_bits(84, 86, evict as u64);
+    i.set_bits(87, 88, (comp & 3) as u64);
+    i.set_bits(90, 90, nodep as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_tmml(
+    guard: Guard,
+    dst0: u8,
+    dst1: u8,
+    src0: u8,
+    src1: u8,
+    tex_ref: TexRef,
+    dim: TexDim,
+    channel_mask: u8,
+    ndv: bool,
+    nodep: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    set_tex_ref(&mut i, 0xb69, 0x36a, tex_ref)?;
+    i.set_bits(16, 23, dst0 as u64);
+    i.set_bits(24, 31, src0 as u64);
+    i.set_bits(32, 39, src1 as u64);
+    i.set_bits(61, 63, dim as u64);
+    i.set_bits(64, 71, dst1 as u64);
+    i.set_bits(72, 75, (channel_mask & 0xF) as u64);
+    i.set_bits(77, 77, ndv as u64);
+    i.set_bits(90, 90, nodep as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_txd(
+    guard: Guard,
+    dst0: u8,
+    dst1: u8,
+    fault_pred: u8,
+    src0: u8,
+    src1: u8,
+    tex_ref: TexRef,
+    dim: TexDim,
+    channel_mask: u8,
+    aoffi: bool,
+    nodep: bool,
+    evict: MemEvict,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    set_tex_ref(&mut i, 0xb6c, 0x36d, tex_ref)?;
+    i.set_bits(16, 23, dst0 as u64);
+    i.set_bits(24, 31, src0 as u64);
+    i.set_bits(32, 39, src1 as u64);
+    i.set_bits(61, 63, dim as u64);
+    i.set_bits(64, 71, dst1 as u64);
+    i.set_bits(72, 75, (channel_mask & 0xF) as u64);
+    i.set_bits(76, 76, aoffi as u64);
+    i.set_bits(81, 83, (fault_pred & 7) as u64);
+    i.set_bits(84, 86, evict as u64);
+    i.set_bits(90, 90, nodep as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_txq(
+    guard: Guard,
+    dst0: u8,
+    dst1: u8,
+    src0: u8,
+    tex_ref: TexRef,
+    query: TexQuery,
+    channel_mask: u8,
+    nodep: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    set_tex_ref(&mut i, 0xb6f, 0x370, tex_ref)?;
+    i.set_bits(16, 23, dst0 as u64);
+    i.set_bits(24, 31, src0 as u64);
+    i.set_bits(62, 63, query as u64);
+    i.set_bits(64, 71, dst1 as u64);
+    i.set_bits(72, 75, (channel_mask & 0xF) as u64);
+    i.set_bits(90, 90, nodep as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_suld(
+    guard: Guard,
+    dst: u8,
+    fault_pred: u8,
+    coord: u8,
+    handle: u8,
+    dim: ImageDim,
+    access: ImageAccess,
+    order: MemOrder,
+    scope: MemScope,
+    evict: MemEvict,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    match access {
+        ImageAccess::Binary(mt) => {
+            i.set_bits(0, 11, 0x99a);
+            i.set_bits(73, 75, mt as u64);
+        }
+        ImageAccess::Formatted(mask) => {
+            if mask != 0x1 && mask != 0x3 && mask != 0xf {
+                return Err(format!("SULD.P channel mask must be 0x1, 0x3, or 0xf (got 0x{mask:x})"));
+            }
+            i.set_bits(0, 11, 0x998);
+            i.set_bits(72, 75, mask as u64);
+        }
+    }
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, coord as u64);
+    i.set_bits(61, 63, dim as u64);
+    i.set_bits(64, 71, handle as u64);
+    let eff_scope = match order {
+        MemOrder::Constant => MemScope::Sys,
+        MemOrder::Weak => MemScope::Cta,
+        MemOrder::Strong => scope,
+    };
+    i.set_bits(77, 78, eff_scope as u64);
+    i.set_bits(79, 80, order as u64);
+    i.set_bits(81, 83, (fault_pred & 7) as u64);
+    i.set_bits(84, 86, evict as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sust(
+    guard: Guard,
+    coord: u8,
+    data: u8,
+    handle: u8,
+    dim: ImageDim,
+    access: ImageAccess,
+    order: MemOrder,
+    scope: MemScope,
+    evict: MemEvict,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    match access {
+        ImageAccess::Binary(mt) => {
+            i.set_bits(0, 11, 0x99e);
+            i.set_bits(73, 75, mt as u64);
+        }
+        ImageAccess::Formatted(mask) => {
+            if mask != 0x1 && mask != 0x3 && mask != 0xf {
+                return Err(format!("SUST.P channel mask must be 0x1, 0x3, or 0xf (got 0x{mask:x})"));
+            }
+            i.set_bits(0, 11, 0x99c);
+            i.set_bits(72, 75, mask as u64);
+        }
+    }
+    i.set_bits(24, 31, coord as u64);
+    i.set_bits(32, 39, data as u64);
+    i.set_bits(61, 63, dim as u64);
+    i.set_bits(64, 71, handle as u64);
+    let eff_scope = match order {
+        MemOrder::Constant => MemScope::Sys,
+        MemOrder::Weak => MemScope::Cta,
+        MemOrder::Strong => scope,
+    };
+    i.set_bits(77, 78, eff_scope as u64);
+    i.set_bits(79, 80, order as u64);
+    i.set_bits(84, 86, evict as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_suatom(
+    guard: Guard,
+    dst: Option<u8>,
+    fault_pred: u8,
+    coord: u8,
+    data: u8,
+    handle: u8,
+    dim: ImageDim,
+    op: Option<AtomOp>, // None => CAS (0x396)
+    ty: AtomType,
+    order: MemOrder,
+    scope: MemScope,
+    evict: MemEvict,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    match (dst, op) {
+        (None, Some(aop)) => {
+            i.set_bits(0, 11, 0x3a0);
+            i.set_bits(16, 23, 255);
+            i.set_bits(87, 89, (aop as u64) & 7);
+        }
+        (Some(d), None) => {
+            i.set_bits(0, 11, 0x396);
+            i.set_bits(16, 23, d as u64);
+        }
+        (Some(d), Some(aop)) => {
+            i.set_bits(0, 11, 0x394);
+            i.set_bits(16, 23, d as u64);
+            i.set_bits(87, 90, aop as u64);
+        }
+        (None, None) => {
+            return Err("SUATOM.CAS requires a destination register".to_owned());
+        }
+    }
+    i.set_bits(24, 31, coord as u64);
+    i.set_bits(32, 39, data as u64);
+    i.set_bits(61, 63, dim as u64);
+    i.set_bits(64, 71, handle as u64);
+    i.set_bits(72, 72, 0); // .BA
+    i.set_bits(73, 75, ty as u64);
+    let eff_scope = match order {
+        MemOrder::Constant => MemScope::Sys,
+        MemOrder::Weak => MemScope::Cta,
+        MemOrder::Strong => scope,
+    };
+    i.set_bits(77, 78, eff_scope as u64);
+    i.set_bits(79, 80, order as u64);
+    i.set_bits(81, 83, (fault_pred & 7) as u64);
+    i.set_bits(84, 86, evict as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_al2p(
+    guard: Guard,
+    dst: u8,
+    offset_reg: u8,
+    addr: u16,
+    output: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x920);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, offset_reg as u64);
+    i.set_bits(40, 49, (addr & 0x3FF) as u64);
+    i.set_bits(74, 75, 0);
+    i.set_bits(79, 79, output as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ald(
+    guard: Guard,
+    dst: u8,
+    offset_reg: u8,
+    vtx_reg: u8,
+    addr: u16,
+    comps: u8,
+    patch: bool,
+    phys: bool,
+    output: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    if !(1..=4).contains(&comps) {
+        return Err(format!("ALD comps must be 1..=4, got {comps}"));
+    }
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x321);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, offset_reg as u64);
+    i.set_bits(32, 39, vtx_reg as u64);
+    i.set_bits(40, 49, (addr & 0x3FF) as u64);
+    i.set_bits(74, 75, (comps - 1) as u64);
+    i.set_bits(76, 76, patch as u64);
+    i.set_bits(77, 77, phys as u64);
+    i.set_bits(79, 79, output as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ast(
+    guard: Guard,
+    offset_reg: u8,
+    data_reg: u8,
+    vtx_reg: u8,
+    addr: u16,
+    comps: u8,
+    patch: bool,
+    phys: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    if !(1..=4).contains(&comps) {
+        return Err(format!("AST comps must be 1..=4, got {comps}"));
+    }
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x322);
+    i.set_bits(24, 31, offset_reg as u64);
+    i.set_bits(32, 39, data_reg as u64);
+    i.set_bits(40, 49, (addr & 0x3FF) as u64);
+    i.set_bits(64, 71, vtx_reg as u64);
+    i.set_bits(74, 75, (comps - 1) as u64);
+    i.set_bits(76, 76, patch as u64);
+    i.set_bits(77, 77, phys as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ipa(
+    guard: Guard,
+    dst: u8,
+    offset_reg: u8,
+    addr: u16,
+    loc: InterpLoc,
+    freq: InterpFreq,
+    sched: Sched,
+) -> Result<Inst, String> {
+    if addr % 4 != 0 || addr > 1020 {
+        return Err(format!("IPA addr must be 4-byte aligned in 0..=1020, got {addr}"));
+    }
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x326);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(32, 39, offset_reg as u64);
+    i.set_bits(64, 71, (addr >> 2) as u64);
+    i.set_bits(76, 77, loc as u64);
+    i.set_bits(78, 79, freq as u64);
+    i.set_bits(81, 83, 7); // PT
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_ldtram(
+    guard: Guard,
+    dst: u8,
+    addr: u16,
+    use_c: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    if addr % 4 != 0 || addr > 1020 {
+        return Err(format!("LDTRAM addr must be 4-byte aligned in 0..=1020, got {addr}"));
+    }
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x3ad);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 29, 63); // URZ
+    i.set_bits(64, 71, (addr >> 2) as u64);
+    i.set_bits(72, 72, use_c as u64);
+    i.set_bits(91, 91, 1);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_isberd(
+    guard: Guard,
+    dst: u8,
+    offset_reg: u8,
+    mem_type: MemType,
+    access: IsbeAccess,
+    skew: bool,
+    output: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mt_bits = match mem_type {
+        MemType::U8 => 0u64,
+        MemType::U16 => 1u64,
+        MemType::B32 => 2u64,
+        _ => return Err(format!("ISBERD only supports U8, U16, B32 (got {mem_type:?})")),
+    };
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x923);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, offset_reg as u64);
+    i.set_bits(74, 75, mt_bits);
+    i.set_bits(76, 77, access as u64);
+    i.set_bits(78, 78, skew as u64);
+    i.set_bits(79, 79, output as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_isbewr(
+    guard: Guard,
+    offset_reg: u8,
+    data_reg: u8,
+    mem_type: MemType,
+    access: IsbeAccess,
+    skew: bool,
+    output: bool,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mt_bits = match mem_type {
+        MemType::U8 => 0u64,
+        MemType::U16 => 1u64,
+        MemType::B32 => 2u64,
+        _ => return Err(format!("ISBEWR only supports U8, U16, B32 (got {mem_type:?})")),
+    };
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x927);
+    i.set_bits(24, 31, offset_reg as u64);
+    i.set_bits(32, 39, data_reg as u64);
+    i.set_bits(74, 75, mt_bits);
+    i.set_bits(76, 77, access as u64);
+    i.set_bits(78, 78, skew as u64);
+    i.set_bits(79, 79, output as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_kill(guard: Guard, sched: Sched) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x95b);
+    i.set_bits(87, 89, 7); // PT
+    i.set_bits(90, 90, 0);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_pixld(guard: Guard, dst: u8, val: PixVal, sched: Sched) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x925);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(78, 80, val as u64);
+    i.set_bits(81, 83, 7); // PT
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_out(
+    guard: Guard,
+    dst: u8,
+    handle: u8,
+    stream: AluSrc,
+    out_type: OutType,
+    sched: Sched,
+) -> Result<Inst, String> {
+    let mut i = Inst::default();
+    encode_alu(&mut i, 0x124, Some(dst), Some(AluSrc::reg(handle)), Some(stream), None)?;
+    i.set_bits(78, 79, out_type as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    Ok(i)
+}
+
+pub fn encode_ttuopen(guard: Guard, dual: bool, sched: Sched) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x3d0);
+    i.set_bits(72, 72, dual as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_ttust(guard: Guard, offset: u16, src0: u8, src1: u8, sched: Sched) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x3d1);
+    i.set_bits(32, 39, src1 as u64);
+    i.set_bits(40, 55, offset as u64);
+    i.set_bits(64, 71, src0 as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_ttuld(
+    guard: Guard,
+    dst0: u8,
+    dst1: u8,
+    offset: u16,
+    close: bool,
+    sched: Sched,
+) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x3d2);
+    i.set_bits(16, 23, dst0 as u64);
+    i.set_bits(40, 55, offset as u64);
+    i.set_bits(64, 71, dst1 as u64);
+    i.set_bits(74, 74, close as u64);
+    i.set_bits(81, 83, 7); // PT
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_ttugo(guard: Guard, sched: Sched) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x3d3);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+pub fn encode_ttumacrofuse(guard: Guard, imm: u8, sched: Sched) -> Inst {
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x9d4);
+    i.set_bits(40, 44, (imm & 0x1F) as u64);
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+// =========================================================================
 // Full SM 7.5 Disassembler
 // =========================================================================
 
@@ -2611,6 +3920,163 @@ pub fn disassemble_inst(inst: Inst) -> String {
         0x918 => "NOP".to_owned(),
         0x94d => "EXIT".to_owned(),
         0xb1d => "BAR.SYNC 0".to_owned(),
+        0x31d => {
+            let mode = match inst.get_bits(77, 78) {
+                0 => "SYNC",
+                1 => "ARV",
+                2 => match inst.get_bits(74, 75) {
+                    0 => "RED.POPC",
+                    1 => "RED.AND",
+                    _ => "RED.OR",
+                },
+                _ => "SCAN",
+            };
+            let pd = fmt_pred(inst.get_bits(81, 83) as u8, false);
+            let ps = fmt_pred(inst.get_bits(87, 89) as u8, inst.get_bits(90, 90) != 0);
+            if inst.get_bits(77, 78) == 2 {
+                if inst.get_bits(74, 75) == 0 {
+                    format!(
+                        "BAR.{mode} {}, {}, {}, {ps}",
+                        fmt_reg(dst),
+                        fmt_reg(s0_r),
+                        fmt_reg(s1_r)
+                    )
+                } else {
+                    format!("BAR.{mode} {pd}, {}, {}, {ps}", fmt_reg(s0_r), fmt_reg(s1_r))
+                }
+            } else {
+                format!("BAR.{mode} {}, {}", fmt_reg(s0_r), fmt_reg(s1_r))
+            }
+        }
+        0x355 => {
+            let bar = inst.get_bits(24, 27);
+            let clr = inst.get_bits(84, 84) != 0;
+            if dst == 255 && clr {
+                format!("BCLEAR B{bar}")
+            } else {
+                let cs = if clr { ".CLEAR" } else { "" };
+                format!("BMOV.32{cs} {}, B{bar}", fmt_reg(dst))
+            }
+        }
+        0x356 => {
+            let bar = inst.get_bits(24, 27);
+            let cs = if inst.get_bits(84, 84) != 0 { ".CLEAR" } else { "" };
+            format!("BMOV.32{cs} B{bar}, {}", fmt_reg(s1_r))
+        }
+        0x945 => {
+            let bar = inst.get_bits(16, 19);
+            let raw = inst.get_bits(34, 63);
+            let signed = ((raw << 34) as i64) >> 34;
+            let p = inst.get_bits(87, 89) as u8;
+            let pinv = inst.get_bits(90, 90) != 0;
+            if p == 7 && !pinv {
+                format!("BSSY B{bar}, {:+}", signed * 4)
+            } else {
+                format!("BSSY B{bar}, {:+}, {}", signed * 4, fmt_pred(p, pinv))
+            }
+        }
+        0x941 => {
+            let bar = inst.get_bits(16, 19);
+            let p = inst.get_bits(87, 89) as u8;
+            let pinv = inst.get_bits(90, 90) != 0;
+            if p == 7 && !pinv {
+                format!("BSYNC B{bar}")
+            } else {
+                format!("BSYNC B{bar}, {}", fmt_pred(p, pinv))
+            }
+        }
+        0x942 => {
+            let bar = inst.get_bits(16, 19);
+            let p = inst.get_bits(87, 89) as u8;
+            let pinv = inst.get_bits(90, 90) != 0;
+            if p == 7 && !pinv {
+                format!("BREAK B{bar}")
+            } else {
+                format!("BREAK B{bar}, {}", fmt_pred(p, pinv))
+            }
+        }
+        0x98f => {
+            let cop = match inst.get_bits(87, 90) {
+                0 => "PF1",
+                1 => "PF2",
+                2 => "WB",
+                3 => "IV",
+                4 => "IVALL",
+                5 => "RS",
+                6 => "IVALLP",
+                7 => "WBALL",
+                8 => "WBALLP",
+                _ => "IV",
+            };
+            let off = inst.get_bits(32, 63) as u32 as i32;
+            let base = format!("{}.64", fmt_reg(s0_r));
+            let mem = if off > 0 {
+                format!("[{base} + 0x{off:x}]")
+            } else if off < 0 {
+                format!("[{base} - 0x{:x}]", -(off as i64))
+            } else {
+                format!("[{base}]")
+            };
+            format!("CCTL.{cop} {mem}")
+        }
+        0x83b => {
+            let cnt = match inst.get_bits(72, 73) {
+                0 => 1,
+                1 => 2,
+                _ => 4,
+            };
+            let lay = if inst.get_bits(78, 79) == 1 { "MT88" } else { "M88" };
+            let ur = inst.get_bits(32, 37) as u8;
+            let has_u = inst.get_bits(91, 91) != 0 && ur != 63;
+            let base = if has_u {
+                if s0_r != 255 {
+                    format!("{} + {}", fmt_ureg(ur), fmt_reg(s0_r))
+                } else {
+                    fmt_ureg(ur)
+                }
+            } else {
+                fmt_reg(s0_r)
+            };
+            let mem = fmt_mem_off(base, inst.get_bits(40, 63));
+            format!("LDSM.16.{lay}.{cnt} {}, {mem}", fmt_reg(dst))
+        }
+        0x23a => format!("MOVM.16.MT88 {}, {}", fmt_reg(dst), fmt_reg(s0_r)),
+        0x23c => {
+            let sv = (inst.get_bits(75, 75) | (inst.get_bits(78, 78) << 1)) as u8;
+            let sh = if sv == 1 { "16816" } else { "1688" };
+            let dt = if inst.get_bits(76, 76) != 0 { "F32" } else { "F16" };
+            format!(
+                "HMMA.{sh}.{dt} {}, {}, {}, {}",
+                fmt_reg(dst),
+                fmt_reg(s0_r),
+                fmt_reg(s1_r),
+                fmt_reg(s2_r)
+            )
+        }
+        0x237 => {
+            let sv = (inst.get_bits(75, 75) | (inst.get_bits(85, 86) << 1)) as u8;
+            let sh = if sv == 2 { "8832" } else { "8816" };
+            let ta = match (inst.get_bits(76, 76) != 0, inst.get_bits(83, 83) != 0) {
+                (true, true) => "S4",
+                (false, true) => "U4",
+                (true, false) => "S8",
+                (false, false) => "U8",
+            };
+            let tb = match (inst.get_bits(78, 78) != 0, inst.get_bits(84, 84) != 0) {
+                (true, true) => "S4",
+                (false, true) => "U4",
+                (true, false) => "S8",
+                (false, false) => "U8",
+            };
+            let sat = if inst.get_bits(82, 82) != 0 { ".SAT" } else { "" };
+            format!(
+                "IMMA.{sh}.{ta}.{tb}{sat} {}, {}, {}, {}",
+                fmt_reg(dst),
+                fmt_reg(s0_r),
+                fmt_reg(s1_r),
+                fmt_reg(s2_r)
+            )
+        }
         0x919 => format!("S2R {}, {}", fmt_reg(dst), fmt_sr(inst.get_bits(72, 79) as u8)),
         0x805 => {
             let w64 = if inst.get_bits(80, 80) != 0 { ".64" } else { "" };
@@ -2859,22 +4325,408 @@ pub fn disassemble_inst(inst: Inst) -> String {
         }
         0xb82 => {
             let mt = fmt_mem_type(inst.get_bits(73, 75));
-            format!(
-                "LDC.{mt} {}, c[0x{:x}][0x{:x}]",
-                fmt_reg(dst),
-                inst.get_bits(54, 58),
-                inst.get_bits(38, 53)
-            )
+            let mode = match inst.get_bits(78, 79) {
+                1 => ".IL",
+                2 => ".IS",
+                3 => ".ISL",
+                _ => "",
+            };
+            let bank = inst.get_bits(54, 58);
+            let off = inst.get_bits(38, 53);
+            if s0_r != 255 {
+                format!(
+                    "LDC.{mt}{mode} {}, c[0x{bank:x}][{} + 0x{off:x}]",
+                    fmt_reg(dst),
+                    fmt_reg(s0_r)
+                )
+            } else {
+                format!("LDC.{mt}{mode} {}, c[0x{bank:x}][0x{off:x}]", fmt_reg(dst))
+            }
+        }
+        0x582 => {
+            let mt = fmt_mem_type(inst.get_bits(73, 75));
+            let uh = fmt_ureg(inst.get_bits(24, 29) as u8);
+            let off = inst.get_bits(38, 53);
+            if s2_r != 255 {
+                format!(
+                    "LDC.{mt} {}, cx[{uh}][{} + 0x{off:x}]",
+                    fmt_reg(dst),
+                    fmt_reg(s2_r)
+                )
+            } else {
+                format!("LDC.{mt} {}, cx[{uh}][0x{off:x}]", fmt_reg(dst))
+            }
         }
         0xab9 => {
             let mt = fmt_mem_type(inst.get_bits(73, 75));
-            format!(
-                "ULDC.{mt} {}, c[0x{:x}][0x{:x}]",
-                fmt_ureg(udst),
-                inst.get_bits(54, 58),
-                inst.get_bits(38, 53)
-            )
+            let off = inst.get_bits(38, 53);
+            if inst.get_bits(91, 91) != 0 {
+                let uh = fmt_ureg(inst.get_bits(24, 29) as u8);
+                format!("ULDC.{mt} {}, cx[{uh}][0x{off:x}]", fmt_ureg(udst))
+            } else {
+                format!(
+                    "ULDC.{mt} {}, c[0x{:x}][0x{off:x}]",
+                    fmt_ureg(udst),
+                    inst.get_bits(54, 58)
+                )
+            }
         }
+        0xb60 | 0x361 | 0xb66 | 0x367 | 0xb63 | 0x364 | 0xb69 | 0x36a | 0xb6c | 0x36d
+        | 0xb6f | 0x370 => {
+            let is_b = matches!(op12, 0x361 | 0x367 | 0x364 | 0x36a | 0x36d | 0x370);
+            let base = match op12 {
+                0xb60 | 0x361 => "TEX",
+                0xb66 | 0x367 => "TLD",
+                0xb63 | 0x364 => "TLD4",
+                0xb69 | 0x36a => "TMML",
+                0xb6c | 0x36d => "TXD",
+                _ => "TXQ",
+            };
+            let mut m = String::from(base);
+            if is_b {
+                m.push_str(".B");
+            }
+            let is_txq = matches!(op12, 0xb6f | 0x370);
+            if is_txq {
+                match inst.get_bits(62, 63) {
+                    0 => m.push_str(".DIMENSION"),
+                    1 => m.push_str(".TEXTURE_TYPE"),
+                    _ => m.push_str(".SAMPLER_POS"),
+                }
+            } else {
+                let dim = match inst.get_bits(61, 63) {
+                    0 => "1D",
+                    1 => "2D",
+                    2 => "3D",
+                    3 => "CUBE",
+                    4 => "ARRAY_1D",
+                    5 => "ARRAY_2D",
+                    _ => "ARRAY_CUBE",
+                };
+                let _ = write!(m, ".{dim}");
+            }
+            let has_scalar = matches!(op12, 0xb60 | 0x361 | 0xb66 | 0x367 | 0xb63 | 0x364);
+            if has_scalar && inst.get_bits(60, 60) != 0 {
+                m.push_str(".S");
+            }
+            match op12 {
+                0xb60 | 0x361 => {
+                    if inst.get_bits(76, 76) != 0 { m.push_str(".AOFFI"); }
+                    if inst.get_bits(77, 77) != 0 { m.push_str(".NDV"); }
+                    if inst.get_bits(78, 78) != 0 { m.push_str(".DC"); }
+                    match inst.get_bits(87, 89) {
+                        1 => m.push_str(".LZ"),
+                        2 => m.push_str(".LB"),
+                        3 => m.push_str(".LL"),
+                        4 => m.push_str(".LC"),
+                        5 => m.push_str(".LBC"),
+                        _ => {}
+                    }
+                }
+                0xb66 | 0x367 => {
+                    if inst.get_bits(76, 76) != 0 { m.push_str(".AOFFI"); }
+                    if inst.get_bits(78, 78) != 0 { m.push_str(".MS"); }
+                    match inst.get_bits(87, 89) {
+                        1 => m.push_str(".LZ"),
+                        2 => m.push_str(".LB"),
+                        3 => m.push_str(".LL"),
+                        4 => m.push_str(".LC"),
+                        5 => m.push_str(".LBC"),
+                        _ => {}
+                    }
+                }
+                0xb63 | 0x364 => {
+                    match inst.get_bits(87, 88) {
+                        0 => m.push_str(".CR"),
+                        1 => m.push_str(".CG"),
+                        2 => m.push_str(".CB"),
+                        _ => m.push_str(".CA"),
+                    }
+                    match inst.get_bits(76, 77) {
+                        1 => m.push_str(".AOFFI"),
+                        2 => m.push_str(".PTP"),
+                        _ => {}
+                    }
+                    if inst.get_bits(78, 78) != 0 { m.push_str(".DC"); }
+                }
+                0xb69 | 0x36a => {
+                    if inst.get_bits(77, 77) != 0 { m.push_str(".NDV"); }
+                }
+                0xb6c | 0x36d => {
+                    if inst.get_bits(76, 76) != 0 { m.push_str(".AOFFI"); }
+                }
+                _ => {}
+            }
+            if inst.get_bits(90, 90) != 0 {
+                m.push_str(".NODEP");
+            }
+            let has_evict = !matches!(op12, 0xb69 | 0x36a | 0xb6f | 0x370);
+            if has_evict {
+                match inst.get_bits(84, 86) {
+                    0 => m.push_str(".EF"),
+                    2 => m.push_str(".EL"),
+                    3 => m.push_str(".LU"),
+                    4 => m.push_str(".EU"),
+                    5 => m.push_str(".NA"),
+                    _ => {}
+                }
+            }
+            let mut ops = Vec::new();
+            if has_evict {
+                let fp = inst.get_bits(81, 83) as u8;
+                if fp != 7 {
+                    ops.push(format!("P{fp}"));
+                }
+            }
+            ops.push(fmt_reg(dst));
+            if is_txq {
+                if s2_r != 255 {
+                    ops.push(fmt_reg(s2_r));
+                }
+                ops.push(fmt_reg(s0_r));
+            } else if s2_r != 255 {
+                ops.push(fmt_reg(s2_r));
+                ops.push(fmt_reg(s0_r));
+                ops.push(fmt_reg(s1_r));
+            } else if s1_r != 255 {
+                ops.push(fmt_reg(s0_r));
+                ops.push(fmt_reg(s1_r));
+            } else {
+                ops.push(fmt_reg(s0_r));
+            }
+            if !is_b {
+                let bank = inst.get_bits(54, 58);
+                let off = inst.get_bits(40, 53) * 4;
+                ops.push(format!("c[0x{bank:x}][0x{off:x}]"));
+            }
+            let mask = inst.get_bits(72, 75);
+            ops.push(format!("0x{mask:x}"));
+            format!("{m} {}", ops.join(", "))
+        }
+        0x99a | 0x998 | 0x99e | 0x99c => {
+            let is_load = matches!(op12, 0x99a | 0x998);
+            let is_fmt = matches!(op12, 0x998 | 0x99c);
+            let dim = match inst.get_bits(61, 63) {
+                0 => "1D",
+                1 => "1D_BUFFER",
+                2 => "1D_ARRAY",
+                3 => "2D",
+                4 => "2D_ARRAY",
+                _ => "3D",
+            };
+            let mut m = String::from(if is_load { "SULD" } else { "SUST" });
+            m.push_str(if is_fmt { ".P." } else { ".D." });
+            m.push_str(dim);
+            if !is_fmt {
+                let _ = write!(m, ".{}", fmt_mem_type(inst.get_bits(73, 75)));
+            }
+            match inst.get_bits(79, 80) {
+                0 => m.push_str(".CONSTANT"),
+                2 => {
+                    let _ = write!(m, ".{}", fmt_mem_scope(inst.get_bits(77, 78)));
+                }
+                _ => {}
+            }
+            match inst.get_bits(84, 86) {
+                0 => m.push_str(".EF"),
+                2 => m.push_str(".EL"),
+                3 => m.push_str(".LU"),
+                4 => m.push_str(".EU"),
+                5 => m.push_str(".NA"),
+                _ => {}
+            }
+            let mut ops = Vec::new();
+            if is_load {
+                let fp = inst.get_bits(81, 83) as u8;
+                if fp != 7 {
+                    ops.push(format!("P{fp}"));
+                }
+                ops.push(fmt_reg(dst));
+                ops.push(fmt_reg(s0_r));
+                ops.push(fmt_reg(s2_r));
+            } else {
+                ops.push(fmt_reg(s0_r));
+                ops.push(fmt_reg(s1_r));
+                ops.push(fmt_reg(s2_r));
+            }
+            if is_fmt {
+                ops.push(format!("0x{:x}", inst.get_bits(72, 75)));
+            }
+            format!("{m} {}", ops.join(", "))
+        }
+        0x394 | 0x396 | 0x3a0 => {
+            let dim = match inst.get_bits(61, 63) {
+                0 => "1D",
+                1 => "1D_BUFFER",
+                2 => "1D_ARRAY",
+                3 => "2D",
+                4 => "2D_ARRAY",
+                _ => "3D",
+            };
+            let aty = fmt_atom_type(inst.get_bits(73, 75));
+            let mut m = match op12 {
+                0x3a0 => format!("SURED.{dim}.{}.{aty}", fmt_atom_op(inst.get_bits(87, 89))),
+                0x396 => format!("SUATOM.{dim}.CAS.{aty}"),
+                _ => format!("SUATOM.{dim}.{}.{aty}", fmt_atom_op(inst.get_bits(87, 90))),
+            };
+            match inst.get_bits(79, 80) {
+                0 => m.push_str(".CONSTANT"),
+                2 => {
+                    let _ = write!(m, ".{}", fmt_mem_scope(inst.get_bits(77, 78)));
+                }
+                _ => {}
+            }
+            match inst.get_bits(84, 86) {
+                0 => m.push_str(".EF"),
+                2 => m.push_str(".EL"),
+                3 => m.push_str(".LU"),
+                4 => m.push_str(".EU"),
+                5 => m.push_str(".NA"),
+                _ => {}
+            }
+            let mut ops = Vec::new();
+            let fp = inst.get_bits(81, 83) as u8;
+            if fp != 7 {
+                ops.push(format!("P{fp}"));
+            }
+            if op12 != 0x3a0 {
+                ops.push(fmt_reg(dst));
+            }
+            ops.push(fmt_reg(s0_r));
+            ops.push(fmt_reg(s1_r));
+            ops.push(fmt_reg(s2_r));
+            format!("{m} {}", ops.join(", "))
+        }
+        0x920 => {
+            let out = if inst.get_bits(79, 79) != 0 { ".O" } else { "" };
+            let addr = inst.get_bits(40, 49);
+            let mem = if s0_r != 255 {
+                format!("[{} + 0x{addr:x}]", fmt_reg(s0_r))
+            } else {
+                format!("[0x{addr:x}]")
+            };
+            format!("AL2P{out} {}, {mem}", fmt_reg(dst))
+        }
+        0x321 => {
+            let comps = match inst.get_bits(74, 75) {
+                1 => ".64",
+                2 => ".96",
+                3 => ".128",
+                _ => "",
+            };
+            let patch = if inst.get_bits(76, 76) != 0 { ".P" } else { "" };
+            let phys = if inst.get_bits(77, 77) != 0 { ".PHYS" } else { "" };
+            let out = if inst.get_bits(79, 79) != 0 { ".O" } else { "" };
+            let addr = inst.get_bits(40, 49);
+            let mem = if s0_r != 255 {
+                format!("[{} + 0x{addr:x}]", fmt_reg(s0_r))
+            } else {
+                format!("[0x{addr:x}]")
+            };
+            if s1_r != 255 {
+                format!("ALD{comps}{patch}{phys}{out} {}, {mem}, {}", fmt_reg(dst), fmt_reg(s1_r))
+            } else {
+                format!("ALD{comps}{patch}{phys}{out} {}, {mem}", fmt_reg(dst))
+            }
+        }
+        0x322 => {
+            let comps = match inst.get_bits(74, 75) {
+                1 => ".64",
+                2 => ".96",
+                3 => ".128",
+                _ => "",
+            };
+            let patch = if inst.get_bits(76, 76) != 0 { ".P" } else { "" };
+            let phys = if inst.get_bits(77, 77) != 0 { ".PHYS" } else { "" };
+            let addr = inst.get_bits(40, 49);
+            let mem = if s0_r != 255 {
+                format!("[{} + 0x{addr:x}]", fmt_reg(s0_r))
+            } else {
+                format!("[0x{addr:x}]")
+            };
+            if s2_r != 255 {
+                format!("AST{comps}{patch}{phys} {mem}, {}, {}", fmt_reg(s1_r), fmt_reg(s2_r))
+            } else {
+                format!("AST{comps}{patch}{phys} {mem}, {}", fmt_reg(s1_r))
+            }
+        }
+        0x326 => {
+            let freq = match inst.get_bits(78, 79) {
+                1 => ".CONSTANT",
+                2 => ".STATE",
+                _ => ".PASS",
+            };
+            let loc = match inst.get_bits(76, 77) {
+                1 => ".CENTROID",
+                2 => ".OFFSET",
+                _ => "",
+            };
+            let addr = inst.get_bits(64, 71) << 2;
+            if s1_r != 255 {
+                format!("IPA{freq}{loc} {}, [0x{addr:x}], {}", fmt_reg(dst), fmt_reg(s1_r))
+            } else {
+                format!("IPA{freq}{loc} {}, [0x{addr:x}]", fmt_reg(dst))
+            }
+        }
+        0x3ad => {
+            let c = if inst.get_bits(72, 72) != 0 { ".C" } else { "" };
+            let addr = inst.get_bits(64, 71) << 2;
+            format!("LDTRAM{c} {}, [0x{addr:x}]", fmt_reg(dst))
+        }
+        0x923 | 0x927 => {
+            let is_rd = op12 == 0x923;
+            let mt = match inst.get_bits(74, 75) {
+                0 => "U8",
+                1 => "U16",
+                _ => "B32",
+            };
+            let acc = match inst.get_bits(76, 77) {
+                0 => "MAP",
+                1 => "PATCH",
+                2 => "PRIMITIVE",
+                _ => "ATTRIBUTE",
+            };
+            let skew = if inst.get_bits(78, 78) != 0 { ".SKEW" } else { "" };
+            let out = if inst.get_bits(79, 79) != 0 { ".O" } else { "" };
+            if is_rd {
+                format!("ISBERD.{mt}.{acc}{skew}{out} {}, {}", fmt_reg(dst), fmt_reg(s0_r))
+            } else {
+                format!("ISBEWR.{mt}.{acc}{skew}{out} {}, {}", fmt_reg(s0_r), fmt_reg(s1_r))
+            }
+        }
+        0x95b => "KILL".to_owned(),
+        0x925 => {
+            let pv = match inst.get_bits(78, 80) {
+                0 => "MSCOUNT",
+                1 => "COVMASK",
+                2 => "CENTROID_OFFSET",
+                3 => "MY_INDEX",
+                _ => "INNER_COVERAGE",
+            };
+            format!("PIXLD.{pv} {}", fmt_reg(dst))
+        }
+        0x3d0 => {
+            if inst.get_bits(72, 72) != 0 {
+                "TTUOPEN.DUAL".to_owned()
+            } else {
+                "TTUOPEN".to_owned()
+            }
+        }
+        0x3d1 => {
+            let off = inst.get_bits(40, 55);
+            format!("TTUST [0x{off:x}], {}, {}", fmt_reg(s2_r), fmt_reg(s1_r))
+        }
+        0x3d2 => {
+            let cl = if inst.get_bits(74, 74) != 0 { ".CLOSE" } else { "" };
+            let off = inst.get_bits(40, 55);
+            if s2_r != 255 {
+                format!("TTULD{cl} {}, {}, [0x{off:x}]", fmt_reg(dst), fmt_reg(s2_r))
+            } else {
+                format!("TTULD{cl} {}, [0x{off:x}]", fmt_reg(dst))
+            }
+        }
+        0x3d3 => "TTUGO".to_owned(),
+        0x9d4 => format!("TTUMACROFUSE 0x{:x}", inst.get_bits(40, 44)),
         0x8b8 => {
             let mt = fmt_mem_type(inst.get_bits(73, 75));
             let uaddr = fmt_ureg(inst.get_bits(24, 29) as u8);
@@ -2887,6 +4739,18 @@ pub fn disassemble_inst(inst: Inst) -> String {
                 format!("[{uaddr}.64]")
             };
             format!("ULDCG.{mt} {}, {mem}", fmt_ureg(udst))
+        }
+        0x822 => {
+            let ndv = if inst.get_bits(77, 77) != 0 { ".NDV" } else { "" };
+            let rnd = fmt_rnd(inst.get_bits(78, 79));
+            let ftz = if inst.get_bits(80, 80) != 0 { ".FTZ" } else { "" };
+            let subop = inst.get_bits(32, 39) as u8;
+            format!(
+                "FSWZADD{ndv}.{rnd}{ftz} {}, {}, {}, 0x{subop:02x}",
+                fmt_reg(dst),
+                fmt_reg(s0_r),
+                fmt_reg(s2_r)
+            )
         }
         0x882 | 0xc82 => {
             let src = if form == 4 {
@@ -2913,6 +4777,33 @@ pub fn disassemble_inst(inst: Inst) -> String {
             0x023 => {
                 let (s0, s1, s2) = dec_alu_srcs(&inst, false);
                 format!("FFMA {}, {s0}, {s1}, {s2}", fmt_reg(dst))
+            }
+            0x028 => {
+                let (s0, s1, _) = dec_alu_srcs(&inst, false);
+                let rnd = inst.get_bits(78, 79);
+                let rs = if rnd == 0 { String::new() } else { format!(".{}", fmt_rnd(rnd)) };
+                format!("DMUL{rs} {}, {s0}, {s1}", fmt_reg(dst))
+            }
+            0x029 => {
+                let (s0, _, s2) = dec_alu_srcs(&inst, false);
+                let rnd = inst.get_bits(78, 79);
+                let rs = if rnd == 0 { String::new() } else { format!(".{}", fmt_rnd(rnd)) };
+                format!("DADD{rs} {}, {s0}, {s2}", fmt_reg(dst))
+            }
+            0x02a => {
+                let (s0, s1, s2) = dec_alu_srcs(&inst, false);
+                let rhs = if matches!(form, 2 | 3 | 7) { s2 } else { s1 };
+                let cmp = fmt_float_cmp(inst.get_bits(76, 79));
+                let comb = fmt_combine(inst.get_bits(74, 75));
+                let pd = fmt_pred(inst.get_bits(81, 83) as u8, false);
+                let acc = fmt_pred(inst.get_bits(87, 89) as u8, inst.get_bits(90, 90) != 0);
+                format!("DSETP.{cmp}.{comb} {pd}, PT, {s0}, {rhs}, {acc}")
+            }
+            0x02b => {
+                let (s0, s1, s2) = dec_alu_srcs(&inst, false);
+                let rnd = inst.get_bits(78, 79);
+                let rs = if rnd == 0 { String::new() } else { format!(".{}", fmt_rnd(rnd)) };
+                format!("DFMA{rs} {}, {s0}, {s1}, {s2}", fmt_reg(dst))
             }
             0x030 => {
                 let (s0, s1, s2) = dec_alu_srcs(&inst, true);
@@ -3065,6 +4956,13 @@ pub fn disassemble_inst(inst: Inst) -> String {
                 let mp = fmt_pred(inst.get_bits(87, 89) as u8, inst.get_bits(90, 90) != 0);
                 format!("FMNMX {}, {s0}, {s1}, {mp}", fmt_reg(dst))
             }
+            0x00a => {
+                let (s0, s1, _) = dec_alu_srcs(&inst, false);
+                let cmp = fmt_float_cmp(inst.get_bits(76, 79));
+                let ftz = if inst.get_bits(80, 80) != 0 { ".FTZ" } else { "" };
+                let ps = fmt_pred(inst.get_bits(87, 89) as u8, inst.get_bits(90, 90) != 0);
+                format!("FSET.{cmp}{ftz} {}, {s0}, {s1}, {ps}", fmt_reg(dst))
+            }
             0x00b => {
                 let (s0, s1, _) = dec_alu_srcs(&inst, false);
                 let cmp = fmt_float_cmp(inst.get_bits(76, 79));
@@ -3090,14 +4988,22 @@ pub fn disassemble_inst(inst: Inst) -> String {
                 let (_, s1, _) = dec_alu_srcs(&inst, false);
                 format!("BREV {}, {s1}", fmt_reg(dst))
             }
-            0x104 => {
+            0x104 | 0x110 => {
                 let (_, s1, _) = dec_alu_srcs(&inst, false);
-                let dt = if inst.get_bits(75, 76) == 1 { "F16" } else { "F32" };
-                let st = if inst.get_bits(84, 85) == 1 { "F16" } else { "F32" };
+                let dt = match inst.get_bits(75, 76) {
+                    1 => "F16",
+                    3 => "F64",
+                    _ => "F32",
+                };
+                let st = match inst.get_bits(84, 85) {
+                    1 => "F16",
+                    3 => "F64",
+                    _ => "F32",
+                };
                 let rnd = fmt_rnd(inst.get_bits(78, 79));
                 format!("F2F.{dt}.{st}.{rnd} {}, {s1}", fmt_reg(dst))
             }
-            0x105 => {
+            0x105 | 0x111 => {
                 let (_, s1, _) = dec_alu_srcs(&inst, false);
                 let sg = inst.get_bits(72, 72) != 0;
                 let dt = match (sg, inst.get_bits(75, 76)) {
@@ -3105,31 +5011,47 @@ pub fn disassemble_inst(inst: Inst) -> String {
                     (false, 0) => "U8",
                     (true, 1) => "S16",
                     (false, 1) => "U16",
+                    (true, 3) => "S64",
+                    (false, 3) => "U64",
                     (true, _) => "S32",
                     (false, _) => "U32",
                 };
-                let st = if inst.get_bits(84, 85) == 1 { "F16" } else { "F32" };
+                let st = match inst.get_bits(84, 85) {
+                    1 => "F16",
+                    3 => "F64",
+                    _ => "F32",
+                };
                 let rnd = fmt_rnd(inst.get_bits(78, 79));
                 format!("F2I.{dt}.{st}.{rnd} {}, {s1}", fmt_reg(dst))
             }
-            0x106 => {
+            0x106 | 0x112 => {
                 let (_, s1, _) = dec_alu_srcs(&inst, false);
                 let sg = inst.get_bits(74, 74) != 0;
-                let dt = if inst.get_bits(75, 76) == 1 { "F16" } else { "F32" };
+                let dt = match inst.get_bits(75, 76) {
+                    1 => "F16",
+                    3 => "F64",
+                    _ => "F32",
+                };
                 let st = match (sg, inst.get_bits(84, 85)) {
                     (true, 0) => "S8",
                     (false, 0) => "U8",
                     (true, 1) => "S16",
                     (false, 1) => "U16",
+                    (true, 3) => "S64",
+                    (false, 3) => "U64",
                     (true, _) => "S32",
                     (false, _) => "U32",
                 };
                 let rnd = fmt_rnd(inst.get_bits(78, 79));
                 format!("I2F.{dt}.{st}.{rnd} {}, {s1}", fmt_reg(dst))
             }
-            0x107 => {
+            0x107 | 0x113 => {
                 let (_, s1, _) = dec_alu_srcs(&inst, false);
-                let ft = if inst.get_bits(75, 76) == 1 { "F16" } else { "F32" };
+                let ft = match inst.get_bits(75, 76) {
+                    1 => "F16",
+                    3 => "F64",
+                    _ => "F32",
+                };
                 let rnd = fmt_rnd(inst.get_bits(78, 79));
                 format!("FRND.{ft}.{rnd} {}, {s1}", fmt_reg(dst))
             }
@@ -3152,9 +5074,22 @@ pub fn disassemble_inst(inst: Inst) -> String {
                 let (_, s1, _) = dec_alu_srcs(&inst, false);
                 format!("POPC {}, {s1}", fmt_reg(dst))
             }
+            0x124 => {
+                let (s0, s1, _) = dec_alu_srcs(&inst, false);
+                match inst.get_bits(78, 79) {
+                    0 => format!("OUT.FINAL {s0}"),
+                    1 => format!("OUT.EMIT {}, {s0}, {s1}", fmt_reg(dst)),
+                    2 => format!("OUT.CUT {}, {s0}, {s1}", fmt_reg(dst)),
+                    _ => format!("OUT.EMIT.CUT {}, {s0}, {s1}", fmt_reg(dst)),
+                }
+            }
             0x148 => {
                 let (_, s1, _) = dec_alu_srcs(&inst, false);
                 format!("WARPSYNC {s1}")
+            }
+            0x15d => {
+                let (_, s1, _) = dec_alu_srcs(&inst, false);
+                format!("NANOSLEEP {s1}")
             }
             // Uniform ALU opcodes
             0x087 => {
