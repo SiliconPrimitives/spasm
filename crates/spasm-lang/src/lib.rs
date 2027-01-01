@@ -524,6 +524,74 @@ mod tests {
     }
 
     #[test]
+    fn builtin_capability_consts_branch_cleanly_across_targets() {
+        let src = r#"
+            @waves(2)
+            kernel cap_probe(inp: ptr<u32>, out: ptr<u32>) {
+                let mut mask: u32 = 0;
+                if const IS_GPU { mask = mask | 1; }
+                if const IS_CPU { mask = mask | 2; }
+                if const HAS_DOT4 { mask = mask | 4; }
+                if const HAS_FP16_2X { mask = mask | 8; }
+                if const HAS_WMMA { mask = mask | 16; }
+                if const HAS_LUT16_B8 { mask = mask | 32; }
+                if const HAS_VPERM { mask = mask | 64; }
+                if const HAS_UNALIGNED_VEC4 { mask = mask | 128; }
+                if const NATIVE_W == 64 && W == 64 && LDS_BYTES == 65536 { mask = mask | 256; }
+                if const NATIVE_W == 32 && W == 32 { mask = mask | 512; }
+                if const NATIVE_W == 16 && W == 16 { mask = mask | 1024; }
+                if const NATIVE_W == 8 && W == 8 { mask = mask | 2048; }
+                let x = vload(inp);
+                let mut y = x ^ splat(mask);
+                if const HAS_DOT4 {
+                    y = dot4_u8_i8(x, y, splat(0 as i32)) as vec<u32>;
+                } else if const HAS_FP16_2X {
+                    y = hfma2(x, y, splat(0));
+                }
+                vstore(out, y);
+            }
+        "#;
+        for arch in [
+            Arch::Gcn5Gfx90c,
+            Arch::Rdna35Gfx1150,
+            Arch::Rdna4Gfx1201,
+            Arch::NvTuringSm75,
+            Arch::X86_64Avx512,
+            Arch::X86_64Avx2,
+            Arch::X86_64Baseline,
+        ] {
+            let asm = compile_to_spasm(src, arch, &[])
+                .unwrap_or_else(|e| panic!("cap_probe asm failed for {}: {e}", arch.model()));
+            let bc = compile_to_bytecode(src, arch, &[])
+                .unwrap_or_else(|e| panic!("cap_probe bc failed for {}: {e}", arch.model()));
+            assert!(!bc.is_empty());
+            if arch.is_gcn5() {
+                assert!(asm.contains("v_pk_fma_f16"), "GCN5 should take HAS_FP16_2X branch:\n{asm}");
+                assert!(!asm.contains("v_dot4"), "GCN5 should not take HAS_DOT4 branch:\n{asm}");
+                assert!(asm.contains("0x1c9") || asm.contains("457"), "GCN5 cap mask mismatch:\n{asm}");
+            } else if arch.is_rdna35() || arch.is_rdna4() {
+                assert!(asm.contains("v_dot4_i32_iu8"), "RDNA should take HAS_DOT4 branch:\n{asm}");
+            } else if arch.is_nvidia() {
+                assert!(asm.contains("IDP4A.U8.S8"), "Turing should take HAS_DOT4 branch:\n{asm}");
+            } else if arch == Arch::X86_64Avx512 {
+                assert!(asm.contains("vpdpbusd"), "AVX-512 should take HAS_DOT4 branch:\n{asm}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_shadowing_builtin_cap_const() {
+        let bad = r#"
+            const HAS_DOT4: bool = true;
+            kernel bad(p: ptr<u32>) {
+                store(p, 0);
+            }
+        "#;
+        let err = compile_to_spasm(bad, Arch::Gcn5Gfx90c, &[]).unwrap_err();
+        assert!(err.message.contains("shadows built-in"), "got: {}", err.message);
+    }
+
+    #[test]
     fn explicit_unroll_and_deferred_wait_load() {
         let src = r#"
             kernel fma_unrolled(a: ptr<f32>, b: ptr<f32>, out: ptr<f32>, n: u32, alpha: f32) {

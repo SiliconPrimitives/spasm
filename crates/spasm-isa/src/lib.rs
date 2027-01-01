@@ -22,7 +22,31 @@ pub use rdna4::{
 };
 use std::fmt;
 
-/// Target architectures supported by `spasm-isa` (AMD RDNA GPUs and x86-64 CPUs).
+/// Hardware capabilities of a target architecture.
+/// Exposed as built-in compile-time constants in `.spcl` and as preprocessor defines in `.spasm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchCaps {
+    /// Native hardware wave/SIMD lane width (4/8/16 on CPU, 32 on RDNA/Turing, 64 on GCN 5).
+    pub native_lane_width: u32,
+    /// Maximum shared memory (LDS / SMEM) per workgroup in bytes.
+    pub lds_bytes: u32,
+    /// True on GPU SIMT targets (hardware waves, barriers, LDS/SMEM); false on CPU SIMD.
+    pub is_gpu: bool,
+    /// Native 4x8-bit integer dot-product (`vpdpbusd` / `v_dot4_i32_*` / `IDP4A`).
+    pub has_dot4: bool,
+    /// Native 2x-rate packed FP16x2 arithmetic (`v_pk_fma_f16` / `HFMA2`).
+    pub has_fp16_2x: bool,
+    /// Native hardware matrix/tensor-core MMA (`v_wmma_*` / `HMMA` / `IMMA`).
+    pub has_wmma: bool,
+    /// Single-instruction in-lane 16-entry byte LUT (`vpshufb`).
+    pub has_lut16_b8: bool,
+    /// Hardware in-register cross-lane permute (`vpermd` / `ds_bpermute` / `SHFL.IDX`).
+    pub has_vperm: bool,
+    /// Hardware tolerates unaligned 128-bit `vload4`/`vstore4` (false on strict NVIDIA `LDG.E.128`).
+    pub has_unaligned_vec4: bool,
+}
+
+/// Target architectures supported by `spasm-isa` (AMD GPUs, NVIDIA GPUs, and x86-64 CPUs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Arch {
@@ -159,6 +183,101 @@ impl Arch {
             ("SPASM_FAMILY", self.family()),
             ("SPASM_UARCH", self.uarch()),
             ("SPASM_MODEL", self.model()),
+        ]
+    }
+
+    /// Hardware capabilities for this target architecture.
+    pub const fn caps(self) -> ArchCaps {
+        match self {
+            Self::Gcn5Gfx90c => ArchCaps {
+                native_lane_width: 64,
+                lds_bytes: 65536,
+                is_gpu: true,
+                has_dot4: false,
+                has_fp16_2x: true,
+                has_wmma: false,
+                has_lut16_b8: false,
+                has_vperm: true,
+                has_unaligned_vec4: true,
+            },
+            Self::Rdna35Gfx1150
+            | Self::Rdna35Gfx1151
+            | Self::Rdna35Gfx1152
+            | Self::Rdna35Gfx1153
+            | Self::Rdna4Gfx1200
+            | Self::Rdna4Gfx1201 => ArchCaps {
+                native_lane_width: 32,
+                lds_bytes: 65536,
+                is_gpu: true,
+                has_dot4: true,
+                has_fp16_2x: true,
+                has_wmma: true,
+                has_lut16_b8: false,
+                has_vperm: true,
+                has_unaligned_vec4: true,
+            },
+            Self::NvTuringSm75 => ArchCaps {
+                native_lane_width: 32,
+                lds_bytes: 65536,
+                is_gpu: true,
+                has_dot4: true,
+                has_fp16_2x: true,
+                has_wmma: true,
+                has_lut16_b8: false,
+                has_vperm: true,
+                has_unaligned_vec4: false,
+            },
+            Self::X86_64Avx512 => ArchCaps {
+                native_lane_width: 16,
+                lds_bytes: 65536,
+                is_gpu: false,
+                has_dot4: true,
+                has_fp16_2x: false,
+                has_wmma: false,
+                has_lut16_b8: true,
+                has_vperm: true,
+                has_unaligned_vec4: true,
+            },
+            Self::X86_64Avx2 => ArchCaps {
+                native_lane_width: 8,
+                lds_bytes: 65536,
+                is_gpu: false,
+                has_dot4: false,
+                has_fp16_2x: false,
+                has_wmma: false,
+                has_lut16_b8: true,
+                has_vperm: true,
+                has_unaligned_vec4: true,
+            },
+            Self::X86_64Baseline => ArchCaps {
+                native_lane_width: 4,
+                lds_bytes: 65536,
+                is_gpu: false,
+                has_dot4: false,
+                has_fp16_2x: false,
+                has_wmma: false,
+                has_lut16_b8: false,
+                has_vperm: false,
+                has_unaligned_vec4: true,
+            },
+        }
+    }
+
+    /// Numeric capability defines injected into `.spasm` preprocessing (`1`/`0` or byte/lane counts).
+    pub fn capability_defines(self) -> [(&'static str, String); 10] {
+        let c = self.caps();
+        let b = |v: bool| if v { "1".to_owned() } else { "0".to_owned() };
+        [
+            ("SPASM_NATIVE_W", c.native_lane_width.to_string()),
+            ("SPASM_LDS_BYTES", c.lds_bytes.to_string()),
+            ("SPASM_IS_GPU", b(c.is_gpu)),
+            ("SPASM_IS_CPU", b(!c.is_gpu)),
+            ("SPASM_HAS_DOT4", b(c.has_dot4)),
+            ("SPASM_HAS_FP16_2X", b(c.has_fp16_2x)),
+            ("SPASM_HAS_WMMA", b(c.has_wmma)),
+            ("SPASM_HAS_LUT16_B8", b(c.has_lut16_b8)),
+            ("SPASM_HAS_VPERM", b(c.has_vperm)),
+            ("SPASM_HAS_UNALIGNED_VEC4", b(c.has_unaligned_vec4)),
         ]
     }
 

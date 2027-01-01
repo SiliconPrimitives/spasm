@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::LangError;
-use spasm_isa::Arch;
+use spasm_isa::{Arch, ArchCaps};
 use std::collections::{HashMap, HashSet};
 
 /// Target-specific compile-time parameters visible to `.spcl` type checking & lowering.
@@ -10,24 +10,17 @@ use std::collections::{HashMap, HashSet};
 pub struct TargetProps {
     pub arch: Arch,
     pub lane_width: u32,
+    pub caps: ArchCaps,
 }
 
 impl TargetProps {
     pub fn for_arch(arch: Arch) -> Self {
-        let lane_width = match arch {
-            Arch::Gcn5Gfx90c => 64,
-            Arch::Rdna35Gfx1150
-            | Arch::Rdna35Gfx1151
-            | Arch::Rdna35Gfx1152
-            | Arch::Rdna35Gfx1153
-            | Arch::Rdna4Gfx1200
-            | Arch::Rdna4Gfx1201 => 32,
-            Arch::X86_64Avx512 => 16,
-            Arch::X86_64Avx2 => 8,
-            Arch::X86_64Baseline => 4,
-            Arch::NvTuringSm75 => 32,
-        };
-        Self { arch, lane_width }
+        let caps = arch.caps();
+        Self {
+            arch,
+            lane_width: caps.native_lane_width,
+            caps,
+        }
     }
 }
 
@@ -146,14 +139,21 @@ pub fn check_program(
     defines: &[(String, String)],
 ) -> Result<CheckedProgram, LangError> {
     let mut consts: HashMap<String, (ConstType, ConstVal)> = HashMap::new();
-    // Built-in compile-time constant `W` (lane width)
-    consts.insert(
-        "W".to_owned(),
-        (
-            ConstType::Scalar(ScalarType::U32),
-            ConstVal::Int(target.lane_width as i64),
-        ),
-    );
+    let u32_ty = ConstType::Scalar(ScalarType::U32);
+    let bool_ty = ConstType::Scalar(ScalarType::Bool);
+    let caps = target.caps;
+    // Built-in compile-time lane width & hardware capability constants
+    consts.insert("W".to_owned(), (u32_ty, ConstVal::Int(target.lane_width as i64)));
+    consts.insert("NATIVE_W".to_owned(), (u32_ty, ConstVal::Int(caps.native_lane_width as i64)));
+    consts.insert("LDS_BYTES".to_owned(), (u32_ty, ConstVal::Int(caps.lds_bytes as i64)));
+    consts.insert("IS_GPU".to_owned(), (bool_ty, ConstVal::Bool(caps.is_gpu)));
+    consts.insert("IS_CPU".to_owned(), (bool_ty, ConstVal::Bool(!caps.is_gpu)));
+    consts.insert("HAS_DOT4".to_owned(), (bool_ty, ConstVal::Bool(caps.has_dot4)));
+    consts.insert("HAS_FP16_2X".to_owned(), (bool_ty, ConstVal::Bool(caps.has_fp16_2x)));
+    consts.insert("HAS_WMMA".to_owned(), (bool_ty, ConstVal::Bool(caps.has_wmma)));
+    consts.insert("HAS_LUT16_B8".to_owned(), (bool_ty, ConstVal::Bool(caps.has_lut16_b8)));
+    consts.insert("HAS_VPERM".to_owned(), (bool_ty, ConstVal::Bool(caps.has_vperm)));
+    consts.insert("HAS_UNALIGNED_VEC4".to_owned(), (bool_ty, ConstVal::Bool(caps.has_unaligned_vec4)));
 
     let def_map: HashMap<&str, &str> = defines
         .iter()
@@ -161,6 +161,13 @@ pub fn check_program(
         .collect();
 
     for c in &prog.consts {
+        if consts.contains_key(c.name.as_str()) || c.name == "NUM_WAVES" {
+            return Err(LangError::new(
+                c.span.line,
+                c.span.col,
+                format!("`const {}` shadows built-in target constant", c.name),
+            ));
+        }
         let val = if let Some(&raw) = def_map.get(c.name.as_str()) {
             parse_define_val(raw, c.ty, c.span)?
         } else {
@@ -881,11 +888,15 @@ impl<'a> CheckCtx<'a> {
                 }
                 let byte_offset = (self.lds_bytes + 15) & !15;
                 let byte_size = (cnt as u32) * sd.elem_ty.size_bytes();
-                if byte_offset + byte_size > 65536 {
+                if byte_offset + byte_size > self.target.caps.lds_bytes {
                     return Err(LangError::new(
                         sd.span.line,
                         sd.span.col,
-                        "total `shared` memory exceeds 64 KiB LDS limit",
+                        format!(
+                            "total `shared` memory ({} B) exceeds target LDS limit ({} B)",
+                            byte_offset + byte_size,
+                            self.target.caps.lds_bytes
+                        ),
                     ));
                 }
                 self.lds_bytes = byte_offset + byte_size;

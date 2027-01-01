@@ -700,7 +700,8 @@ impl Pack {
     }
 }
 
-/// Combine auto-injected target defines (`SPASM_VENDOR`, `SPASM_FAMILY`, `SPASM_UARCH`, `SPASM_MODEL`)
+/// Combine auto-injected target defines (`SPASM_VENDOR`, `SPASM_FAMILY`, `SPASM_UARCH`, `SPASM_MODEL`,
+/// plus numeric hardware capability flags `SPASM_HAS_*`, `SPASM_IS_*`, `SPASM_NATIVE_W`, `SPASM_LDS_BYTES`)
 /// with user-supplied `defines_spec` (`"KEY=VAL,KEY2=VAL2"`). User defines override defaults.
 pub fn build_effective_defines(
     arch: Option<Arch>,
@@ -710,6 +711,9 @@ pub fn build_effective_defines(
     if let Some(a) = arch {
         for (k, v) in a.default_defines() {
             defs.push((k.to_owned(), format!("\"{v}\"")));
+        }
+        for (k, v) in a.capability_defines() {
+            defs.push((k.to_owned(), v));
         }
     }
     if let Some(spec) = defines_spec {
@@ -785,6 +789,15 @@ mod tests {
             .unwrap();
         let dis1151 = crate::disassemble_bytecode(&bc1151).unwrap();
         assert!(dis1151.contains("15"), "got:\n{dis1151}");
+
+        // Verify capability defines are injected into .spasm preprocessing
+        let gcn5_defs = build_effective_defines(Some(Arch::Gcn5Gfx90c), None).unwrap();
+        assert!(gcn5_defs.iter().any(|(k, v)| k == "SPASM_HAS_DOT4" && v == "0"));
+        assert!(gcn5_defs.iter().any(|(k, v)| k == "SPASM_HAS_FP16_2X" && v == "1"));
+        assert!(gcn5_defs.iter().any(|(k, v)| k == "SPASM_NATIVE_W" && v == "64"));
+        let sm75_defs = build_effective_defines(Some(Arch::NvTuringSm75), None).unwrap();
+        assert!(sm75_defs.iter().any(|(k, v)| k == "SPASM_HAS_DOT4" && v == "1"));
+        assert!(sm75_defs.iter().any(|(k, v)| k == "SPASM_HAS_UNALIGNED_VEC4" && v == "0"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
