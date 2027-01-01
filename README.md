@@ -4,24 +4,45 @@
   <img alt="spasm" src="images/spasm-logo-light.svg">
 </picture>
 
-Silicon Primitives Assembler: a zero-dependency Rust GPU & CPU assembler, disassembler, compute runtime, and C ABI supporting AMD RDNA 3.5 (`gfx1150`–`gfx1153`), RDNA4 (`gfx1200` / `gfx1201`), and host x86-64 (`x86_64`, `x86_64_avx2`, `x86_64_avx512`).
+Silicon Primitives Assembler: a zero-dependency Rust GPU & CPU assembler, disassembler, portable kernel compiler, compute runtime, and C ABI.
 
-No ROCm, HIP, LLVM, Vulkan, or external Rust crate dependencies are required at build or runtime.
+No ROCm, HIP, CUDA, LLVM, Vulkan, or external Rust crate dependencies are required at build or runtime.
+
+## Supported Architectures
+
+- **AMD GCN 5 (Vega / Renoir)** — `gfx90c` (Wave64, Linux `/dev/kfd`)
+- **AMD RDNA 3.5** — `gfx1150`, `gfx1151`, `gfx1152`, `gfx1153` (Wave32, Linux `/dev/kfd`)
+- **AMD RDNA 4** — `gfx1200`, `gfx1201` (Wave32, Linux `/dev/kfd`)
+- **NVIDIA Turing** — `sm75` (Warp32 native SASS, Linux `/dev/nvidiactl` & `/dev/nvidia-uvm`)
+- **x86-64 CPU** — `x86_64` (baseline), `x86_64_avx2` (AVX2/FMA/F16C), `x86_64_avx512` (AVX-512F/BW/DQ/VL/VNNI/BF16; W^X JIT & workgroup thread pool)
+
+## Common Language (`.spcl`) & Assembly Handover
+
+`spasm` includes **`.spcl`** (*SPASM Common Language*), a minimal, explicit-SIMD portable kernel language that compiles directly to readable target `.spasm` assembly and machine code across all supported GPUs and CPUs, with built-in compile-time hardware capability constants (`NATIVE_W`, `LDS_BYTES`, `HAS_DOT4`, `HAS_FP16_2X`, `HAS_WMMA`, etc.).
+
+When you need microarchitectural control, `.spcl` provides a **well-defined handover to hand-rolled `.spasm` assembly** at two granularities without changing host dispatch code:
+
+- **Inline `@asm` blocks** inside `.spcl` functions/kernels with explicit target guards, typed inputs/inouts, and declared scratch registers—letting you drop into raw ISA for an inner loop while keeping portable prologue, addressing, and epilogue code in `.spcl`.
+- **Whole-kernel `SPPACK` overrides**, where dropping a hand-rolled `.spasm` file into a target-specific overlay directory (`common/` → `vendor/family/uarch/model/`) seamlessly overrides the portable `.spcl` kernel under the same kernel name and kernarg ABI.
+
+See [`docs/spcl.md`](docs/spcl.md) for the full language and handover reference.
 
 ## Workspace Layout
 
-- `crates/spasm-isa` - RDNA 3.5 (`gfx1150`–`gfx1153`), RDNA4 (`gfx1200`/`gfx1201`), and x86-64 (scalar + AVX2/FMA/F16C + AVX-512F/BW/DQ/VL/VNNI/BF16) encoders/assemblers/disassemblers, macro preprocessor (`.include`, `.macro`, `.for`, `.rfor`, `.if`/`.setstr`, external `-D KEY=VAL` defines), `SPPACK` (`SPPK` v1) LZ4-compressed kernel archive with hierarchical target overlays, flat bytecode format, and machine-code lowering.
-- `crates/spasm-lang` - Compiler for `.spcl` (*SPASM Common Language*): a minimal, explicit-SIMD portable kernel language that lowers directly to readable `.spasm` assembly and bytecode across AMD RDNA GPUs and x86-64 CPUs, with inline `@asm` handovers and `SPPACK` whole-kernel `.spasm` overrides (see `docs/spcl.md`).
-- `crates/spasm-runtime` - Linux `/dev/kfd` GPU topology discovery & PM4/AQL/SDMA runtime, plus host x86-64 W^X JIT loader and zero-dependency multi-core workgroup thread pool (`CpuQueue`), unified semantic memory management (`Device`, `DeviceVisible`, `HostCoherent`, `HostCached`), command-buffer replay, and timeline events.
+- `crates/spasm-isa` - Native encoders, assemblers, and disassemblers for AMD GCN 5 (`gfx90c`), RDNA 3.5 (`gfx1150`–`gfx1153`), RDNA 4 (`gfx1200`/`gfx1201`), NVIDIA Turing (`sm75` SASS), and x86-64 (`x86_64`, `x86_64_avx2`, `x86_64_avx512`); macro preprocessor (`.include`, `.macro`, `.for`, `.rfor`, `.if`/`.setstr`, `-D KEY=VAL` defines, `SPASM_*` capability defines); `SPPACK` (`SPPK` v1) LZ4-compressed kernel archive with hierarchical target overlays; flat bytecode format; and machine-code lowering.
+- `crates/spasm-lang` - Compiler for `.spcl` (*SPASM Common Language*) lowering to `.spasm` assembly and bytecode across all GPU and CPU targets, with inline `@asm` handovers and `SPPACK` whole-kernel `.spasm` overrides.
+- `crates/spasm-runtime` - Linux `/dev/kfd` AMD GPU runtime (PM4/AQL/SDMA), Linux `/dev/nvidiactl` + `/dev/nvidia-uvm` NVIDIA Turing compute/DMA runtime, host x86-64 W^X JIT loader and multi-core workgroup thread pool (`CpuQueue`), unified semantic memory management (`Device`, `DeviceVisible`, `HostCoherent`, `HostCached`), command-buffer replay, and timeline events.
 - `crates/spasm-capi` - Slim, zero-exposed-struct C11 ABI library (`libspasm.so` and `libspasm.a`) with 100% opaque handles defined in `include/spasm/spasm.h`.
-- `crates/spasm-cli` - Command-line assembler, preprocessor, disassembler, verifier, and `SPPACK` archiver (`spasm`).
+- `crates/spasm-cli` - Command-line assembler, `.spcl` compiler, preprocessor, disassembler, verifier, and `SPPACK` archiver (`spasm`).
 - `examples/` - Standalone C and `.spasm` examples (`proof_of_life`, `vector_add`, `gemv_f16`, `run_asm`, `bench_async`).
-- `tools/gen_rdna35_isa.py`, `tools/gen_rdna4_isa.py` - Scripts used to generate RDNA 3.5 and RDNA4 ISA tables from AMD's official XML specifications.
+- `tools/gen_rdna35_isa.py`, `tools/gen_rdna4_isa.py` - Scripts used to generate RDNA 3.5 and RDNA 4 ISA tables from AMD's official XML specifications.
 
 ## Requirements
 
 - Rust toolchain (`cargo`, edition 2021)
-- For GPU execution: Linux with `amdgpu`, RDNA 3.5 (`gfx1150`–`gfx1153`) or RDNA4 (`gfx1200`/`gfx1201`) hardware, and read/write access to `/dev/kfd` (usually membership in the `render` or `video` group). The assembler/disassembler and `spasm-isa` tests do not require a GPU.
+- For AMD GPU execution: Linux with `amdgpu`, supported GCN 5 / RDNA 3.5 / RDNA 4 hardware, and read/write access to `/dev/kfd` (usually `render` or `video` group).
+- For NVIDIA GPU execution: Linux with the NVIDIA kernel driver (`nvidia`, `nvidia_uvm`), supported Turing (`sm75`) hardware, and access to `/dev/nvidiactl`, `/dev/nvidia*`, and `/dev/nvidia-uvm`.
+- For CPU execution and ISA/compiler tests (`spasm-isa`, `spasm-lang`): no GPU is required.
 
 ## Building
 
@@ -60,7 +81,7 @@ cargo test -p spasm-isa
 
 Supported assembly directives:
 
-- `.arch gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201|x86_64|x86_64_avx2|x86_64_avx512`
+- `.arch gfx90c|gfx1150|gfx1151|gfx1152|gfx1153|gfx1200|gfx1201|sm75|x86_64|x86_64_avx2|x86_64_avx512`
 - `.lds <bytes>`
 - `.kernarg <bytes>` (alias: `.kernarg_size`)
 - `.wg_dims 1|2|3`
