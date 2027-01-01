@@ -118,6 +118,8 @@ struct NvFolds {
     folded_iadd3: HashMap<ValueId, (ValueId, ValueId)>,
     /// Single-use `Neg(x)` folded into `Exp(Neg(x))` -> `FMUL -log2(e)` + `MUFU.EX2`.
     folded_exp_neg: HashMap<ValueId, ValueId>,
+    /// Vector byte-permute fusion -> single `PRMT Rd, Ra, imm_sel, Rb` (None = `RZ`).
+    folded_prmt: HashMap<ValueId, (ValueId, u32, Option<ValueId>)>,
 }
 
 fn analyze_nv_folds(
@@ -189,7 +191,26 @@ fn analyze_nv_folds(
                     folded_quad_extract.insert(res, (src, idx));
                 }
                 IrOp::Cast { src, to }
-                    if to.is_ptr() && m.val_ty(src).is_ptr() && !in_asm[r] =>
+                    if !in_asm[r]
+                        && class_of(to) == class_of(m.val_ty(src))
+                        && match (m.val_ty(src), to) {
+                            (IrType::Ptr(_), IrType::Ptr(_)) => true,
+                            (IrType::Scalar(a), IrType::Scalar(b)) => {
+                                a == b
+                                    || ((a.is_int() || a == ScalarType::Bool)
+                                        && (b.is_int() || b == ScalarType::Bool)
+                                        && !a.is_64bit()
+                                        && !b.is_64bit())
+                            }
+                            (IrType::Vec(a), IrType::Vec(b)) => {
+                                a == b
+                                    || (a.is_int()
+                                        && b.is_int()
+                                        && !a.is_64bit()
+                                        && !b.is_64bit())
+                            }
+                            _ => false,
+                        } =>
                 {
                     skip_alloc[r] = true;
                     folded_alias.insert(res, src);
@@ -680,6 +701,132 @@ fn analyze_nv_folds(
         }
     }
 
+    // 5b) Fuse 32-bit vector byte-permute idioms into single `PRMT` instructions:
+    //   - `(a >> 16) | (b << 16)` (u32)           -> `PRMT Rd, Ra, 0x5432, Rb`
+    //   - `u16_val | (b << 16)` (u32)             -> `PRMT Rd, Ra, 0x5410, Rb`
+    //   - `(x >> 8|16|24) & 0xff` (u32/i32)       -> `PRMT Rd, Rx, 0x777{1|2|3}, RZ`
+    let mut folded_prmt: HashMap<ValueId, (ValueId, u32, Option<ValueId>)> = HashMap::new();
+    let is_u16_zero_hi = |v: ValueId| -> bool {
+        let mut cur = v;
+        loop {
+            if matches!(m.val_ty(cur), IrType::Vec(ScalarType::U16 | ScalarType::U8)) {
+                return true;
+            }
+            if let Some(&src) = folded_alias.get(&cur) {
+                cur = src;
+                continue;
+            }
+            if let ValueOrigin::Inst(ii) = m.values[cur.0 as usize].origin {
+                if let IrOp::Binary {
+                    op: BinOp::BitAnd,
+                    lhs,
+                    rhs,
+                } = m.insts[ii.0 as usize].op
+                {
+                    if get_const_int_peel(lhs) == Some(0xffff)
+                        || get_const_int_peel(rhs) == Some(0xffff)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    };
+    let match_const_shift =
+        |v: ValueId, want_op: BinOp, want_sh: i64, skip: &[bool]| -> Option<ValueId> {
+            let vi = v.0 as usize;
+            if use_count[vi] != 1 || in_asm[vi] || skip[vi] {
+                return None;
+            }
+            if let ValueOrigin::Inst(siid) = m.values[vi].origin {
+                if let IrOp::Binary { op, lhs, rhs } = m.insts[siid.0 as usize].op {
+                    if op == want_op && get_const_int_peel(rhs) == Some(want_sh) {
+                        return Some(lhs);
+                    }
+                }
+            }
+            None
+        };
+    for &bb in &rpo {
+        for &iid in &m.blocks[bb.0 as usize].insts {
+            let inst = &m.insts[iid.0 as usize];
+            let Some(res) = inst.result else { continue };
+            let r = res.0 as usize;
+            if skip_alloc[r] || in_asm[r] {
+                continue;
+            }
+            if let IrOp::Binary { op, lhs, rhs } = inst.op {
+                if op == BinOp::BitOr && matches!(m.val_ty(res), IrType::Vec(ScalarType::U32)) {
+                    let matched =
+                        if let (Some(a), Some(b)) = (
+                            match_const_shift(lhs, BinOp::Shr, 16, &skip_alloc),
+                            match_const_shift(rhs, BinOp::Shl, 16, &skip_alloc),
+                        ) {
+                            if matches!(m.val_ty(a), IrType::Vec(ScalarType::U32)) {
+                                skip_alloc[lhs.0 as usize] = true;
+                                skip_alloc[rhs.0 as usize] = true;
+                                Some((a, 0x5432u32, Some(b)))
+                            } else {
+                                None
+                            }
+                        } else if let (Some(a), Some(b)) = (
+                            match_const_shift(rhs, BinOp::Shr, 16, &skip_alloc),
+                            match_const_shift(lhs, BinOp::Shl, 16, &skip_alloc),
+                        ) {
+                            if matches!(m.val_ty(a), IrType::Vec(ScalarType::U32)) {
+                                skip_alloc[lhs.0 as usize] = true;
+                                skip_alloc[rhs.0 as usize] = true;
+                                Some((a, 0x5432u32, Some(b)))
+                            } else {
+                                None
+                            }
+                        } else if let Some(b) = match_const_shift(rhs, BinOp::Shl, 16, &skip_alloc) {
+                            if is_u16_zero_hi(lhs) {
+                                skip_alloc[rhs.0 as usize] = true;
+                                Some((lhs, 0x5410u32, Some(b)))
+                            } else {
+                                None
+                            }
+                        } else if let Some(b) = match_const_shift(lhs, BinOp::Shl, 16, &skip_alloc) {
+                            if is_u16_zero_hi(rhs) {
+                                skip_alloc[lhs.0 as usize] = true;
+                                Some((rhs, 0x5410u32, Some(b)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    if let Some(p) = matched {
+                        folded_prmt.insert(res, p);
+                        continue;
+                    }
+                }
+                if op == BinOp::BitAnd
+                    && matches!(m.val_ty(res), IrType::Vec(ScalarType::U32 | ScalarType::I32))
+                {
+                    let inner_opt = if get_const_int_peel(rhs) == Some(0xff) {
+                        Some(lhs)
+                    } else if get_const_int_peel(lhs) == Some(0xff) {
+                        Some(rhs)
+                    } else {
+                        None
+                    };
+                    if let Some(inner) = inner_opt {
+                        for (sh, sel) in [(8i64, 0x7771u32), (16, 0x7772), (24, 0x7773)] {
+                            if let Some(x) = match_const_shift(inner, BinOp::Shr, sh, &skip_alloc) {
+                                skip_alloc[inner.0 as usize] = true;
+                                folded_prmt.insert(res, (x, sel, None));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 6) Fold single-use 32-bit vector/mask bitwise op into an outer bitwise op -> single 3-input `LOP3`.
     let is_bit_op = |op: BinOp| {
         matches!(
@@ -700,7 +847,7 @@ fn analyze_nv_folds(
             let inst = &m.insts[iid.0 as usize];
             let Some(res) = inst.result else { continue };
             let r = res.0 as usize;
-            if skip_alloc[r] || in_asm[r] || !is_vec_bit_ty(m.val_ty(res)) {
+            if skip_alloc[r] || in_asm[r] || !is_vec_bit_ty(m.val_ty(res)) || folded_prmt.contains_key(&res) {
                 continue;
             }
             if let IrOp::Binary { op, lhs, rhs } = inst.op {
@@ -771,6 +918,7 @@ fn analyze_nv_folds(
         folded_lop3,
         folded_iadd3,
         folded_exp_neg,
+        folded_prmt,
     }
 }
 
@@ -828,6 +976,7 @@ fn emit_nv_from_ir(m: &IrModule) -> Result<String, LangError> {
             mask_regs: &[],
             class_of: nv_class_of_split,
             width_align_of: nv_width_align_of,
+            vec_lru_bucket: Some((8, 2)),
         };
         let ra1 = regalloc::allocate(m, &cfg1, &f1.skip_alloc);
         if ra1.num_scalar_spills == 0 {
@@ -845,6 +994,7 @@ fn emit_nv_from_ir(m: &IrModule) -> Result<String, LangError> {
                     mask_regs: &[],
                     class_of: nv_class_of_vec_only,
                     width_align_of: nv_width_align_of,
+                    vec_lru_bucket: Some((8, 2)),
                 };
                 let ra3 = regalloc::allocate(m, &cfg3, &f3.skip_alloc);
                 (f3, ra3, false)
@@ -873,6 +1023,7 @@ fn emit_nv_from_ir(m: &IrModule) -> Result<String, LangError> {
         next_lbl: 0,
         asm_inout_locs: HashMap::new(),
         p0_cache: None,
+        carry_up: 0,
     };
 
     emitter.raw(format!("; compiled from .spcl kernel `{}`", m.kernel_name));
@@ -939,9 +1090,17 @@ struct NvEmitter<'a> {
     /// Within a basic block, tracks if `P0` already holds `(v != 0)` so consecutive
     /// `SEL`/`@P0 LDG`/`@P0 STG` ops sharing the same mask skip redundant `ISETP.NE`.
     p0_cache: Option<ValueId>,
+    /// Cycles 64-bit uniform carry predicates across `UP3..UP6` so independent 64-bit
+    /// pointer increments (`UIADD3`/`UIADD3.X`) schedule in parallel without UP0 stalls.
+    carry_up: u8,
 }
 
 impl<'a> NvEmitter<'a> {
+    fn next_carry_up(&mut self) -> u8 {
+        let p = 3 + (self.carry_up & 3);
+        self.carry_up = self.carry_up.wrapping_add(1);
+        p
+    }
     fn raw(&mut self, s: impl AsRef<str>) {
         self.p0_cache = None;
         let _ = writeln!(self.out, "{}", s.as_ref());
@@ -3379,11 +3538,12 @@ impl<'a> NvEmitter<'a> {
                 let bytes = ((k as i128) * (elem_bytes as i128)) as u64;
                 let lo = bytes as u32;
                 let hi = (bytes >> 32) as u32;
+                let up = self.next_carry_up();
                 // Even-aligned pairs: `d == b` is safe in-place because lo writes `d` and hi
                 // only reads `b+1` (`d+1`).
-                self.line(format!("UIADD3 UR{d}, UP0, UR{b}, {}, URZ", fmt_uimm(lo)));
+                self.line(format!("UIADD3 UR{d}, UP{up}, UR{b}, {}, URZ", fmt_uimm(lo)));
                 self.line(format!(
-                    "UIADD3.X UR{}, UR{}, {}, URZ, UP0",
+                    "UIADD3.X UR{}, UR{}, {}, URZ, UP{up}",
                     d + 1,
                     b + 1,
                     fmt_uimm(hi)
@@ -3396,11 +3556,12 @@ impl<'a> NvEmitter<'a> {
             };
             if ist.is_64bit() {
                 let ui = self.get_ur64(idx, 6);
+                let up = self.next_carry_up();
                 match elem_bytes {
                     1 => {
-                        self.line(format!("UIADD3 UR{d}, UP0, UR{b}, UR{ui}, URZ"));
+                        self.line(format!("UIADD3 UR{d}, UP{up}, UR{b}, UR{ui}, URZ"));
                         self.line(format!(
-                            "UIADD3.X UR{}, UR{}, UR{}, URZ, UP0",
+                            "UIADD3.X UR{}, UR{}, UR{}, URZ, UP{up}",
                             d + 1,
                             b + 1,
                             ui + 1
@@ -3409,18 +3570,18 @@ impl<'a> NvEmitter<'a> {
                     2 | 4 | 8 => {
                         let sh = elem_bytes.trailing_zeros();
                         if d == ui {
-                            self.line(format!("ULEA UR8, UP0, UR{ui}, UR{b}, {sh}"));
+                            self.line(format!("ULEA UR8, UP{up}, UR{ui}, UR{b}, {sh}"));
                             self.line(format!(
-                                "ULEA.HI.X UR9, UR{ui}, UR{}, UR{}, {sh}, UP0",
+                                "ULEA.HI.X UR9, UR{ui}, UR{}, UR{}, {sh}, UP{up}",
                                 b + 1,
                                 ui + 1
                             ));
                             self.line(format!("UMOV UR{d}, UR8"));
                             self.line(format!("UMOV UR{}, UR9", d + 1));
                         } else {
-                            self.line(format!("ULEA UR{d}, UP0, UR{ui}, UR{b}, {sh}"));
+                            self.line(format!("ULEA UR{d}, UP{up}, UR{ui}, UR{b}, {sh}"));
                             self.line(format!(
-                                "ULEA.HI.X UR{}, UR{ui}, UR{}, UR{}, {sh}, UP0",
+                                "ULEA.HI.X UR{}, UR{ui}, UR{}, UR{}, {sh}, UP{up}",
                                 d + 1,
                                 b + 1,
                                 ui + 1
@@ -3674,6 +3835,23 @@ impl<'a> NvEmitter<'a> {
         }
 
         // Fused integer IMAD (`Add(Mul(a, b), c)`) and 3-input IADD3 (`Add(Add(a, b), c)`)
+        // Fused byte-permute (`PRMT`) patterns (e.g. `(a >> 16) | (b << 16)`, `u16 | (b << 16)`,
+        // `(x >> 8|16|24) & 0xff`).
+        if let Some(&(a, sel, b_opt)) = self.folds.folded_prmt.get(&dst) {
+            let ra = self.get_r32(a, 1);
+            let rb = match b_opt {
+                Some(b) => self.get_r32(b, 2),
+                None => 255,
+            };
+            let d = self.dst_r32(dst);
+            self.line(format!(
+                "PRMT R{d}, {}, 0x{sel:x}, {}",
+                Self::fmt_reg(ra),
+                Self::fmt_reg(rb)
+            ));
+            return Ok(());
+        }
+
         if op == BinOp::Add && matches!(self.m.val_ty(dst), IrType::Vec(ScalarType::I32 | ScalarType::U32)) {
             let imad_pair = if let Some(&(ml, mr)) = self.folds.folded_imad.get(&lhs) {
                 Some((ml, mr, rhs))
@@ -3917,20 +4095,22 @@ impl<'a> NvEmitter<'a> {
         let d = self.dst_ur64(dst);
         match op {
             BinOp::Add => {
-                self.line(format!("UIADD3 UR{d}, UP0, UR{ul}, UR{ur}, URZ"));
+                let up = self.next_carry_up();
+                self.line(format!("UIADD3 UR{d}, UP{up}, UR{ul}, UR{ur}, URZ"));
                 self.line(format!(
-                    "UIADD3.X UR{}, UR{}, UR{}, URZ, UP0",
+                    "UIADD3.X UR{}, UR{}, UR{}, URZ, UP{up}",
                     d + 1,
                     ul + 1,
                     ur + 1
                 ));
             }
             BinOp::Sub => {
+                let up = self.next_carry_up();
                 self.line(format!("ULOP3 UR8, UR{ur}, URZ, URZ, 0x0f"));
-                self.line(format!("UIADD3 UR{d}, UP0, UR{ul}, 1, UR8"));
+                self.line(format!("UIADD3 UR{d}, UP{up}, UR{ul}, 1, UR8"));
                 self.line(format!("ULOP3 UR9, UR{}, URZ, URZ, 0x0f", ur + 1));
                 self.line(format!(
-                    "UIADD3.X UR{}, UR{}, UR9, URZ, UP0",
+                    "UIADD3.X UR{}, UR{}, UR9, URZ, UP{up}",
                     d + 1,
                     ul + 1
                 ));

@@ -703,6 +703,7 @@ fn emit_rdna_from_ir(m: &IrModule, prog: &CheckedProgram) -> Result<String, Lang
             mask_regs: &[],
             class_of: rdna_class_of,
             width_align_of: rdna_width_align_of,
+            vec_lru_bucket: None,
         };
         let ra = regalloc::allocate(m, &cfg, &folds.skip_alloc);
         last_scalar_spills = ra.num_scalar_spills;

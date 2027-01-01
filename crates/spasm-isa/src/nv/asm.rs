@@ -1119,7 +1119,7 @@ fn list_schedule_slice(block: &mut [ParsedInst]) {
             h = h.max(lat as u32 + cp[j]);
         }
         let load_bonus = match block[i].mem_class {
-            MemClass::GlobalLoad => 8,
+            MemClass::GlobalLoad => 64,
             MemClass::SharedLoad => 4,
             _ => 0,
         };

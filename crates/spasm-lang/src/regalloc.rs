@@ -35,6 +35,12 @@ pub struct RegAllocConfig<'a> {
     /// E.g. `(1, 1)` for 32-bit regs / x86 GPR & ZMM, `(2, 2)` for RDNA even-aligned SGPR pairs,
     /// `(4, 1)` for RDNA contiguous 4-VGPR quads (`global_load_b128`).
     pub width_align_of: fn(IrType) -> (u16, u16),
+    /// Optional anti-dependency-avoiding LRU reuse for `RegClass::Vec` within the
+    /// already-paid-for hardware register allocation granularity `(granularity, reserved)`.
+    /// E.g. `Some((8, 2))` for NVIDIA Turing (`reg_count = ((R_max + 1 + 2 + 7) & !7)`):
+    /// picks the least-recently-freed free register within the current bucket without ever
+    /// crossing a hardware allocation boundary.
+    pub vec_lru_bucket: Option<(u16, u16)>,
 }
 
 impl<'a> RegAllocConfig<'a> {
@@ -1144,6 +1150,125 @@ pub fn allocate(
                 } else {
                     intervals[idx].loc = PhysLoc::Spill(class, u32::MAX);
                     locs[cur_val.0 as usize] = PhysLoc::Spill(class, u32::MAX);
+                }
+            }
+        }
+
+        // Pass A2 (optional): anti-dependency-avoiding LRU strictly capped to Pass A's
+        // hardware register allocation granularity (`reg_count` can NEVER increase!).
+        if class == RegClass::Vec && !intervals.iter().any(|iv| matches!(iv.loc, PhysLoc::Spill(_, _))) {
+            if let Some((gran, rsvd)) = cfg.vec_lru_bucket {
+                if let Some(&r_max) = used_set.iter().max() {
+                    let regs_used = r_max.saturating_add(1);
+                    let aligned = ((regs_used + rsvd + gran - 1) / gran) * gran;
+                    let cap = aligned.saturating_sub(rsvd + 1);
+                    let has_wide = intervals.iter().any(|iv| iv.width >= 4);
+                    let mut lru_in_use = vec![false; max_reg_id];
+                    let mut last_freed = vec![0u32; max_reg_id];
+                    let mut quad_touched = vec![false; (max_reg_id + 3) / 4];
+                    let mut lru_active: Vec<usize> = Vec::new();
+                    let mut lru_iv_locs = vec![PhysLoc::None; intervals.len()];
+                    let mut lru_val_locs = vec![PhysLoc::None; n_vals];
+                    let mut lru_used: HashSet<u16> = HashSet::new();
+                    let mut ok = true;
+
+                    for idx in 0..intervals.len() {
+                        let cur_start = intervals[idx].start;
+                        let cur_width = intervals[idx].width;
+                        let cur_align = intervals[idx].align;
+
+                        let mut i = 0;
+                        while i < lru_active.len() {
+                            let a_idx = lru_active[i];
+                            if intervals[a_idx].end <= cur_start {
+                                if let PhysLoc::Reg(_, r) = lru_iv_locs[a_idx] {
+                                    let w = intervals[a_idx].width as usize;
+                                    let end_pos = intervals[a_idx].end;
+                                    for k in 0..w {
+                                        lru_in_use[r as usize + k] = false;
+                                        last_freed[r as usize + k] = end_pos;
+                                    }
+                                }
+                                lru_active.swap_remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
+
+                        let cur_val = intervals[idx].val;
+                        let mut chosen: Option<u16> = None;
+                        for &partner in &rep_hints[cur_val.0 as usize] {
+                            if let PhysLoc::Reg(pc, pr) = lru_val_locs[partner.0 as usize] {
+                                if pc == class
+                                    && pr.saturating_add(cur_width - 1) <= cap
+                                    && can_place(pr, cur_width, cur_align, &valid_reg, &lru_in_use)
+                                {
+                                    chosen = Some(pr);
+                                    break;
+                                }
+                            }
+                        }
+                        if chosen.is_none() {
+                            let mut best: Option<(u8, u32, u16)> = None;
+                            for &r in avail_regs {
+                                if r.saturating_add(cur_width - 1) > cap {
+                                    continue;
+                                }
+                                if !can_place(r, cur_width, cur_align, &valid_reg, &lru_in_use) {
+                                    continue;
+                                }
+                                let max_f = (0..cur_width as usize)
+                                    .map(|k| last_freed[r as usize + k])
+                                    .max()
+                                    .unwrap_or(0);
+                                let penalty = if cur_width == 1 && has_wide {
+                                    let q = (r / 4) as usize;
+                                    let qb = q * 4;
+                                    let whole_free_quad = qb + 3 < lru_in_use.len()
+                                        && (0..4).all(|k| valid_reg[qb + k] && !lru_in_use[qb + k]);
+                                    if quad_touched[q] {
+                                        2u8
+                                    } else if whole_free_quad {
+                                        1u8
+                                    } else {
+                                        0u8
+                                    }
+                                } else {
+                                    0u8
+                                };
+                                let key = (penalty, max_f, r);
+                                if best.map_or(true, |b| key < b) {
+                                    best = Some(key);
+                                }
+                            }
+                            if let Some((_, _, r)) = best {
+                                chosen = Some(r);
+                            }
+                        }
+                        if let Some(r) = chosen {
+                            for k in 0..cur_width {
+                                lru_in_use[(r + k) as usize] = true;
+                                lru_used.insert(r + k);
+                            }
+                            if cur_width >= 4 {
+                                quad_touched[(r / 4) as usize] = true;
+                            }
+                            lru_iv_locs[idx] = PhysLoc::Reg(class, r);
+                            lru_val_locs[cur_val.0 as usize] = PhysLoc::Reg(class, r);
+                            lru_active.push(idx);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+
+                    if ok {
+                        for (idx, loc) in lru_iv_locs.into_iter().enumerate() {
+                            intervals[idx].loc = loc;
+                            locs[intervals[idx].val.0 as usize] = loc;
+                        }
+                        used_set = lru_used;
+                    }
                 }
             }
         }
