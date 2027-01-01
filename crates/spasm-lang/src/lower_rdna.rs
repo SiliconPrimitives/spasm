@@ -91,7 +91,9 @@ struct RdnaFolds {
     skip_alloc: Vec<bool>,
     /// Folded `PtrAdd`/`ByteOffset` with constant byte offset `0..=max_off` -> `(base, byte_disp)`.
     folded_ptr: HashMap<ValueId, (ValueId, u32)>,
-    /// Folded zero-cost alias (`Ptr->Ptr Cast`, `BitcastU32`, `BitcastF32`) -> `src`.
+    /// Folded LDS `SVLoadAt`/`SVStoreAt`/`SVLoad4At`/`SVStore4At` index `base + splat(c)` -> `(base, byte_disp)`.
+    folded_lds_idx: HashMap<ValueId, (ValueId, u32)>,
+    /// Folded zero-cost alias (`Ptr->Ptr Cast`, zero/sign-extended load widen `Cast`, `BitcastU32`, `BitcastF32`) -> `src`.
     folded_alias: HashMap<ValueId, ValueId>,
     /// Folded `Splat(scalar)` used directly as RDNA VOP `src0`.
     folded_splat: HashMap<ValueId, ValueId>,
@@ -110,6 +112,7 @@ fn analyze_rdna_folds(m: &IrModule, ptr_alias: &PtrAliasInfo) -> RdnaFolds {
 
     let mut skip_alloc = vec![false; n_vals];
     let mut folded_ptr: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+    let mut folded_lds_idx: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
     let mut folded_alias: HashMap<ValueId, ValueId> = HashMap::new();
     let mut folded_splat: HashMap<ValueId, ValueId> = HashMap::new();
     let mut folded_quad_extract: HashMap<ValueId, (ValueId, u8)> = HashMap::new();
@@ -195,11 +198,62 @@ fn analyze_rdna_folds(m: &IrModule, ptr_alias: &PtrAliasInfo) -> RdnaFolds {
                         folded_quad_extract.insert(res, (src, idx));
                     }
                 }
-                IrOp::Cast { src, to }
-                    if to.is_ptr() && m.val_ty(src).is_ptr() && !in_asm[res.0 as usize] =>
-                {
-                    skip_alloc[res.0 as usize] = true;
-                    folded_alias.insert(res, src);
+                IrOp::Cast { src, to } if !in_asm[res.0 as usize] => {
+                    let src_ty = m.val_ty(src);
+                    let is_hw_ext_load = |v: ValueId| -> Option<ScalarType> {
+                        if let ValueOrigin::Inst(siid) = m.values[v.0 as usize].origin {
+                            match m.insts[siid.0 as usize].op {
+                                IrOp::Load { elem, .. }
+                                | IrOp::VLoad { elem, .. }
+                                | IrOp::VLoadMasked { elem, .. }
+                                | IrOp::VGatherMasked { elem, .. } => Some(elem),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    let zero_cost = (to.is_ptr() && src_ty.is_ptr())
+                        || matches!(
+                            (src_ty, to),
+                            (IrType::Vec(ScalarType::U32), IrType::Vec(ScalarType::I32))
+                                | (IrType::Vec(ScalarType::I32), IrType::Vec(ScalarType::U32))
+                                | (
+                                    IrType::Scalar(ScalarType::U32),
+                                    IrType::Scalar(ScalarType::I32)
+                                )
+                                | (
+                                    IrType::Scalar(ScalarType::I32),
+                                    IrType::Scalar(ScalarType::U32)
+                                )
+                        )
+                        || match (src_ty, to, is_hw_ext_load(src)) {
+                            (
+                                IrType::Vec(ScalarType::U8 | ScalarType::U16),
+                                IrType::Vec(ScalarType::U32 | ScalarType::I32),
+                                Some(ScalarType::U8 | ScalarType::U16),
+                            )
+                            | (
+                                IrType::Scalar(ScalarType::U8 | ScalarType::U16),
+                                IrType::Scalar(ScalarType::U32 | ScalarType::I32),
+                                Some(ScalarType::U8 | ScalarType::U16),
+                            )
+                            | (
+                                IrType::Vec(ScalarType::I8 | ScalarType::I16),
+                                IrType::Vec(ScalarType::I32),
+                                Some(ScalarType::I8 | ScalarType::I16),
+                            )
+                            | (
+                                IrType::Scalar(ScalarType::I8 | ScalarType::I16),
+                                IrType::Scalar(ScalarType::I32),
+                                Some(ScalarType::I8 | ScalarType::I16),
+                            ) => true,
+                            _ => false,
+                        };
+                    if zero_cost {
+                        skip_alloc[res.0 as usize] = true;
+                        folded_alias.insert(res, src);
+                    }
                 }
                 IrOp::BitcastU32(src) | IrOp::BitcastF32(src) if !in_asm[res.0 as usize] => {
                     skip_alloc[res.0 as usize] = true;
@@ -368,6 +422,158 @@ fn analyze_rdna_folds(m: &IrModule, ptr_alias: &PtrAliasInfo) -> RdnaFolds {
         }
     }
 
+    // 2b) LDS `SVLoadAt`/`SVStoreAt`/`SVLoad4At`/`SVStore4At` constant index offset folding
+    // (`idx = base + splat(c)` -> fold `c * 4` into `ds_read/ds_write offset:N`, up to 65535 B).
+    let get_splat_const_int = |v: ValueId| -> Option<i64> {
+        if let ValueOrigin::Inst(iid) = m.values[v.0 as usize].origin {
+            if let IrOp::Splat(s) = m.insts[iid.0 as usize].op {
+                return get_const_int(s);
+            }
+        }
+        None
+    };
+    let mut max_lds_off = vec![65535u32; n_vals];
+    let mut used_as_lds_idx = vec![false; n_vals];
+    for &bb in &rpo {
+        let b = &m.blocks[bb.0 as usize];
+        for &iid in &b.insts {
+            let inst = &m.insts[iid.0 as usize];
+            match &inst.op {
+                IrOp::SVLoadAt { buf, idx } | IrOp::SVLoad4At { buf, idx } => {
+                    let base_off = m.shared_bufs[*buf as usize].byte_offset;
+                    used_as_lds_idx[idx.0 as usize] = true;
+                    max_lds_off[idx.0 as usize] =
+                        max_lds_off[idx.0 as usize].min(65535u32.saturating_sub(base_off));
+                }
+                IrOp::SVStoreAt { buf, idx, val } => {
+                    let base_off = m.shared_bufs[*buf as usize].byte_offset;
+                    used_as_lds_idx[idx.0 as usize] = true;
+                    max_lds_off[idx.0 as usize] =
+                        max_lds_off[idx.0 as usize].min(65535u32.saturating_sub(base_off));
+                    max_lds_off[val.0 as usize] = 0;
+                }
+                IrOp::SVStore4At { buf, idx, vals } => {
+                    let base_off = m.shared_bufs[*buf as usize].byte_offset;
+                    used_as_lds_idx[idx.0 as usize] = true;
+                    max_lds_off[idx.0 as usize] =
+                        max_lds_off[idx.0 as usize].min(65535u32.saturating_sub(base_off));
+                    for v in vals {
+                        max_lds_off[v.0 as usize] = 0;
+                    }
+                }
+                IrOp::Binary {
+                    op: BinOp::Add,
+                    lhs,
+                    rhs,
+                } if matches!(m.val_ty(*lhs), IrType::Vec(ScalarType::U32 | ScalarType::I32)) => {
+                    if get_splat_const_int(*rhs).is_none() && get_splat_const_int(*lhs).is_none() {
+                        max_lds_off[lhs.0 as usize] = 0;
+                        max_lds_off[rhs.0 as usize] = 0;
+                    }
+                }
+                other => {
+                    other.for_each_operand(|opv| {
+                        max_lds_off[opv.0 as usize] = 0;
+                    });
+                }
+            }
+        }
+        b.term.for_each_operand(|opv| {
+            max_lds_off[opv.0 as usize] = 0;
+        });
+    }
+    let mut lds_prop = true;
+    while lds_prop {
+        lds_prop = false;
+        for &bb in &rpo {
+            for &iid in &m.blocks[bb.0 as usize].insts {
+                let inst = &m.insts[iid.0 as usize];
+                let Some(res) = inst.result else { continue };
+                let r = res.0 as usize;
+                if let IrOp::Binary {
+                    op: BinOp::Add,
+                    lhs,
+                    rhs,
+                } = inst.op
+                {
+                    if matches!(m.val_ty(lhs), IrType::Vec(ScalarType::U32 | ScalarType::I32)) {
+                        let base_opt = if get_splat_const_int(rhs).is_some() {
+                            Some(lhs)
+                        } else if get_splat_const_int(lhs).is_some() {
+                            Some(rhs)
+                        } else {
+                            None
+                        };
+                        if let Some(base) = base_opt {
+                            let bi = base.0 as usize;
+                            if max_lds_off[r] < max_lds_off[bi] {
+                                max_lds_off[bi] = max_lds_off[r];
+                                lds_prop = true;
+                            }
+                            if used_as_lds_idx[r] && !used_as_lds_idx[bi] {
+                                used_as_lds_idx[bi] = true;
+                                lds_prop = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &bb in &rpo {
+        for &iid in &m.blocks[bb.0 as usize].insts {
+            let inst = &m.insts[iid.0 as usize];
+            let Some(res) = inst.result else { continue };
+            let r = res.0 as usize;
+            if max_lds_off[r] == 0 || !used_as_lds_idx[r] || in_asm[r] || skip_alloc[r] {
+                continue;
+            }
+            if let IrOp::Binary {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } = inst.op
+            {
+                if matches!(m.val_ty(lhs), IrType::Vec(ScalarType::U32 | ScalarType::I32)) {
+                    let cand = if let Some(k) = get_splat_const_int(rhs) {
+                        Some((lhs, k))
+                    } else if let Some(k) = get_splat_const_int(lhs) {
+                        Some((rhs, k))
+                    } else {
+                        None
+                    };
+                    if let Some((mut base, k)) = cand {
+                        let Some(b) = (k as i128).checked_mul(4) else {
+                            continue;
+                        };
+                        if b < 0 || b > max_lds_off[r] as i128 {
+                            continue;
+                        }
+                        let mut disp = b as u32;
+                        loop {
+                            if let Some(&a) = folded_alias.get(&base) {
+                                base = a;
+                            } else if let Some(&(b2, d2)) = folded_lds_idx.get(&base) {
+                                if let Some(sum) = disp.checked_add(d2) {
+                                    if sum <= max_lds_off[r] {
+                                        base = b2;
+                                        disp = sum;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        skip_alloc[r] = true;
+                        folded_lds_idx.insert(res, (base, disp));
+                    }
+                }
+            }
+        }
+    }
+
     // 3) Direct SGPR `src0` folding for `IrOp::Splat(scalar)`.
     // Only fold a Splat when EVERY use is in an RDNA VOP instruction that accepts an SGPR/literal
     // operand without violating VOP3's 1-constant-bus-operand limit.
@@ -510,6 +716,7 @@ fn analyze_rdna_folds(m: &IrModule, ptr_alias: &PtrAliasInfo) -> RdnaFolds {
     RdnaFolds {
         skip_alloc,
         folded_ptr,
+        folded_lds_idx,
         folded_alias,
         folded_splat,
         folded_quad_extract,
@@ -1500,6 +1707,15 @@ impl<'a> RdnaIrLower<'a> {
         } else {
             let b = self.get_s64(p, scratch_s64);
             (b, 0)
+        }
+    }
+
+    fn get_lds_idx(&self, idx: ValueId) -> (ValueId, u32) {
+        let v = self.resolve_alias(idx);
+        if let Some(&(base, disp)) = self.folds.folded_lds_idx.get(&v) {
+            (base, disp)
+        } else {
+            (v, 0)
         }
     }
 
@@ -3445,13 +3661,14 @@ impl<'a> RdnaIrLower<'a> {
 
             IrOp::SVLoadAt { buf, idx } => {
                 let dst = res.unwrap();
-                let base_off = self.m.shared_bufs[buf as usize].byte_offset;
-                let vi = self.get_v32(idx, 3);
+                let (idx_base, extra_off) = self.get_lds_idx(idx);
+                let total_off = self.m.shared_bufs[buf as usize].byte_offset + extra_off;
+                let vi = self.get_v32(idx_base, 3);
                 let d = self.dst_v32(dst);
                 let ds_rd = self.ds_read_op(4);
                 self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
-                if base_off > 0 {
-                    self.line(format!("{ds_rd} v{d}, v3 offset:{base_off}"));
+                if total_off > 0 {
+                    self.line(format!("{ds_rd} v{d}, v3 offset:{total_off}"));
                 } else {
                     self.line(format!("{ds_rd} v{d}, v3"));
                 }
@@ -3459,14 +3676,15 @@ impl<'a> RdnaIrLower<'a> {
             }
 
             IrOp::SVStoreAt { buf, idx, val } => {
-                let base_off = self.m.shared_bufs[buf as usize].byte_offset;
-                let vi = self.get_v32(idx, 3);
+                let (idx_base, extra_off) = self.get_lds_idx(idx);
+                let total_off = self.m.shared_bufs[buf as usize].byte_offset + extra_off;
+                let vi = self.get_v32(idx_base, 3);
                 let vv = self.get_v32(val, 4);
                 let ds_wr = self.ds_write_op(4);
                 self.wait_all_pending_ds();
                 self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
-                if base_off > 0 {
-                    self.line(format!("{ds_wr} v3, v{vv} offset:{base_off}"));
+                if total_off > 0 {
+                    self.line(format!("{ds_wr} v3, v{vv} offset:{total_off}"));
                 } else {
                     self.line(format!("{ds_wr} v3, v{vv}"));
                 }
@@ -3474,14 +3692,15 @@ impl<'a> RdnaIrLower<'a> {
 
             IrOp::SVLoad4At { buf, idx } => {
                 let dst = res.unwrap();
-                let base_off = self.m.shared_bufs[buf as usize].byte_offset;
-                let vi = self.get_v32(idx, 3);
+                let (idx_base, extra_off) = self.get_lds_idx(idx);
+                let total_off = self.m.shared_bufs[buf as usize].byte_offset + extra_off;
+                let vi = self.get_v32(idx_base, 3);
                 let base_v = self.dst_quad(dst);
                 let ds_rd = self.ds_read_op(16);
                 self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
-                if base_off > 0 {
+                if total_off > 0 {
                     self.line(format!(
-                        "{ds_rd} v[{}:{}], v3 offset:{base_off}",
+                        "{ds_rd} v[{}:{}], v3 offset:{total_off}",
                         base_v,
                         base_v + 3
                     ));
@@ -3494,15 +3713,16 @@ impl<'a> RdnaIrLower<'a> {
             }
 
             IrOp::SVStore4At { buf, idx, vals } => {
-                let base_off = self.m.shared_bufs[buf as usize].byte_offset;
+                let (idx_base, extra_off) = self.get_lds_idx(idx);
+                let total_off = self.m.shared_bufs[buf as usize].byte_offset + extra_off;
                 let base_v = self.pack_quad_vals(vals);
-                let vi = self.get_v32(idx, 3);
+                let vi = self.get_v32(idx_base, 3);
                 let ds_wr = self.ds_write_op(16);
                 self.wait_all_pending_ds();
                 self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
-                if base_off > 0 {
+                if total_off > 0 {
                     self.line(format!(
-                        "{ds_wr} v3, v[{}:{}] offset:{base_off}",
+                        "{ds_wr} v3, v[{}:{}] offset:{total_off}",
                         base_v,
                         base_v + 3
                     ));
