@@ -159,6 +159,34 @@ pub enum IrOp {
         b: ValueId,
         acc: ValueId,
     },
+    /// Pack two `vec<f32>` values into one `vec<u32>` holding `(f16(hi) << 16) | f16(lo)`.
+    PackF16x2 {
+        lo: ValueId,
+        hi: ValueId,
+    },
+    /// Pack one `vec<f32>` into both halves of a packed `f16x2` (`vec<u32>`).
+    SplatF16x2(ValueId),
+    /// Unpack low 16-bit `f16` half of a `vec<u32>` to `vec<f32>`.
+    UnpackF16x2Lo(ValueId),
+    /// Unpack high 16-bit `f16` half of a `vec<u32>` to `vec<f32>`.
+    UnpackF16x2Hi(ValueId),
+    /// Packed `f16x2` fused multiply-add `a * b + c` (`swizzle`: 0=none, 1=a.lo, 2=a.hi).
+    HFma2 {
+        a: ValueId,
+        b: ValueId,
+        c: ValueId,
+        swizzle: u8,
+    },
+    /// Packed `f16x2` multiply `a * b`.
+    HMul2 {
+        a: ValueId,
+        b: ValueId,
+    },
+    /// Packed `f16x2` add `a + b`.
+    HAdd2 {
+        a: ValueId,
+        b: ValueId,
+    },
     /// Per-byte 16-entry LUT lookup on 4 packed bytes per lane (`vpshufb` on x86-64).
     /// `lut` holds the 16-byte table across lanes `4k..4k+3` (4 `u32` words repeated every 4 lanes);
     /// each byte of `idx` must be in `0..15`.
@@ -391,6 +419,13 @@ impl IrOp {
                 | Self::Fma { .. }
                 | Self::Dot4U8I8 { .. }
                 | Self::Dot4I8I8 { .. }
+                | Self::PackF16x2 { .. }
+                | Self::SplatF16x2(_)
+                | Self::UnpackF16x2Lo(_)
+                | Self::UnpackF16x2Hi(_)
+                | Self::HFma2 { .. }
+                | Self::HMul2 { .. }
+                | Self::HAdd2 { .. }
                 | Self::Lut16B8 { .. }
                 | Self::VPerm { .. }
                 | Self::Min { .. }
@@ -465,6 +500,9 @@ impl IrOp {
             | Self::Unary { src: a, .. }
             | Self::Cast { src: a, .. }
             | Self::Splat(a)
+            | Self::SplatF16x2(a)
+            | Self::UnpackF16x2Lo(a)
+            | Self::UnpackF16x2Hi(a)
             | Self::IsNull(a)
             | Self::BitcastU32(a)
             | Self::BitcastF32(a)
@@ -489,6 +527,9 @@ impl IrOp {
             | Self::Max { a, b }
             | Self::MulWide { a, b }
             | Self::MulHi { a, b }
+            | Self::PackF16x2 { lo: a, hi: b }
+            | Self::HMul2 { a, b }
+            | Self::HAdd2 { a, b }
             | Self::Lut16B8 { lut: a, idx: b }
             | Self::VPerm { src: a, idx: b }
             | Self::Store { ptr: a, val: b, .. }
@@ -503,6 +544,7 @@ impl IrOp {
             | Self::Fma { a, b, c }
             | Self::Dot4U8I8 { a, b, acc: c }
             | Self::Dot4I8I8 { a, b, acc: c }
+            | Self::HFma2 { a, b, c, .. }
             | Self::VLoadMasked { ptr: a, mask: b, fb: c, .. }
             | Self::VStoreMasked { ptr: a, val: b, mask: c, .. }
             | Self::VLoad4Masked { ptr: a, mask: b, fb: c, .. }
@@ -581,6 +623,9 @@ impl IrOp {
             | Self::Unary { src: a, .. }
             | Self::Cast { src: a, .. }
             | Self::Splat(a)
+            | Self::SplatF16x2(a)
+            | Self::UnpackF16x2Lo(a)
+            | Self::UnpackF16x2Hi(a)
             | Self::IsNull(a)
             | Self::BitcastU32(a)
             | Self::BitcastF32(a)
@@ -605,6 +650,9 @@ impl IrOp {
             | Self::Max { a, b }
             | Self::MulWide { a, b }
             | Self::MulHi { a, b }
+            | Self::PackF16x2 { lo: a, hi: b }
+            | Self::HMul2 { a, b }
+            | Self::HAdd2 { a, b }
             | Self::Lut16B8 { lut: a, idx: b }
             | Self::VPerm { src: a, idx: b }
             | Self::Store { ptr: a, val: b, .. }
@@ -619,6 +667,7 @@ impl IrOp {
             | Self::Fma { a, b, c }
             | Self::Dot4U8I8 { a, b, acc: c }
             | Self::Dot4I8I8 { a, b, acc: c }
+            | Self::HFma2 { a, b, c, .. }
             | Self::VLoadMasked { ptr: a, mask: b, fb: c, .. }
             | Self::VStoreMasked { ptr: a, val: b, mask: c, .. }
             | Self::VLoad4Masked { ptr: a, mask: b, fb: c, .. }
@@ -2150,6 +2199,51 @@ impl<'a> IrBuilder<'a> {
                 let (acc, _) = self.lower_expr(&args[2], Some(IrType::Vec(ScalarType::I32)))?;
                 let ty = IrType::Vec(ScalarType::I32);
                 Ok((self.emit_val(ty, IrOp::Dot4I8I8 { a, b, acc }, sp), ty))
+            }
+            "pack_f16x2" => {
+                let (lo, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::F32)))?;
+                let (hi, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::F32)))?;
+                let ty = IrType::Vec(ScalarType::U32);
+                Ok((self.emit_val(ty, IrOp::PackF16x2 { lo, hi }, sp), ty))
+            }
+            "splat_f16x2" => {
+                let (x, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::F32)))?;
+                let ty = IrType::Vec(ScalarType::U32);
+                Ok((self.emit_val(ty, IrOp::SplatF16x2(x), sp), ty))
+            }
+            "unpack_f16x2_lo" => {
+                let (x, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::U32)))?;
+                let ty = IrType::Vec(ScalarType::F32);
+                Ok((self.emit_val(ty, IrOp::UnpackF16x2Lo(x), sp), ty))
+            }
+            "unpack_f16x2_hi" => {
+                let (x, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::U32)))?;
+                let ty = IrType::Vec(ScalarType::F32);
+                Ok((self.emit_val(ty, IrOp::UnpackF16x2Hi(x), sp), ty))
+            }
+            "hfma2" | "hfma2_lo" | "hfma2_hi" => {
+                let (a, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::U32)))?;
+                let (b, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
+                let (c, _) = self.lower_expr(&args[2], Some(IrType::Vec(ScalarType::U32)))?;
+                let swizzle = match name {
+                    "hfma2_lo" => 1,
+                    "hfma2_hi" => 2,
+                    _ => 0,
+                };
+                let ty = IrType::Vec(ScalarType::U32);
+                Ok((self.emit_val(ty, IrOp::HFma2 { a, b, c, swizzle }, sp), ty))
+            }
+            "hmul2" => {
+                let (a, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::U32)))?;
+                let (b, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
+                let ty = IrType::Vec(ScalarType::U32);
+                Ok((self.emit_val(ty, IrOp::HMul2 { a, b }, sp), ty))
+            }
+            "hadd2" => {
+                let (a, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::U32)))?;
+                let (b, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
+                let ty = IrType::Vec(ScalarType::U32);
+                Ok((self.emit_val(ty, IrOp::HAdd2 { a, b }, sp), ty))
             }
             "lut16_b8" => {
                 let (lut, _) = self.lower_expr(&args[0], Some(IrType::Vec(ScalarType::U32)))?;

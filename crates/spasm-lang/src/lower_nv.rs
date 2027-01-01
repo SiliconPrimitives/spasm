@@ -2141,6 +2141,82 @@ impl<'a> NvEmitter<'a> {
                 ));
             }
 
+            IrOp::PackF16x2 { lo, hi } => {
+                let dst = res.unwrap();
+                let rlo = self.get_r32(lo, 1);
+                self.line(format!("F2F.F16.F32.RN R1, {}", Self::fmt_reg(rlo)));
+                let rhi = self.get_r32(hi, 2);
+                self.line(format!("F2F.F16.F32.RN R2, {}", Self::fmt_reg(rhi)));
+                let d = self.dst_r32(dst);
+                self.line(format!("PRMT R{d}, R1, 0x5410, R2"));
+            }
+
+            IrOp::SplatF16x2(x) => {
+                let dst = res.unwrap();
+                let rx = self.get_r32(x, 1);
+                self.line(format!("F2F.F16.F32.RN R1, {}", Self::fmt_reg(rx)));
+                let d = self.dst_r32(dst);
+                self.line(format!("PRMT R{d}, R1, 0x1010, R1"));
+            }
+
+            IrOp::UnpackF16x2Lo(x) => {
+                let dst = res.unwrap();
+                let rx = self.get_r32(x, 1);
+                let d = self.dst_r32(dst);
+                self.line(format!("F2F.F32.F16.RN R{d}, {}", Self::fmt_reg(rx)));
+            }
+
+            IrOp::UnpackF16x2Hi(x) => {
+                let dst = res.unwrap();
+                let rx = self.get_r32(x, 1);
+                self.line(format!("SHF.R.U32.W R1, {}, 16, RZ", Self::fmt_reg(rx)));
+                let d = self.dst_r32(dst);
+                self.line(format!("F2F.F32.F16.RN R{d}, R1"));
+            }
+
+            IrOp::HFma2 { a, b, c, swizzle } => {
+                let dst = res.unwrap();
+                let ra = self.get_r32(a, 1);
+                let rb = self.get_r32(b, 2);
+                let rc = self.get_r32(c, 3);
+                let d = self.dst_r32(dst);
+                let swz = match swizzle {
+                    1 => ".H0_H0",
+                    2 => ".H1_H1",
+                    _ => "",
+                };
+                self.line(format!(
+                    "HFMA2 R{d}, {}{swz}, {}, {}",
+                    Self::fmt_reg(ra),
+                    Self::fmt_reg(rb),
+                    Self::fmt_reg(rc)
+                ));
+            }
+
+            IrOp::HMul2 { a, b } => {
+                let dst = res.unwrap();
+                let ra = self.get_r32(a, 1);
+                let rb = self.get_r32(b, 2);
+                let d = self.dst_r32(dst);
+                self.line(format!(
+                    "HMUL2 R{d}, {}, {}",
+                    Self::fmt_reg(ra),
+                    Self::fmt_reg(rb)
+                ));
+            }
+
+            IrOp::HAdd2 { a, b } => {
+                let dst = res.unwrap();
+                let ra = self.get_r32(a, 1);
+                let rb = self.get_r32(b, 2);
+                let d = self.dst_r32(dst);
+                self.line(format!(
+                    "HADD2 R{d}, {}, {}",
+                    Self::fmt_reg(ra),
+                    Self::fmt_reg(rb)
+                ));
+            }
+
             IrOp::Lut16B8 { lut, idx } => {
                 let dst = res.unwrap();
                 let rl = self.get_r32(lut, 1);

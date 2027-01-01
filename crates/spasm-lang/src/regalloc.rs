@@ -374,7 +374,8 @@ pub fn allocate(
                 match inst.op {
                     IrOp::Fma { c, .. }
                     | IrOp::Dot4U8I8 { acc: c, .. }
-                    | IrOp::Dot4I8I8 { acc: c, .. } => add_hint(res, c),
+                    | IrOp::Dot4I8I8 { acc: c, .. }
+                    | IrOp::HFma2 { c, .. } => add_hint(res, c),
                     IrOp::Select { f, .. } => add_hint(res, f),
                     IrOp::Binary { lhs, .. } => add_hint(res, lhs),
                     IrOp::ByteOffset { base, .. } | IrOp::PtrAdd { base, .. } => add_hint(res, base),
@@ -619,7 +620,8 @@ pub fn allocate(
                         let prev_cand = match m.insts[ciid.0 as usize].op {
                             IrOp::Fma { c, .. }
                             | IrOp::Dot4U8I8 { acc: c, .. }
-                            | IrOp::Dot4I8I8 { acc: c, .. } => Some(c),
+                            | IrOp::Dot4I8I8 { acc: c, .. }
+                            | IrOp::HFma2 { c, .. } => Some(c),
                             IrOp::Binary { lhs, .. } => Some(lhs),
                             IrOp::ByteOffset { base, .. } | IrOp::PtrAdd { base, .. } => Some(base),
                             IrOp::Copy(src) => Some(src),
@@ -828,7 +830,8 @@ pub fn allocate(
                     let prev_cand = match m.insts[ciid.0 as usize].op {
                         IrOp::Fma { c, .. }
                         | IrOp::Dot4U8I8 { acc: c, .. }
-                        | IrOp::Dot4I8I8 { acc: c, .. } => Some(c),
+                        | IrOp::Dot4I8I8 { acc: c, .. }
+                        | IrOp::HFma2 { c, .. } => Some(c),
                         IrOp::Binary { op, lhs, rhs } => {
                             let is_comm = matches!(
                                 op,

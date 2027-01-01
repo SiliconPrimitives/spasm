@@ -2084,6 +2084,62 @@ impl<'a> RdnaIrLower<'a> {
                 let d = self.dst_v32(dst);
                 self.line(format!("v_dot4_i32_i8 v{d}, v{va}, v{vb}, v{vc}"));
             }
+            IrOp::PackF16x2 { lo, hi } => {
+                let dst = res.unwrap();
+                let vlo = self.get_v32(lo, 3);
+                let vhi = self.get_v32(hi, 4);
+                let d = self.dst_v32(dst);
+                self.line(format!("v_cvt_pk_rtz_f16_f32 v{d}, v{vlo}, v{vhi}"));
+            }
+            IrOp::SplatF16x2(x) => {
+                let dst = res.unwrap();
+                let vx = self.get_v32(x, 3);
+                let d = self.dst_v32(dst);
+                self.line(format!("v_cvt_pk_rtz_f16_f32 v{d}, v{vx}, v{vx}"));
+            }
+            IrOp::UnpackF16x2Lo(x) => {
+                let dst = res.unwrap();
+                let vx = self.get_v32(x, 3);
+                let d = self.dst_v32(dst);
+                self.line(format!("v_cvt_f32_f16 v{d}, v{vx}"));
+            }
+            IrOp::UnpackF16x2Hi(x) => {
+                let dst = res.unwrap();
+                let vx = self.get_v32(x, 3);
+                let d = self.dst_v32(dst);
+                self.line(format!("v_lshrrev_b32 v3, 16, v{vx}"));
+                self.line(format!("v_cvt_f32_f16 v{d}, v3"));
+            }
+            IrOp::HFma2 { a, b, c, swizzle } => {
+                let dst = res.unwrap();
+                let va = self.get_v32(a, 3);
+                let vb = self.get_v32(b, 4);
+                let vc = self.get_v32(c, 5);
+                let d = self.dst_v32(dst);
+                match swizzle {
+                    1 => self.line(format!(
+                        "v_pk_fma_f16 v{d}, v{va}, v{vb}, v{vc} op_sel:[0,0,0] op_sel_hi:[0,1,1]"
+                    )),
+                    2 => self.line(format!(
+                        "v_pk_fma_f16 v{d}, v{va}, v{vb}, v{vc} op_sel:[1,0,0] op_sel_hi:[1,1,1]"
+                    )),
+                    _ => self.line(format!("v_pk_fma_f16 v{d}, v{va}, v{vb}, v{vc}")),
+                }
+            }
+            IrOp::HMul2 { a, b } => {
+                let dst = res.unwrap();
+                let va = self.get_v32(a, 3);
+                let vb = self.get_v32(b, 4);
+                let d = self.dst_v32(dst);
+                self.line(format!("v_pk_mul_f16 v{d}, v{va}, v{vb}"));
+            }
+            IrOp::HAdd2 { a, b } => {
+                let dst = res.unwrap();
+                let va = self.get_v32(a, 3);
+                let vb = self.get_v32(b, 4);
+                let d = self.dst_v32(dst);
+                self.line(format!("v_pk_add_f16 v{d}, v{va}, v{vb}"));
+            }
             IrOp::Lut16B8 { lut, idx } => {
                 let dst = res.unwrap();
                 let vl = self.get_v32(lut, 3);

@@ -898,4 +898,44 @@ mod tests {
         let bc = compile_to_bytecode(src, Arch::NvTuringSm75, &[]).unwrap();
         assert!(!bc.is_empty());
     }
+
+    #[test]
+    fn packed_f16x2_ops_all_targets() {
+        let src = r#"
+            kernel test_f16x2(a_p: ptr<f32>, b_p: ptr<f32>, out_p: ptr<f32>) {
+                let a = vload(a_p);
+                let b = vload(b_p);
+                let p0 = pack_f16x2(a, b);
+                let p1 = splat_f16x2(a);
+                let m = hmul2(p0, p1);
+                let acc = hadd2(m, p0);
+                let r0 = hfma2(p0, p1, acc);
+                let r1 = hfma2_lo(p0, p1, r0);
+                let r2 = hfma2_hi(p0, p1, r1);
+                let out = unpack_f16x2_lo(r2) + unpack_f16x2_hi(r2);
+                vstore(out_p, out);
+            }
+        "#;
+        let nv = compile_to_spasm(src, Arch::NvTuringSm75, &[]).unwrap();
+        assert!(nv.contains("HFMA2"), "expected HFMA2 in:\n{nv}");
+        assert!(nv.contains(".H0_H0"), "expected .H0_H0 swizzle in:\n{nv}");
+        assert!(nv.contains(".H1_H1"), "expected .H1_H1 swizzle in:\n{nv}");
+        assert!(nv.contains("HMUL2"), "expected HMUL2 in:\n{nv}");
+        assert!(nv.contains("HADD2"), "expected HADD2 in:\n{nv}");
+        let rdna = compile_to_spasm(src, Arch::Rdna35Gfx1150, &[]).unwrap();
+        assert!(rdna.contains("v_pk_fma_f16"), "expected v_pk_fma_f16 in:\n{rdna}");
+        assert!(rdna.contains("v_cvt_pk_rtz_f16_f32"), "expected v_cvt_pk_rtz_f16_f32 in:\n{rdna}");
+
+        for arch in [
+            Arch::Rdna35Gfx1150,
+            Arch::Rdna4Gfx1201,
+            Arch::X86_64Avx512,
+            Arch::X86_64Avx2,
+            Arch::NvTuringSm75,
+        ] {
+            let bc = compile_to_bytecode(src, arch, &[])
+                .unwrap_or_else(|e| panic!("failed f16x2 arch={}: {e}", arch.model()));
+            assert!(!bc.is_empty());
+        }
+    }
 }

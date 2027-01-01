@@ -1440,3 +1440,53 @@ kernel test_sv4(out_p: ptr<u32>) {
         assert_eq!(got[l as usize], exp, "svload4_at/svstore4_at mismatch at lane {l}");
     }
 }
+
+#[test]
+#[ignore = "requires NVIDIA Turing (sm_75) GPU with /dev/nvidiactl"]
+fn nv_sm75_spcl_packed_f16x2() {
+    let (_ctx, dev) = open_nvidia_sm75();
+    let mut comp_q = dev.create_queue_kind(QueueKind::Compute).unwrap();
+
+    let spcl = r#"
+kernel test_f16x2(out_lo: ptr<f32>, out_hi: ptr<f32>) {
+    let l = lane_id() as vec<f32>;
+    let a = l * splat(0.25) + splat(1.0);
+    let b = splat(2.0);
+    let p = pack_f16x2(a, b);
+    let s = splat_f16x2(splat(0.5));
+    let mut acc = hmul2(p, s);          // (a*0.5, 1.0)
+    acc = hadd2(acc, s);                // (a*0.5 + 0.5, 1.5)
+    acc = hfma2(p, s, acc);             // (a + 0.5, 2.5)
+    acc = hfma2_lo(p, s, acc);          // (a*1.5 + 0.5, a*0.5 + 2.5)
+    acc = hfma2_hi(p, s, acc);          // (a*1.5 + 1.5, a*0.5 + 3.5)
+    vstore(out_lo, unpack_f16x2_lo(acc));
+    vstore(out_hi, unpack_f16x2_hi(acc));
+}
+"#;
+    let sass = spasm_lang::compile_to_spasm(spcl, Arch::NvTuringSm75, &[]).unwrap();
+    assert!(sass.contains("HFMA2"), "expected HFMA2 in:\n{sass}");
+    let bc = assemble(&sass, Some(Arch::NvTuringSm75)).unwrap();
+    let kern = dev.load_kernel(&bc).unwrap();
+
+    let b_lo = dev.alloc_buffer_ex(32 * 4, MemKind::HostCoherent).unwrap();
+    let b_hi = dev.alloc_buffer_ex(32 * 4, MemKind::HostCoherent).unwrap();
+    b_lo.memset(0, 0, 32 * 4).unwrap();
+    b_hi.memset(0, 0, 32 * 4).unwrap();
+    let mut args = [0u8; 16];
+    args[0..8].copy_from_slice(&b_lo.gpu_va().to_le_bytes());
+    args[8..16].copy_from_slice(&b_hi.gpu_va().to_le_bytes());
+
+    comp_q
+        .dispatch_sync(&kern, [1, 1, 1], [32, 1, 1], Some(&args), 5_000)
+        .unwrap();
+
+    let got_lo: Vec<f32> = download_vec(&b_lo, 32);
+    let got_hi: Vec<f32> = download_vec(&b_hi, 32);
+    for l in 0..32usize {
+        let a = (l as f32) * 0.25 + 1.0;
+        let exp_lo = a * 1.5 + 1.5;
+        let exp_hi = a * 0.5 + 3.5;
+        assert!((got_lo[l] - exp_lo).abs() < 1e-2, "lo[{l}]: got {} exp {exp_lo}", got_lo[l]);
+        assert!((got_hi[l] - exp_hi).abs() < 1e-2, "hi[{l}]: got {} exp {exp_hi}", got_hi[l]);
+    }
+}

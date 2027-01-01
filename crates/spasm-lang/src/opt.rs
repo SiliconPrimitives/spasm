@@ -1396,6 +1396,13 @@ enum CseKey {
     Fma(IrType, ValueId, ValueId, ValueId),
     Dot4U8I8(ValueId, ValueId, ValueId),
     Dot4I8I8(ValueId, ValueId, ValueId),
+    PackF16x2(ValueId, ValueId),
+    SplatF16x2(ValueId),
+    UnpackF16x2Lo(ValueId),
+    UnpackF16x2Hi(ValueId),
+    HFma2(ValueId, ValueId, ValueId, u8),
+    HMul2(ValueId, ValueId),
+    HAdd2(ValueId, ValueId),
     Lut16B8(ValueId, ValueId),
     VPerm(IrType, ValueId, ValueId),
     Min(IrType, ValueId, ValueId),
@@ -1454,6 +1461,22 @@ fn cse_key(ty: IrType, op: &IrOp) -> Option<CseKey> {
         IrOp::Dot4I8I8 { a, b, acc } => {
             let (a, b) = norm(a, b);
             CseKey::Dot4I8I8(a, b, acc)
+        }
+        IrOp::PackF16x2 { lo, hi } => CseKey::PackF16x2(lo, hi),
+        IrOp::SplatF16x2(x) => CseKey::SplatF16x2(x),
+        IrOp::UnpackF16x2Lo(x) => CseKey::UnpackF16x2Lo(x),
+        IrOp::UnpackF16x2Hi(x) => CseKey::UnpackF16x2Hi(x),
+        IrOp::HFma2 { a, b, c, swizzle } => {
+            let (a, b) = if swizzle == 0 { norm(a, b) } else { (a, b) };
+            CseKey::HFma2(a, b, c, swizzle)
+        }
+        IrOp::HMul2 { a, b } => {
+            let (a, b) = norm(a, b);
+            CseKey::HMul2(a, b)
+        }
+        IrOp::HAdd2 { a, b } => {
+            let (a, b) = norm(a, b);
+            CseKey::HAdd2(a, b)
         }
         IrOp::Lut16B8 { lut, idx } => CseKey::Lut16B8(lut, idx),
         IrOp::VPerm { src, idx } => CseKey::VPerm(ty, src, idx),

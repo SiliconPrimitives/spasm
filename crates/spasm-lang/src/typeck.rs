@@ -81,6 +81,15 @@ fn is_builtin_fn(name: &str) -> bool {
             | "mul_hi"
             | "dot4_u8_i8"
             | "dot4_i8_i8"
+            | "pack_f16x2"
+            | "splat_f16x2"
+            | "unpack_f16x2_lo"
+            | "unpack_f16x2_hi"
+            | "hfma2"
+            | "hfma2_lo"
+            | "hfma2_hi"
+            | "hmul2"
+            | "hadd2"
             | "lut16_b8"
             | "vperm"
             | "byte_offset"
@@ -1745,6 +1754,72 @@ impl<'a> CheckCtx<'a> {
                     ));
                 }
                 Ok((make_call(vec![a0, a1, a2]), Type::Vec(ScalarType::I32)))
+            }
+            "pack_f16x2" => {
+                expect_n(2)?;
+                let (a0, t0) = self.check_and_inline_expr(&args[0], Some(Type::Vec(ScalarType::F32)))?;
+                let (a1, t1) = self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::F32)))?;
+                if t0 != Type::Vec(ScalarType::F32) || t1 != Type::Vec(ScalarType::F32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`pack_f16x2` expects (vec<f32>, vec<f32>), got ({t0}, {t1})"),
+                    ));
+                }
+                Ok((make_call(vec![a0, a1]), Type::Vec(ScalarType::U32)))
+            }
+            "splat_f16x2" => {
+                expect_n(1)?;
+                let (a0, t0) = self.check_and_inline_expr(&args[0], Some(Type::Vec(ScalarType::F32)))?;
+                if t0 != Type::Vec(ScalarType::F32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`splat_f16x2` expects vec<f32>, got '{t0}'"),
+                    ));
+                }
+                Ok((make_call(vec![a0]), Type::Vec(ScalarType::U32)))
+            }
+            "unpack_f16x2_lo" | "unpack_f16x2_hi" => {
+                expect_n(1)?;
+                let (a0, t0) = self.check_and_inline_expr(&args[0], Some(Type::Vec(ScalarType::U32)))?;
+                if !matches!(t0, Type::Vec(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`{name}` expects vec<u32|i32>, got '{t0}'"),
+                    ));
+                }
+                Ok((make_call(vec![a0]), Type::Vec(ScalarType::F32)))
+            }
+            "hfma2" | "hfma2_lo" | "hfma2_hi" => {
+                expect_n(3)?;
+                let (a0, t0) = self.check_and_inline_expr(&args[0], Some(Type::Vec(ScalarType::U32)))?;
+                let (a1, t1) = self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let (a2, t2) = self.check_and_inline_expr(&args[2], Some(Type::Vec(ScalarType::U32)))?;
+                let ok_p = |t: Type| matches!(t, Type::Vec(ScalarType::U32 | ScalarType::I32));
+                if !ok_p(t0) || !ok_p(t1) || !ok_p(t2) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`{name}` expects (vec<u32|i32>, vec<u32|i32>, vec<u32|i32>), got ({t0}, {t1}, {t2})"),
+                    ));
+                }
+                Ok((make_call(vec![a0, a1, a2]), Type::Vec(ScalarType::U32)))
+            }
+            "hmul2" | "hadd2" => {
+                expect_n(2)?;
+                let (a0, t0) = self.check_and_inline_expr(&args[0], Some(Type::Vec(ScalarType::U32)))?;
+                let (a1, t1) = self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                let ok_p = |t: Type| matches!(t, Type::Vec(ScalarType::U32 | ScalarType::I32));
+                if !ok_p(t0) || !ok_p(t1) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`{name}` expects (vec<u32|i32>, vec<u32|i32>), got ({t0}, {t1})"),
+                    ));
+                }
+                Ok((make_call(vec![a0, a1]), Type::Vec(ScalarType::U32)))
             }
             "lut16_b8" => {
                 expect_n(2)?;

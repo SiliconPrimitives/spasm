@@ -2073,6 +2073,153 @@ impl<'a> X86IrEmit<'a> {
                 }
                 self.store_vec_from(dst, dv);
             }
+            IrOp::PackF16x2 { lo, hi } => {
+                let dst = res.unwrap();
+                let lov = self.get_vec_reg(lo, 2);
+                let hiv = self.get_vec_reg(hi, 3);
+                let dv = self.dst_vec_reg(dst, 2);
+                self.emit_narrow_half_x86(0, lov, ScalarType::F16);
+                let (r0, h0) = (self.vreg(0), self.half_vreg(0));
+                self.line(format!("vpmovzxwd {r0}, {h0}"));
+                self.emit_narrow_half_x86(1, hiv, ScalarType::F16);
+                let (r1, h1) = (self.vreg(1), self.half_vreg(1));
+                self.line(format!("vpmovzxwd {r1}, {h1}"));
+                self.line(format!("vpslld {r1}, {r1}, 16"));
+                let rd = self.vreg(dv);
+                let or_op = if self.is_avx512() { "vpord" } else { "vpor" };
+                self.line(format!("{or_op} {rd}, {r0}, {r1}"));
+                self.store_vec_from(dst, dv);
+            }
+            IrOp::SplatF16x2(x) => {
+                let dst = res.unwrap();
+                let xv = self.get_vec_reg(x, 2);
+                let dv = self.dst_vec_reg(dst, 2);
+                self.emit_narrow_half_x86(0, xv, ScalarType::F16);
+                let (r0, h0, r1, rd) = (self.vreg(0), self.half_vreg(0), self.vreg(1), self.vreg(dv));
+                self.line(format!("vpmovzxwd {r0}, {h0}"));
+                self.line(format!("vpslld {r1}, {r0}, 16"));
+                let or_op = if self.is_avx512() { "vpord" } else { "vpor" };
+                self.line(format!("{or_op} {rd}, {r0}, {r1}"));
+                self.store_vec_from(dst, dv);
+            }
+            IrOp::UnpackF16x2Lo(x) | IrOp::UnpackF16x2Hi(x) => {
+                let is_hi = matches!(inst.op, IrOp::UnpackF16x2Hi(_));
+                let dst = res.unwrap();
+                let xv = self.get_vec_reg(x, 0);
+                let dv = self.dst_vec_reg(dst, 1);
+                let (rx, rd) = (self.vreg(xv), self.vreg(dv));
+                let w = self.width();
+                let off_b = if is_hi { 2 } else { 0 };
+                let lbl = self.new_label("unpack_f16x2");
+                self.line(format!("vmovdqu [rbp - {SLOT_GATHER_VAL}], {rx}"));
+                self.line("xor ecx, ecx");
+                self.raw(format!("{lbl}:"));
+                self.line(format!(
+                    "movzx eax, word ptr [rbp - {SLOT_GATHER_VAL} + rcx*4 + {off_b}]"
+                ));
+                self.line("vmovd xmm0, eax");
+                self.line("vcvtph2ps xmm0, xmm0");
+                self.line(format!("vmovss [rbp - {SLOT_GATHER_OFF_HI} + rcx*4], xmm0"));
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl}"));
+                self.line(format!("vmovups {rd}, [rbp - {SLOT_GATHER_OFF_HI}]"));
+                self.store_vec_from(dst, dv);
+            }
+            IrOp::HFma2 { a, b, c, swizzle } => {
+                let dst = res.unwrap();
+                let av = self.get_vec_reg(a, 0);
+                let bv = self.get_vec_reg(b, 1);
+                let cv = self.get_vec_reg(c, 2);
+                let dv = self.dst_vec_reg(dst, 3);
+                let (ra, rb, rc, rd) = (self.vreg(av), self.vreg(bv), self.vreg(cv), self.vreg(dv));
+                let w = self.width();
+                let a_lo_off = if swizzle == 2 { 2 } else { 0 };
+                let a_hi_off = if swizzle == 1 { 0 } else { 2 };
+                let lbl = self.new_label("hfma2");
+                self.line(format!("vmovdqu [rbp - {SLOT_GATHER_VAL}], {ra}"));
+                self.line(format!("vmovdqu [rbp - {SLOT_GATHER_OFF}], {rb}"));
+                self.line(format!("vmovdqu [rbp - {SLOT_GATHER_OFF_HI}], {rc}"));
+                self.line("xor ecx, ecx");
+                self.raw(format!("{lbl}:"));
+                // lo half
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_VAL} + rcx*4 + {a_lo_off}]"));
+                self.line("vmovd xmm0, eax");
+                self.line("vcvtph2ps xmm0, xmm0");
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                self.line("vmovd xmm1, eax");
+                self.line("vcvtph2ps xmm1, xmm1");
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_OFF_HI} + rcx*4]"));
+                self.line("vmovd xmm2, eax");
+                self.line("vcvtph2ps xmm2, xmm2");
+                self.line("vfmadd231ss xmm2, xmm0, xmm1");
+                self.line("vcvtps2ph xmm2, xmm2, 4");
+                self.line("vmovd edx, xmm2");
+                self.line("and edx, 0xffff");
+                // hi half
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_VAL} + rcx*4 + {a_hi_off}]"));
+                self.line("vmovd xmm0, eax");
+                self.line("vcvtph2ps xmm0, xmm0");
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_OFF} + rcx*4 + 2]"));
+                self.line("vmovd xmm1, eax");
+                self.line("vcvtph2ps xmm1, xmm1");
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_OFF_HI} + rcx*4 + 2]"));
+                self.line("vmovd xmm2, eax");
+                self.line("vcvtph2ps xmm2, xmm2");
+                self.line("vfmadd231ss xmm2, xmm0, xmm1");
+                self.line("vcvtps2ph xmm2, xmm2, 4");
+                self.line("vmovd eax, xmm2");
+                self.line("shl eax, 16");
+                self.line("or eax, edx");
+                self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl}"));
+                self.line(format!("vmovdqu {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                self.store_vec_from(dst, dv);
+            }
+            IrOp::HMul2 { a, b } | IrOp::HAdd2 { a, b } => {
+                let is_mul = matches!(inst.op, IrOp::HMul2 { .. });
+                let dst = res.unwrap();
+                let av = self.get_vec_reg(a, 0);
+                let bv = self.get_vec_reg(b, 1);
+                let dv = self.dst_vec_reg(dst, 2);
+                let (ra, rb, rd) = (self.vreg(av), self.vreg(bv), self.vreg(dv));
+                let w = self.width();
+                let sop = if is_mul { "vmulss" } else { "vaddss" };
+                let lbl = self.new_label("hbin2");
+                self.line(format!("vmovdqu [rbp - {SLOT_GATHER_VAL}], {ra}"));
+                self.line(format!("vmovdqu [rbp - {SLOT_GATHER_OFF}], {rb}"));
+                self.line("xor ecx, ecx");
+                self.raw(format!("{lbl}:"));
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_VAL} + rcx*4]"));
+                self.line("vmovd xmm0, eax");
+                self.line("vcvtph2ps xmm0, xmm0");
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                self.line("vmovd xmm1, eax");
+                self.line("vcvtph2ps xmm1, xmm1");
+                self.line(format!("{sop} xmm0, xmm0, xmm1"));
+                self.line("vcvtps2ph xmm0, xmm0, 4");
+                self.line("vmovd edx, xmm0");
+                self.line("and edx, 0xffff");
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_VAL} + rcx*4 + 2]"));
+                self.line("vmovd xmm0, eax");
+                self.line("vcvtph2ps xmm0, xmm0");
+                self.line(format!("movzx eax, word ptr [rbp - {SLOT_GATHER_OFF} + rcx*4 + 2]"));
+                self.line("vmovd xmm1, eax");
+                self.line("vcvtph2ps xmm1, xmm1");
+                self.line(format!("{sop} xmm0, xmm0, xmm1"));
+                self.line("vcvtps2ph xmm0, xmm0, 4");
+                self.line("vmovd eax, xmm0");
+                self.line("shl eax, 16");
+                self.line("or eax, edx");
+                self.line(format!("mov [rbp - {SLOT_GATHER_VAL} + rcx*4], eax"));
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl}"));
+                self.line(format!("vmovdqu {rd}, [rbp - {SLOT_GATHER_VAL}]"));
+                self.store_vec_from(dst, dv);
+            }
             IrOp::Dot4U8I8 { a, b, acc } => {
                 let dst = res.unwrap();
                 let dv = self.dst_vec_reg(dst, 3);
