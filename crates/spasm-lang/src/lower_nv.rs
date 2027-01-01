@@ -108,6 +108,10 @@ struct NvFolds {
     folded_ptr: HashMap<ValueId, (ValueId, i32)>,
     /// Single-use 32-bit comparison folded directly into `Terminator::Branch` (`ISETP`/`FSETP -> P0`).
     folded_branch_cmp: HashMap<ValueId, (BinOp, ValueId, ValueId)>,
+    /// Folded `Add(base_idx, const_c)` consumed only by `SVLoadAt`/`SVStoreAt` -> `(base_idx, byte_disp)`.
+    folded_smem_idx: HashMap<ValueId, (ValueId, i32)>,
+    /// Single-use 32-bit vector `Mul(a, b)` folded into `Add(mul, c)` -> `IMAD R_d, R_a, R_b, R_c`.
+    folded_imad: HashMap<ValueId, (ValueId, ValueId)>,
 }
 
 fn analyze_nv_folds(
@@ -375,12 +379,124 @@ fn analyze_nv_folds(
         }
     }
 
+    // 4) Fold `Add(base_idx, const_c)` consumed exclusively by `SVLoadAt`/`SVStoreAt` directly
+    //    into the `LDS`/`STS` immediate byte displacement `[R_base.X4 + (base_off + c*4)]`.
+    let mut smem_idx_only = vec![true; n_vals];
+    let mut used_as_smem_idx = vec![false; n_vals];
+    for &bb in &rpo {
+        let b = &m.blocks[bb.0 as usize];
+        for &iid in &b.insts {
+            let inst = &m.insts[iid.0 as usize];
+            match &inst.op {
+                IrOp::SVLoadAt { idx, .. } => {
+                    used_as_smem_idx[idx.0 as usize] = true;
+                }
+                IrOp::SVStoreAt { idx, val, .. } => {
+                    used_as_smem_idx[idx.0 as usize] = true;
+                    smem_idx_only[val.0 as usize] = false;
+                }
+                other => {
+                    other.for_each_operand(|opv| {
+                        smem_idx_only[opv.0 as usize] = false;
+                    });
+                }
+            }
+        }
+        b.term.for_each_operand(|opv| {
+            smem_idx_only[opv.0 as usize] = false;
+        });
+    }
+    let get_const_int_peel = |mut v: ValueId| -> Option<i64> {
+        while let Some(&a) = folded_alias.get(&v) {
+            v = a;
+        }
+        get_const_int(v)
+    };
+    let mut folded_smem_idx: HashMap<ValueId, (ValueId, i32)> = HashMap::new();
+    for &bb in &rpo {
+        for &iid in &m.blocks[bb.0 as usize].insts {
+            let inst = &m.insts[iid.0 as usize];
+            let Some(res) = inst.result else { continue };
+            let r = res.0 as usize;
+            if !smem_idx_only[r] || !used_as_smem_idx[r] || in_asm[r] || skip_alloc[r] {
+                continue;
+            }
+            if let IrOp::Binary {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } = inst.op
+            {
+                let cand = if let Some(k) = get_const_int_peel(rhs) {
+                    Some((lhs, k))
+                } else {
+                    get_const_int_peel(lhs).map(|k| (rhs, k))
+                };
+                if let Some((base, k)) = cand {
+                    if let Some(disp) = (k as i128).checked_mul(4) {
+                        if (-MAX_DISP as i128..=MAX_DISP as i128).contains(&disp) {
+                            skip_alloc[r] = true;
+                            folded_smem_idx.insert(res, (base, disp as i32));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5) Fold single-use 32-bit vector `Mul(a, b)` into `Add(mul, c)` -> single `IMAD`.
+    let mut folded_imad: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    for &bb in &rpo {
+        for &iid in &m.blocks[bb.0 as usize].insts {
+            let inst = &m.insts[iid.0 as usize];
+            let Some(res) = inst.result else { continue };
+            let r = res.0 as usize;
+            if skip_alloc[r] || in_asm[r] {
+                continue;
+            }
+            if let IrOp::Binary {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } = inst.op
+            {
+                if !matches!(m.val_ty(res), IrType::Vec(ScalarType::I32 | ScalarType::U32)) {
+                    continue;
+                }
+                for cand in [lhs, rhs] {
+                    let ci = cand.0 as usize;
+                    if use_count[ci] == 1 && !in_asm[ci] && !skip_alloc[ci] {
+                        if let ValueOrigin::Inst(miid) = m.values[ci].origin {
+                            if let IrOp::Binary {
+                                op: BinOp::Mul,
+                                lhs: ml,
+                                rhs: mr,
+                            } = m.insts[miid.0 as usize].op
+                            {
+                                if matches!(
+                                    m.val_ty(cand),
+                                    IrType::Vec(ScalarType::I32 | ScalarType::U32)
+                                ) {
+                                    skip_alloc[ci] = true;
+                                    folded_imad.insert(cand, (ml, mr));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     NvFolds {
         skip_alloc,
         folded_alias,
         folded_quad_extract,
         folded_ptr,
         folded_branch_cmp,
+        folded_smem_idx,
+        folded_imad,
     }
 }
 
@@ -1309,6 +1425,43 @@ impl<'a> NvEmitter<'a> {
     }
 
     /// Emit `P0 = (cond != 0)` using zero extra `MOV` whether `cond` is in `R` or `UR`.
+    fn is_always_true_mask(&self, mut v: ValueId) -> bool {
+        while let Some(&a) = self.folds.folded_alias.get(&v) {
+            v = a;
+        }
+        let ValueOrigin::Inst(iid) = self.m.values[v.0 as usize].origin else {
+            return false;
+        };
+        match self.m.insts[iid.0 as usize].op {
+            IrOp::ConstBool(true) => true,
+            IrOp::ConstInt(k) if k != 0 => true,
+            IrOp::Binary {
+                op: BinOp::Lt,
+                lhs,
+                rhs,
+            } => {
+                let mut l = lhs;
+                while let Some(&a) = self.folds.folded_alias.get(&l) {
+                    l = a;
+                }
+                let mut r = rhs;
+                while let Some(&a) = self.folds.folded_alias.get(&r) {
+                    r = a;
+                }
+                let l_is_lane = matches!(
+                    self.m.values[l.0 as usize].origin,
+                    ValueOrigin::Inst(li) if matches!(self.m.insts[li.0 as usize].op, IrOp::LaneId)
+                );
+                let r_ge_32 = matches!(
+                    self.m.values[r.0 as usize].origin,
+                    ValueOrigin::Inst(ri) if matches!(self.m.insts[ri.0 as usize].op, IrOp::ConstInt(k) if k >= 32)
+                );
+                l_is_lane && r_ge_32
+            }
+            _ => false,
+        }
+    }
+
     fn emit_cond_to_p0(&mut self, cond: ValueId) {
         let rc = self.resolve_alias(cond);
         if self.is_vec_gpr_loc(rc) {
@@ -2119,18 +2272,23 @@ impl<'a> NvEmitter<'a> {
                 let dst = res.unwrap();
                 let (base, off) = self.get_mem_ptr(ptr, 4, 4);
                 let mem = self.emit_lane_mem_addr(base, elem.size_bytes(), off);
-                self.emit_cond_to_p0(mask);
                 let d = self.dst_r32(dst);
-                let half_fb = self.prepare_half_fb(d, elem, fb);
-                if elem.is_half() {
-                    self.line(format!("MOV R{d}, RZ"));
-                } else {
-                    let fb_tok = self.alu_src32(fb);
-                    self.line(format!("MOV R{d}, {fb_tok}"));
-                }
                 let suf = ldg_suffix(elem);
-                self.line(format!("@P0 LDG.E.{suf} R{d}, {mem}"));
-                self.emit_widen_half(d, elem, half_fb);
+                if self.is_always_true_mask(mask) {
+                    self.line(format!("LDG.E.{suf} R{d}, {mem}"));
+                    self.emit_widen_half(d, elem, None);
+                } else {
+                    self.emit_cond_to_p0(mask);
+                    let half_fb = self.prepare_half_fb(d, elem, fb);
+                    if elem.is_half() {
+                        self.line(format!("MOV R{d}, RZ"));
+                    } else {
+                        let fb_tok = self.alu_src32(fb);
+                        self.line(format!("MOV R{d}, {fb_tok}"));
+                    }
+                    self.line(format!("@P0 LDG.E.{suf} R{d}, {mem}"));
+                    self.emit_widen_half(d, elem, half_fb);
+                }
             }
 
             IrOp::VGatherMasked {
@@ -2143,18 +2301,24 @@ impl<'a> NvEmitter<'a> {
                 let dst = res.unwrap();
                 let d = self.dst_r32(dst);
                 let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
-                let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, Some((d, 1)));
-                self.emit_cond_to_p0(mask);
-                let half_fb = self.prepare_half_fb(d, elem, fb);
-                if elem.is_half() {
-                    self.line(format!("MOV R{d}, RZ"));
-                } else {
-                    let fb_tok = self.alu_src32(fb);
-                    self.line(format!("MOV R{d}, {fb_tok}"));
-                }
                 let suf = ldg_suffix(elem);
-                self.line(format!("@P0 LDG.E.{suf} R{d}, {mem}"));
-                self.emit_widen_half(d, elem, half_fb);
+                if self.is_always_true_mask(mask) {
+                    let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, None);
+                    self.line(format!("LDG.E.{suf} R{d}, {mem}"));
+                    self.emit_widen_half(d, elem, None);
+                } else {
+                    let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, Some((d, 1)));
+                    self.emit_cond_to_p0(mask);
+                    let half_fb = self.prepare_half_fb(d, elem, fb);
+                    if elem.is_half() {
+                        self.line(format!("MOV R{d}, RZ"));
+                    } else {
+                        let fb_tok = self.alu_src32(fb);
+                        self.line(format!("MOV R{d}, {fb_tok}"));
+                    }
+                    self.line(format!("@P0 LDG.E.{suf} R{d}, {mem}"));
+                    self.emit_widen_half(d, elem, half_fb);
+                }
             }
 
             IrOp::VGatherMaskedWide {
@@ -2302,13 +2466,17 @@ impl<'a> NvEmitter<'a> {
                 let dst = res.unwrap();
                 let (base, off) = self.get_mem_ptr(ptr, 4, 4);
                 let mem = self.emit_lane_mem_addr(base, 16, off);
-                self.emit_cond_to_p0(mask);
-                let fb_tok = self.alu_src32(fb);
                 let base_q = self.dst_quad(dst);
-                for k in 0..4u8 {
-                    self.line(format!("MOV R{}, {fb_tok}", base_q + k));
+                if self.is_always_true_mask(mask) {
+                    self.line(format!("LDG.E.128 R{base_q}, {mem}"));
+                } else {
+                    self.emit_cond_to_p0(mask);
+                    let fb_tok = self.alu_src32(fb);
+                    for k in 0..4u8 {
+                        self.line(format!("MOV R{}, {fb_tok}", base_q + k));
+                    }
+                    self.line(format!("@P0 LDG.E.128 R{base_q}, {mem}"));
                 }
-                self.line(format!("@P0 LDG.E.128 R{base_q}, {mem}"));
             }
 
             IrOp::VGather4Masked {
@@ -2321,13 +2489,18 @@ impl<'a> NvEmitter<'a> {
                 let dst = res.unwrap();
                 let base_q = self.dst_quad(dst);
                 let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
-                let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, Some((base_q, 4)));
-                self.emit_cond_to_p0(mask);
-                let fb_tok = self.alu_src32(fb);
-                for k in 0..4u8 {
-                    self.line(format!("MOV R{}, {fb_tok}", base_q + k));
+                if self.is_always_true_mask(mask) {
+                    let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, None);
+                    self.line(format!("LDG.E.128 R{base_q}, {mem}"));
+                } else {
+                    let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, Some((base_q, 4)));
+                    self.emit_cond_to_p0(mask);
+                    let fb_tok = self.alu_src32(fb);
+                    for k in 0..4u8 {
+                        self.line(format!("MOV R{}, {fb_tok}", base_q + k));
+                    }
+                    self.line(format!("@P0 LDG.E.128 R{base_q}, {mem}"));
                 }
-                self.line(format!("@P0 LDG.E.128 R{base_q}, {mem}"));
             }
 
             IrOp::VStore4 { ptr, vals, .. } => {
@@ -2440,22 +2613,34 @@ impl<'a> NvEmitter<'a> {
 
             IrOp::SVLoadAt { buf, idx } => {
                 let dst = res.unwrap();
-                let base_off = self.m.shared_bufs[buf as usize].byte_offset;
-                let ri = self.get_r32(idx, 1);
+                let mut base_off = self.m.shared_bufs[buf as usize].byte_offset as i32;
+                let real_idx = if let Some(&(b, disp)) = self.folds.folded_smem_idx.get(&idx) {
+                    base_off += disp;
+                    b
+                } else {
+                    idx
+                };
+                let ri = self.get_r32(real_idx, 1);
                 let d = self.dst_r32(dst);
                 self.line(format!(
                     "LDS R{d}, {}",
-                    Self::fmt_smem_x4(None, Some(ri), base_off)
+                    Self::fmt_smem_x4(None, Some(ri), base_off as u32)
                 ));
             }
 
             IrOp::SVStoreAt { buf, idx, val } => {
-                let base_off = self.m.shared_bufs[buf as usize].byte_offset;
-                let ri = self.get_r32(idx, 1);
+                let mut base_off = self.m.shared_bufs[buf as usize].byte_offset as i32;
+                let real_idx = if let Some(&(b, disp)) = self.folds.folded_smem_idx.get(&idx) {
+                    base_off += disp;
+                    b
+                } else {
+                    idx
+                };
+                let ri = self.get_r32(real_idx, 1);
                 let rv = self.get_r32(val, 2);
                 self.line(format!(
                     "STS {}, {}",
-                    Self::fmt_smem_x4(None, Some(ri), base_off),
+                    Self::fmt_smem_x4(None, Some(ri), base_off as u32),
                     Self::fmt_reg(rv)
                 ));
             }
@@ -3021,6 +3206,32 @@ impl<'a> NvEmitter<'a> {
                 }
             }
             return Ok(());
+        }
+
+        // Fused integer IMAD: `Add(Mul(a, b), c)` or `Add(c, Mul(a, b))` -> `IMAD R{d}, R{a}, {b}, R{c}`
+        if op == BinOp::Add && matches!(self.m.val_ty(dst), IrType::Vec(ScalarType::I32 | ScalarType::U32)) {
+            let imad_pair = if let Some(&(ml, mr)) = self.folds.folded_imad.get(&lhs) {
+                Some((ml, mr, rhs))
+            } else {
+                self.folds.folded_imad.get(&rhs).map(|&(ml, mr)| (ml, mr, lhs))
+            };
+            if let Some((ml, mr, addend)) = imad_pair {
+                let (ml, mr) = if !self.is_vec_gpr_loc(ml) && self.is_vec_gpr_loc(mr) {
+                    (mr, ml)
+                } else {
+                    (ml, mr)
+                };
+                let rml = self.get_r32(ml, 1);
+                let rmt = self.alu_src32(mr);
+                let rc = self.get_r32(addend, 2);
+                let d = self.dst_r32(dst);
+                self.line(format!(
+                    "IMAD R{d}, {}, {rmt}, {}",
+                    Self::fmt_reg(rml),
+                    Self::fmt_reg(rc)
+                ));
+                return Ok(());
+            }
         }
 
         // Vector / FP32 ops (commute lhs/rhs for commutative ops when lhs is non-GPR and rhs is GPR)

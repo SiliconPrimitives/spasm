@@ -107,7 +107,6 @@ const NVC5C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A: u32 = 0x07B0;
 const NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x1698;
 
 const NVC5B5_SET_OBJECT: u32 = 0x0000;
-const NVC5B5_SET_SEMAPHORE_A: u32 = 0x0240;
 const NVC5B5_LAUNCH_DMA: u32 = 0x0300;
 const NVC5B5_OFFSET_IN_UPPER: u32 = 0x0400;
 const NVC5B5_LINE_LENGTH_IN: u32 = 0x0418;
@@ -1168,6 +1167,11 @@ impl NvDevice {
         cpu_map: bool,
     ) -> Result<NvBuffer, RuntimeError> {
         let h_mem = self.alloc_handle();
+        let phys = if cpu_map {
+            NVOS32_ATTR_PHYSICALITY_CONTIGUOUS
+        } else {
+            NVOS32_ATTR_PHYSICALITY_NONCONTIGUOUS
+        };
         let mut p = NvMemAllocParams {
             owner: self.h_root,
             flags: NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE
@@ -1177,7 +1181,7 @@ impl NvDevice {
                 } else {
                     NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED
                 },
-            attr: NVOS32_ATTR_LOCATION_VIDMEM | NVOS32_ATTR_PAGE_SIZE_4KB,
+            attr: NVOS32_ATTR_LOCATION_VIDMEM | NVOS32_ATTR_PAGE_SIZE_4KB | phys,
             attr2: NVOS32_ATTR2_GPU_CACHEABLE_YES,
             size: alloc_size as u64,
             alignment: 0x10000,
@@ -1461,8 +1465,6 @@ fn build_qmd_v23(
     smem_bytes: u32,
     cb0_va: u64,
     cb0_size: u32,
-    sem_va: u64,
-    sem_payload: u32,
 ) -> [u32; 64] {
     let mut q = [0u32; 64];
     let smem_aligned = align_up(smem_bytes as usize, 0x100) as u32;
@@ -1476,7 +1478,6 @@ fn build_qmd_v23(
     };
 
     qmd_set_bits(&mut q, 134, 134, 1); // SM_GLOBAL_CACHING_ENABLE
-    qmd_set_bits(&mut q, 138, 138, 1); // SEMAPHORE_RELEASE_ENABLE0
     qmd_set_bits(&mut q, 189, 189, 1); // INVALIDATE_SHADER_DATA_CACHE
     qmd_set_bits(&mut q, 190, 190, 1); // INVALIDATE_INSTRUCTION_CACHE
     qmd_set_bits(&mut q, 191, 191, 1); // INVALIDATE_SHADER_CONSTANT_CACHE
@@ -1496,10 +1497,6 @@ fn build_qmd_v23(
     qmd_set_bits(&mut q, 624, 639, workgroup[2].max(1) as u64);
     qmd_set_bits(&mut q, 648, 656, reg_count.max(16) as u64);
     qmd_set_bits(&mut q, 657, 663, target_cfg);
-    qmd_set_bits(&mut q, 736, 767, sem_va & 0xFFFF_FFFF);
-    qmd_set_bits(&mut q, 768, 775, (sem_va >> 32) & 0xFF);
-    qmd_set_bits(&mut q, 799, 799, 1); // RELEASE0_STRUCTURE_SIZE = ONE_WORD
-    qmd_set_bits(&mut q, 800, 831, sem_payload as u64);
     qmd_set_bits(&mut q, 955, 959, 1); // BARRIER_COUNT = 1
     qmd_set_bits(&mut q, 984, 991, reg_count.clamp(16, 255) as u64);
 
@@ -1521,14 +1518,15 @@ fn build_qmd_v23(
 // NvQueue (GPFIFO + Pushbuffer + QMD + DMA Copy)
 // =========================================================================
 
-const GPFIFO_ENTRIES: usize = 1024;
-const ARENA_GPFIFO_OFF: usize = 0x00_0000; // 8 KiB
-const ARENA_SEM_OFF: usize = 0x00_2000; // 4 KiB
+const GPFIFO_ENTRIES: usize = 4096;
+const ARENA_GPFIFO_OFF: usize = 0x00_0000; // 32 KiB (4096 * 8 B)
+const ARENA_SEM_OFF: usize = 0x00_8000; // 4 KiB
 const ARENA_PB_OFF: usize = 0x01_0000; // 1 MiB
 const ARENA_PB_DWORDS: usize = 0x10_0000 / 4;
-const ARENA_QMD_OFF: usize = 0x11_0000; // 256 KiB (1024 QMDs * 256 B)
-const ARENA_QMD_SLOTS: usize = 1024;
-const ARENA_CB_OFF: usize = 0x15_0000; // 4 MiB constant buffer arena
+const ARENA_PB_RESERVE_DWORDS: usize = 32; // Reserved for sync()'s ordered WFI + semaphore release
+const ARENA_QMD_OFF: usize = 0x11_0000; // 1 MiB (4096 QMDs * 256 B)
+const ARENA_QMD_SLOTS: usize = 4096;
+const ARENA_CB_OFF: usize = 0x21_0000; // 4 MiB constant buffer arena
 const ARENA_CB_SIZE: usize = 0x40_0000;
 const ARENA_TOTAL_SIZE: usize = ARENA_CB_OFF + ARENA_CB_SIZE;
 const MAX_DMA_CHUNK: usize = 256 * 1024 * 1024;
@@ -1551,7 +1549,7 @@ pub struct NvQueue {
     qmd_cursor: usize,
     cb_cursor: usize,
     next_seq: u32,
-    pending_seq: u32,
+    has_pending_work: bool,
     unflushed: bool,
     // Backing sysmem MUST outlive channel objects (dropped after explicit rm_free in Drop).
     arena: NvBuffer,
@@ -1690,7 +1688,7 @@ impl NvQueue {
             qmd_cursor: 0,
             cb_cursor: 0,
             next_seq: 1,
-            pending_seq: 0,
+            has_pending_work: false,
             unflushed: false,
             arena,
             userd,
@@ -1709,13 +1707,25 @@ impl NvQueue {
         self.arena.gpu_va + ARENA_SEM_OFF as u64
     }
 
+    fn ensure_gpfifo_space(&mut self) -> Result<(), RuntimeError> {
+        let gp_get = unsafe {
+            ptr::read_volatile((self.userd.host_ptr as *const u32).add(USERD_GPGET_DWORD_IDX))
+        };
+        let next1 = (self.gp_put + 1) % (GPFIFO_ENTRIES as u32);
+        let next2 = (self.gp_put + 2) % (GPFIFO_ENTRIES as u32);
+        if next1 == gp_get || next2 == gp_get {
+            self.sync(120_000)?;
+        }
+        Ok(())
+    }
+
     fn pb_slice_mut(&mut self, needed_dwords: usize) -> Result<(u64, *mut u32), RuntimeError> {
-        if needed_dwords > ARENA_PB_DWORDS {
+        let limit = ARENA_PB_DWORDS - ARENA_PB_RESERVE_DWORDS;
+        if needed_dwords > limit {
             return Err(RuntimeError::InvalidArg("pushbuffer command too large"));
         }
-        if self.pb_cursor + needed_dwords > ARENA_PB_DWORDS {
+        if self.pb_cursor + needed_dwords > limit {
             self.sync(120_000)?;
-            self.pb_cursor = 0;
         }
         let start = self.pb_cursor;
         let va = self.arena.gpu_va + (ARENA_PB_OFF + start * 4) as u64;
@@ -1723,14 +1733,7 @@ impl NvQueue {
         Ok((va, ptr))
     }
 
-    fn submit_gpfifo(&mut self, pb_va: u64, dwords: usize, ring_now: bool) -> Result<(), RuntimeError> {
-        let gp_get = unsafe {
-            ptr::read_volatile((self.userd.host_ptr as *const u32).add(USERD_GPGET_DWORD_IDX))
-        };
-        let next_put = (self.gp_put + 1) % (GPFIFO_ENTRIES as u32);
-        if next_put == gp_get {
-            self.sync(120_000)?;
-        }
+    fn push_gpfifo_raw(&mut self, pb_va: u64, dwords: usize, ring_now: bool) {
         let entry_ptr = unsafe {
             (self.arena.host_ptr.add(ARENA_GPFIFO_OFF) as *mut u32)
                 .add((self.gp_put as usize) * 2)
@@ -1741,10 +1744,23 @@ impl NvQueue {
             ptr::write_volatile(entry_ptr, e0);
             ptr::write_volatile(entry_ptr.add(1), e1);
         }
-        self.gp_put = next_put;
+        self.gp_put = (self.gp_put + 1) % (GPFIFO_ENTRIES as u32);
         self.unflushed = true;
         if ring_now {
             self.flush();
+        }
+    }
+
+    fn submit_gpfifo(
+        &mut self,
+        pb_va: u64,
+        dwords: usize,
+        ring_now: bool,
+        marks_work: bool,
+    ) -> Result<(), RuntimeError> {
+        self.push_gpfifo_raw(pb_va, dwords, ring_now);
+        if marks_work {
+            self.has_pending_work = true;
         }
         Ok(())
     }
@@ -1765,6 +1781,7 @@ impl NvQueue {
     }
 
     fn emit_init_subchannels(&mut self) -> Result<(), RuntimeError> {
+        self.ensure_gpfifo_space()?;
         let (pb_va, pb) = self.pb_slice_mut(32)?;
         let mut n = 0usize;
         unsafe {
@@ -1788,23 +1805,50 @@ impl NvQueue {
             *pb.add(n) = TURING_DMA_COPY_A; n += 1;
         }
         self.pb_cursor += n;
-        self.submit_gpfifo(pb_va, n, true)
+        self.submit_gpfifo(pb_va, n, true, true)
     }
 
     pub fn sync(&mut self, timeout_ms: u32) -> Result<(), RuntimeError> {
-        self.flush();
-        let target = self.pending_seq;
-        if target == 0 {
+        if !self.has_pending_work {
+            self.flush();
             return Ok(());
         }
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(timeout_ms as u64);
-        let spin_until = start + Duration::from_micros(50);
+        // Emit an in-order WAIT_FOR_IDLE + host-channel semaphore release using the reserved
+        // PB/GPFIFO tail slots. Because async QMDs can finish out of order when `barrier=false`,
+        // releasing the timeline strictly from GPFIFO after WFI prevents backwards overwrites.
+        let target = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let sva = self.sem_va();
+        let start = self.pb_cursor;
+        let pb_va = self.arena.gpu_va + (ARENA_PB_OFF + start * 4) as u64;
+        let pb = unsafe { (self.arena.host_ptr.add(ARENA_PB_OFF) as *mut u32).add(start) };
+        let mut n = 0usize;
+        unsafe {
+            if self.kind == QueueKind::Compute {
+                *pb.add(n) = nv_method(SUBCH_COMPUTE, NVC5C0_WAIT_FOR_IDLE, 1); n += 1;
+                *pb.add(n) = 0; n += 1;
+            }
+            *pb.add(n) = nv_method(0, NVC46F_SEMAPHOREA, 4); n += 1;
+            *pb.add(n) = ((sva >> 32) as u32) & 0xFF; n += 1;
+            *pb.add(n) = (sva as u32) & 0xFFFF_FFFC; n += 1;
+            *pb.add(n) = target; n += 1;
+            *pb.add(n) = NVC46F_SEMAPHORED_OP_RELEASE | NVC46F_SEMAPHORED_RELEASE_SIZE_4BYTE; n += 1;
+        }
+        self.pb_cursor += n;
+        self.push_gpfifo_raw(pb_va, n, true);
+
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(timeout_ms as u64);
+        let spin_until = t0 + Duration::from_micros(50);
         let mut spins = 0u32;
         let mut sleeping = false;
         loop {
             let cur = self.sem_atomic().load(Ordering::Acquire);
             if cur.wrapping_sub(target) < 0x8000_0000 {
+                self.has_pending_work = false;
+                self.pb_cursor = 0;
+                self.qmd_cursor = 0;
+                self.cb_cursor = 0;
                 return Ok(());
             }
             if sleeping {
@@ -1853,14 +1897,14 @@ impl NvQueue {
         if arg_aligned > ARENA_CB_SIZE {
             return Err(RuntimeError::InvalidArg("kernarg exceeds CB0 ring size"));
         }
-        if arg_aligned > 0 && self.cb_cursor + arg_aligned > ARENA_CB_SIZE {
+        // Check ALL ring capacities BEFORE writing CB0/QMD/PB so any sync() cleanly resets them.
+        if (arg_aligned > 0 && self.cb_cursor + arg_aligned > ARENA_CB_SIZE)
+            || self.qmd_cursor >= ARENA_QMD_SLOTS
+            || self.pb_cursor + 10 > ARENA_PB_DWORDS - ARENA_PB_RESERVE_DWORDS
+        {
             self.sync(120_000)?;
-            self.cb_cursor = 0;
         }
-        if self.qmd_cursor >= ARENA_QMD_SLOTS {
-            self.sync(120_000)?;
-            self.qmd_cursor = 0;
-        }
+        self.ensure_gpfifo_space()?;
 
         let (cb0_va, cb0_sz) = if arg_aligned > 0 {
             let off = self.cb_cursor;
@@ -1880,10 +1924,6 @@ impl NvQueue {
             (0, 0)
         };
 
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        self.pending_seq = seq;
-
         let qmd = build_qmd_v23(
             kernel.code_buf.gpu_va,
             kernel.reg_count,
@@ -1892,8 +1932,6 @@ impl NvQueue {
             kernel.lds_bytes.saturating_add(dynamic_lds_bytes),
             cb0_va,
             cb0_sz,
-            self.sem_va(),
-            seq,
         );
         let qmd_off = ARENA_QMD_OFF + self.qmd_cursor * 256;
         self.qmd_cursor += 1;
@@ -1921,7 +1959,7 @@ impl NvQueue {
             *pb.add(n) = 3; n += 1;
         }
         self.pb_cursor += n;
-        self.submit_gpfifo(pb_va, n, !defer_doorbell)
+        self.submit_gpfifo(pb_va, n, !defer_doorbell, true)
     }
 
     pub fn copy(&mut self, dst_va: u64, src_va: u64, size: usize) -> Result<(), RuntimeError> {
@@ -1935,6 +1973,7 @@ impl NvQueue {
             let s_va = src_va + done as u64;
             let d_va = dst_va + done as u64;
 
+            self.ensure_gpfifo_space()?;
             let (pb_va, pb) = self.pb_slice_mut(16)?;
             let mut n = 0usize;
             unsafe {
@@ -1945,23 +1984,12 @@ impl NvQueue {
                 *pb.add(n) = d_va as u32; n += 1;
                 *pb.add(n) = nv_method(SUBCH_DMA, NVC5B5_LINE_LENGTH_IN, 1); n += 1;
                 *pb.add(n) = chunk as u32; n += 1;
-                let mut launch = 2u32 | (1u32 << 2) | (1u32 << 7) | (1u32 << 8);
-                if is_last {
-                    let seq = self.next_seq;
-                    self.next_seq = self.next_seq.wrapping_add(1).max(1);
-                    self.pending_seq = seq;
-                    let sva = self.sem_va();
-                    *pb.add(n) = nv_method(SUBCH_DMA, NVC5B5_SET_SEMAPHORE_A, 3); n += 1;
-                    *pb.add(n) = (sva >> 32) as u32; n += 1;
-                    *pb.add(n) = sva as u32; n += 1;
-                    *pb.add(n) = seq; n += 1;
-                    launch |= 1u32 << 3; // RELEASE_ONE_WORD_SEMAPHORE
-                }
+                let launch = 2u32 | (1u32 << 2) | (1u32 << 7) | (1u32 << 8);
                 *pb.add(n) = nv_method(SUBCH_DMA, NVC5B5_LAUNCH_DMA, 1); n += 1;
                 *pb.add(n) = launch; n += 1;
             }
             self.pb_cursor += n;
-            self.submit_gpfifo(pb_va, n, is_last)?;
+            self.submit_gpfifo(pb_va, n, is_last, true)?;
             done += chunk;
         }
         Ok(())
@@ -1970,11 +1998,8 @@ impl NvQueue {
     pub fn record_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
         let ev_seq = ev.next_target()?;
         let ev_va = ev.gpu_va();
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        self.pending_seq = seq;
-        let sva = self.sem_va();
 
+        self.ensure_gpfifo_space()?;
         let (pb_va, pb) = self.pb_slice_mut(16)?;
         let mut n = 0usize;
         unsafe {
@@ -1988,15 +2013,9 @@ impl NvQueue {
             *pb.add(n) = (ev_va as u32) & 0xFFFF_FFFC; n += 1;
             *pb.add(n) = ev_seq; n += 1;
             *pb.add(n) = NVC46F_SEMAPHORED_OP_RELEASE | NVC46F_SEMAPHORED_RELEASE_SIZE_4BYTE; n += 1;
-            // Also bump internal queue timeline
-            *pb.add(n) = nv_method(0, NVC46F_SEMAPHOREA, 4); n += 1;
-            *pb.add(n) = ((sva >> 32) as u32) & 0xFF; n += 1;
-            *pb.add(n) = (sva as u32) & 0xFFFF_FFFC; n += 1;
-            *pb.add(n) = seq; n += 1;
-            *pb.add(n) = NVC46F_SEMAPHORED_OP_RELEASE | NVC46F_SEMAPHORED_RELEASE_SIZE_4BYTE; n += 1;
         }
         self.pb_cursor += n;
-        self.submit_gpfifo(pb_va, n, true)
+        self.submit_gpfifo(pb_va, n, true, true)
     }
 
     pub fn wait_event(&mut self, ev: &Event) -> Result<(), RuntimeError> {
@@ -2005,6 +2024,7 @@ impl NvQueue {
             return Ok(());
         }
         let ev_va = ev.gpu_va();
+        self.ensure_gpfifo_space()?;
         let (pb_va, pb) = self.pb_slice_mut(8)?;
         let mut n = 0usize;
         unsafe {
@@ -2015,7 +2035,7 @@ impl NvQueue {
             *pb.add(n) = NVC46F_SEMAPHORED_OP_ACQ_GEQ | (1u32 << 12); n += 1; // ACQUIRE_SWITCH_ENABLED
         }
         self.pb_cursor += n;
-        self.submit_gpfifo(pb_va, n, true)
+        self.submit_gpfifo(pb_va, n, true, true)
     }
 }
 

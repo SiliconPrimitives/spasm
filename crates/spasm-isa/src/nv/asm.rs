@@ -525,7 +525,9 @@ struct AutoSched {
     reg_wr_bar: [u8; 320],
     /// Bitmask of pending decoupled read barriers (`0..6`) per GPR/UGPR slot for WAR tracking.
     reg_rd_bar: [u8; 320],
-    /// Next rotating scoreboard barrier index (`0..6`).
+    /// Outstanding hardware scoreboard counter per barrier (`0..6`, HW limit = 63).
+    bar_count: [u8; 6],
+    /// Next rotating write scoreboard barrier index (`0..5`; barrier 5 is dedicated to `rd_bar`).
     next_bar: u8,
     /// Pending fixed-latency writes: `(base_slot, count, elapsed_cycles, writer_pipe)`.
     prev_writes: Vec<(u16, u8, u8, Pipe)>,
@@ -541,6 +543,7 @@ impl AutoSched {
         Self {
             reg_wr_bar: [0; 320],
             reg_rd_bar: [0; 320],
+            bar_count: [0; 6],
             next_bar: 0,
             prev_writes: Vec::new(),
             prev_reads: Vec::new(),
@@ -552,6 +555,11 @@ impl AutoSched {
         let mut mask = 0u8;
         for &slot in self.reg_wr_bar.iter().chain(self.reg_rd_bar.iter()) {
             mask |= slot;
+        }
+        for i in 0..6u8 {
+            if self.bar_count[i as usize] > 0 {
+                mask |= 1u8 << i;
+            }
         }
         mask
     }
@@ -591,26 +599,59 @@ impl AutoSched {
         for slot in self.reg_wr_bar.iter_mut().chain(self.reg_rd_bar.iter_mut()) {
             *slot &= keep;
         }
+        for i in 0..6u8 {
+            if (mask & (1u8 << i)) != 0 {
+                self.bar_count[i as usize] = 0;
+            }
+        }
     }
 
     fn clear_all(&mut self) {
         self.reg_wr_bar = [0; 320];
         self.reg_rd_bar = [0; 320];
+        self.bar_count = [0; 6];
         self.prev_writes.clear();
         self.prev_reads.clear();
         self.pred_pending = [(0, 0); 16];
     }
 
-    fn alloc_bar(&mut self) -> (u8, u8) {
-        let b = self.next_bar;
-        self.next_bar = (self.next_bar + 1) % 6;
-        let bit = 1u8 << b;
-        if (self.all_pending_bar_mask() & bit) != 0 {
-            self.retire_bars(bit);
-            (b, bit)
-        } else {
-            (b, 0)
+    fn alloc_wr_bar(&mut self) -> (u8, u8) {
+        // Prefer an idle barrier in 0..5 so independent ops don't wait on each other.
+        // Barrier 5 is reserved for decoupled rd_bar so rd_bar never collides with wr_bar
+        // and short-latency address WARs never stall on 300-cycle LDG write barriers.
+        let mut chosen = self.next_bar;
+        for i in 0..5u8 {
+            let cand = (self.next_bar + i) % 5;
+            if self.bar_count[cand as usize] == 0 {
+                chosen = cand;
+                break;
+            }
         }
+        self.next_bar = (chosen + 1) % 5;
+        let bit = 1u8 << chosen;
+        // SM 7.5 hardware barriers are 6-bit counters (max 63 ops in flight); reuse
+        // without stalling until approaching the limit so full LDG/LDS bursts overlap.
+        let reuse_wt = if self.bar_count[chosen as usize] >= 32 {
+            self.retire_bars(bit);
+            bit
+        } else {
+            0
+        };
+        self.bar_count[chosen as usize] += 1;
+        (chosen, reuse_wt)
+    }
+
+    fn alloc_rd_bar(&mut self) -> (u8, u8) {
+        const RD_BAR: u8 = 5;
+        let bit = 1u8 << RD_BAR;
+        let reuse_wt = if self.bar_count[RD_BAR as usize] >= 32 {
+            self.retire_bars(bit);
+            bit
+        } else {
+            0
+        };
+        self.bar_count[RD_BAR as usize] += 1;
+        (RD_BAR, reuse_wt)
     }
 
     fn collect_wait_mask(&mut self, read_regs: &[(u16, u8)], write_regs: &[(u16, u8)]) -> u8 {
@@ -752,7 +793,7 @@ impl AutoSched {
     }
 
     fn record_var_write(&mut self, base: u16, cnt: u8) -> (u8, u8) {
-        let (b, reuse_wt) = self.alloc_bar();
+        let (b, reuse_wt) = self.alloc_wr_bar();
         let bit = 1u8 << b;
         if !is_zero_slot(base) {
             let limit = if base < UREG_SLOT_BASE { 255 } else { UREG_SLOT_BASE + 63 };
@@ -781,7 +822,7 @@ impl AutoSched {
         if !has_real {
             return (None, 0);
         }
-        let (b, reuse_wt) = self.alloc_bar();
+        let (b, reuse_wt) = self.alloc_rd_bar();
         self.record_reads_on_bar(read_regs, b);
         (Some(b), reuse_wt)
     }
