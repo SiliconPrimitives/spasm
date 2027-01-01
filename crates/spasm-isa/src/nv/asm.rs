@@ -1269,44 +1269,69 @@ fn assign_reuse_hints(emitted: &mut [EmittedEntry], label_positions: &[(usize, u
         }
     }
 
+    // Multi-step lookahead (up to 4 instructions) respecting Turing's 2-entry per-slot
+    // operand reuse cache, allowing reuse hints to survive across interleaved non-ALU ops
+    // (e.g. LDS/LDG) and outer-product sweeps.
+    const MAX_LOOKAHEAD: usize = 4;
     for i in 0..emitted.len().saturating_sub(1) {
         if !emitted[i].is_auto || !emitted[i].guard_uncond {
             continue;
         }
-        // Do not propagate reuse hints across a basic-block boundary (label target).
-        if is_label_target[i + 1] || !emitted[i + 1].guard_uncond {
+        let cur_slots = emitted[i].reuse_slots;
+        if cur_slots == [None, None, None] {
             continue;
         }
-        let next_slots = emitted[i + 1].reuse_slots;
-        if next_slots == [None, None, None] {
-            continue;
-        }
-        let next_wt = match &emitted[i + 1].item {
-            Emitted::Raw(ni) => ni.sched().wt_mask,
+        let (wbase, wcnt) = emitted[i].written_gprs;
+        let cur_sc = match &emitted[i].item {
+            Emitted::Raw(inst) => inst.sched(),
             Emitted::Branch { .. } => continue,
         };
-        if next_wt != 0 {
+        if cur_sc.yld || cur_sc.delay > 6 {
             continue;
         }
-        let cur_slots = emitted[i].reuse_slots;
-        let (wbase, wcnt) = emitted[i].written_gprs;
-        if let Emitted::Raw(ref mut inst) = emitted[i].item {
-            let mut sc = inst.sched();
-            if sc.yld || sc.delay > 6 {
+
+        let mut reuse_mask = 0u8;
+        let lim = (i + 1 + MAX_LOOKAHEAD).min(emitted.len());
+        for k in 0..3usize {
+            let Some(r) = cur_slots[k] else { continue };
+            if wbase < 255 && r >= wbase && r < wbase.saturating_add(wcnt) {
                 continue;
             }
-            let mut reuse_mask = 0u8;
-            for k in 0..3usize {
-                if let (Some(r), Some(nr)) = (cur_slots[k], next_slots[k]) {
-                    if r == nr {
-                        let written = wbase < 255 && r >= wbase && r < wbase.saturating_add(wcnt);
-                        if !written {
-                            reuse_mask |= 1u8 << k;
-                        }
+            let mut other_slot_uses = 0u8;
+            for j in (i + 1)..lim {
+                if is_label_target[j] || !emitted[j].guard_uncond {
+                    break;
+                }
+                let j_sc = match &emitted[j].item {
+                    Emitted::Raw(ji) => ji.sched(),
+                    Emitted::Branch { .. } => break,
+                };
+                if j_sc.wt_mask != 0 {
+                    break;
+                }
+                if emitted[j].reuse_slots[k] == Some(r) {
+                    reuse_mask |= 1u8 << k;
+                    break;
+                }
+                // Stop if `j` overwrites `r`, yields, stalls heavily, or evicts our 2-entry slot cache.
+                let (jwb, jwc) = emitted[j].written_gprs;
+                if jwb < 255 && r >= jwb && r < jwb.saturating_add(jwc) {
+                    break;
+                }
+                if j_sc.yld || j_sc.delay > 6 {
+                    break;
+                }
+                if emitted[j].reuse_slots[k].is_some() {
+                    other_slot_uses += 1;
+                    if other_slot_uses >= 2 {
+                        break;
                     }
                 }
             }
-            if reuse_mask != 0 {
+        }
+        if reuse_mask != 0 {
+            if let Emitted::Raw(ref mut inst) = emitted[i].item {
+                let mut sc = inst.sched();
                 sc.reuse |= reuse_mask;
                 inst.set_sched(sc);
             }

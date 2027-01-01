@@ -404,11 +404,11 @@ pub fn allocate(
         }
     }
 
-    // Exact in-place loop-carried coalescing:
-    // For a single-latch, single-header-exit loop `lp`, merge non-interfering update chains
-    // `hdr_param -> v1 -> ... -> latch_arg` into a single equivalence class so accumulators
-    // (`acc = fma(..., acc)`) and induction variables (`p += 128`, `blk += 1`) stay in one
-    // register with zero copies on the back-edge!
+    // Exact in-place loop-carried & `if`-diamond coalescing:
+    // 1) Process loops from innermost to outermost so inner-loop accumulators coalesce first,
+    //    then outer loops can step through already-coalesced inner-loop headers (e.g. FlashAttn
+    //    `o0..o1_7` across `while chunk < 64` inside `while j_base < nkv`).
+    // 2) Coalesce clean 1-sided `if` diamonds (`if cond { x = f(x); }`) when `x` dies at merge.
     let mut inst_bb = vec![None; m.insts.len()];
     for &bb in &rpo {
         for &iid in &m.blocks[bb.0 as usize].insts {
@@ -428,8 +428,38 @@ pub fn allocate(
         }
     };
 
+    // Map each block to its incoming `(pred_bb, edge_args)` list.
+    let mut incoming_edges: Vec<Vec<(BlockId, Vec<ValueId>)>> = vec![Vec::new(); n_blocks];
+    for &bb in &rpo {
+        match &m.blocks[bb.0 as usize].term {
+            Terminator::Jump { target, args } => {
+                incoming_edges[target.0 as usize].push((bb, args.clone()));
+            }
+            Terminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                incoming_edges[then_bb.0 as usize].push((bb, then_args.clone()));
+                incoming_edges[else_bb.0 as usize].push((bb, else_args.clone()));
+            }
+            Terminator::Return => {}
+        }
+    }
+
     let mut coalesce_rep: Vec<ValueId> = (0..n_vals).map(|i| ValueId(i as u32)).collect();
-    let mut merged_into_chain = vec![false; n_vals];
+    let find_rep = |rep: &[ValueId], mut v: ValueId| -> ValueId {
+        while rep[v.0 as usize] != v {
+            v = rep[v.0 as usize];
+        }
+        v
+    };
+    let mut loop_header_set: HashSet<BlockId> = HashSet::new();
+    for lp in &loops {
+        loop_header_set.insert(lp.header);
+    }
 
     fn collect_uses_rec(
         m: &IrModule,
@@ -473,7 +503,28 @@ pub fn allocate(
         });
     }
 
-    for lp in &loops {
+    // Track members of each equivalence class for exact interference checks across nested loops.
+    let mut class_members: Vec<Vec<ValueId>> = (0..n_vals).map(|i| vec![ValueId(i as u32)]).collect();
+    let merge_into = |target_root: ValueId,
+                      src_root: ValueId,
+                      rep: &mut [ValueId],
+                      members: &mut [Vec<ValueId>]| {
+        if target_root == src_root {
+            return;
+        }
+        let moved = std::mem::take(&mut members[src_root.0 as usize]);
+        for v in moved {
+            rep[v.0 as usize] = target_root;
+            members[target_root.0 as usize].push(v);
+        }
+    };
+
+    // Sort loops from innermost to outermost (descending header depth).
+    let mut loop_order: Vec<usize> = (0..loops.len()).collect();
+    loop_order.sort_by_key(|&i| std::cmp::Reverse(loop_depth[loops[i].header.0 as usize]));
+
+    for &li in &loop_order {
+        let lp = &loops[li];
         if lp.latches.len() != 1 {
             continue;
         }
@@ -507,7 +558,8 @@ pub fn allocate(
             if p == arg || !need_alloc(p) || !need_alloc(arg) {
                 continue;
             }
-            if merged_into_chain[p.0 as usize] || merged_into_chain[arg.0 as usize] {
+            let p_root = find_rep(&coalesce_rep, p);
+            if p_root != p || class_members[p.0 as usize].len() > 1 {
                 continue;
             }
             if (cfg.class_of)(m.val_ty(p)) != (cfg.class_of)(m.val_ty(arg))
@@ -515,63 +567,116 @@ pub fn allocate(
             {
                 continue;
             }
-            // Ensure `arg` is not also passed to another param of `lp.header`
+            // Ensure `arg` (or its class) is not also passed to another param of `lp.header`
+            let arg_root = find_rep(&coalesce_rep, arg);
             if latch_args
                 .iter()
                 .enumerate()
-                .any(|(j, &a)| j != pi && a == arg)
+                .any(|(j, &a)| j != pi && find_rep(&coalesce_rep, a) == arg_root)
             {
                 continue;
             }
 
-            // Trace backward chain arg -> ... -> p within `lp.body` at depth `hdr_depth`
+            // Trace backward chain arg -> ... -> p within `lp.body` (allowing traversal across
+            // already-coalesced inner-loop headers whose entire class lives inside `lp.body`).
             let mut chain: Vec<ValueId> = vec![arg];
             let mut cur = arg;
             let mut valid = true;
-            for _ in 0..16 {
+            for _ in 0..32 {
                 if cur == p {
                     break;
                 }
-                if merged_into_chain[cur.0 as usize] {
+                let cur_root = find_rep(&coalesce_rep, cur);
+                // Intermediate/final updates (and all members of their class) must not be used outside `lp.body`
+                if class_members[cur_root.0 as usize].iter().any(|&mv| {
+                    val_uses[mv.0 as usize]
+                        .iter()
+                        .any(|&(ubb, _)| !lp.body.contains(&ubb))
+                }) {
                     valid = false;
                     break;
                 }
-                // Intermediate/final updates must not be used outside the loop
-                if val_uses[cur.0 as usize]
-                    .iter()
-                    .any(|&(ubb, _)| !lp.body.contains(&ubb))
-                {
-                    valid = false;
-                    break;
-                }
-                let ValueOrigin::Inst(ciid) = m.values[cur.0 as usize].origin else {
-                    valid = false;
-                    break;
+
+                let (prev, cut_pos) = match m.values[cur.0 as usize].origin {
+                    ValueOrigin::Inst(ciid) => {
+                        if class_members[cur_root.0 as usize].len() > 1 {
+                            valid = false;
+                            break;
+                        }
+                        let Some(cbb) = inst_bb[ciid.0 as usize] else {
+                            valid = false;
+                            break;
+                        };
+                        // Never coalesce an update inside `lp.header` itself, because `lp.header`
+                        // holds the loop exit branch.
+                        if cbb == lp.header
+                            || !lp.body.contains(&cbb)
+                            || loop_depth[cbb.0 as usize] != hdr_depth
+                        {
+                            valid = false;
+                            break;
+                        }
+                        let prev_cand = match m.insts[ciid.0 as usize].op {
+                            IrOp::Fma { c, .. }
+                            | IrOp::Dot4U8I8 { acc: c, .. }
+                            | IrOp::Dot4I8I8 { acc: c, .. } => Some(c),
+                            IrOp::Binary { lhs, .. } => Some(lhs),
+                            IrOp::ByteOffset { base, .. } | IrOp::PtrAdd { base, .. } => Some(base),
+                            IrOp::Copy(src) => Some(src),
+                            _ => None,
+                        };
+                        let Some(pr) = prev_cand else {
+                            valid = false;
+                            break;
+                        };
+                        (pr, val_def_pos(cur))
+                    }
+                    ValueOrigin::BlockParam {
+                        bb: inner_bb,
+                        idx: param_idx,
+                    } => {
+                        // Step through an already-coalesced inner-loop header inside `lp.body`!
+                        if inner_bb == lp.header
+                            || !lp.body.contains(&inner_bb)
+                            || cur_root != cur
+                            || class_members[cur_root.0 as usize].len() < 2
+                        {
+                            valid = false;
+                            break;
+                        }
+                        // All members of `cur_root` must be defined strictly inside `lp.body` (not `lp.header`).
+                        let all_inside = class_members[cur_root.0 as usize].iter().all(|&mv| {
+                            val_def_bb(mv)
+                                .is_some_and(|mbb| mbb != lp.header && lp.body.contains(&mbb))
+                        });
+                        if !all_inside {
+                            valid = false;
+                            break;
+                        }
+                        // Inspect incoming edges to `inner_bb`: all back-edges must pass a member
+                        // of `cur_root`, and there must be exactly one entry edge from inside `lp.body`.
+                        let mut entry_arg: Option<ValueId> = None;
+                        let mut edges_ok = true;
+                        for (pred_bb, eargs) in &incoming_edges[inner_bb.0 as usize] {
+                            let ea = eargs[param_idx as usize];
+                            if find_rep(&coalesce_rep, ea) == cur_root {
+                                continue;
+                            }
+                            if entry_arg.is_none() && lp.body.contains(pred_bb) {
+                                entry_arg = Some(ea);
+                            } else {
+                                edges_ok = false;
+                                break;
+                            }
+                        }
+                        let Some(pr) = entry_arg.filter(|_| edges_ok) else {
+                            valid = false;
+                            break;
+                        };
+                        (pr, block_start[inner_bb.0 as usize])
+                    }
                 };
-                let Some(cbb) = inst_bb[ciid.0 as usize] else {
-                    valid = false;
-                    break;
-                };
-                // Never coalesce an update inside `lp.header` itself, because `lp.header`
-                // holds the loop exit branch: overwriting `p` before that branch corrupts
-                // `p` on the loop-exit path (e.g. `while j + STEP <= n`).
-                if cbb == lp.header || !lp.body.contains(&cbb) || loop_depth[cbb.0 as usize] != hdr_depth {
-                    valid = false;
-                    break;
-                }
-                let prev_cand = match m.insts[ciid.0 as usize].op {
-                    IrOp::Fma { c, .. }
-                    | IrOp::Dot4U8I8 { acc: c, .. }
-                    | IrOp::Dot4I8I8 { acc: c, .. } => Some(c),
-                    IrOp::Binary { lhs, .. } => Some(lhs),
-                    IrOp::ByteOffset { base, .. } | IrOp::PtrAdd { base, .. } => Some(base),
-                    IrOp::Copy(src) => Some(src),
-                    _ => None,
-                };
-                let Some(prev) = prev_cand else {
-                    valid = false;
-                    break;
-                };
+
                 if !need_alloc(prev)
                     || (cfg.class_of)(m.val_ty(prev)) != (cfg.class_of)(m.val_ty(p))
                     || (cfg.width_align_of)(m.val_ty(prev)) != (cfg.width_align_of)(m.val_ty(p))
@@ -587,17 +692,18 @@ pub fn allocate(
                     valid = false;
                     break;
                 }
-                let cur_pos = val_def_pos(cur);
                 let prev_pos = val_def_pos(prev);
-                if prev_pos >= cur_pos {
+                if prev_pos >= cut_pos {
                     valid = false;
                     break;
                 }
-                // `prev` must have NO uses inside `lp.body` after `cur_pos`!
-                if val_uses[prev.0 as usize]
-                    .iter()
-                    .any(|&(ubb, upos)| lp.body.contains(&ubb) && upos > cur_pos)
-                {
+                // `prev` (and any members in its class) must have NO uses inside `lp.body` after `cut_pos`!
+                let prev_root = find_rep(&coalesce_rep, prev);
+                if class_members[prev_root.0 as usize].iter().any(|&mv| {
+                    val_uses[mv.0 as usize]
+                        .iter()
+                        .any(|&(ubb, upos)| lp.body.contains(&ubb) && upos > cut_pos)
+                }) {
                     valid = false;
                     break;
                 }
@@ -610,11 +716,199 @@ pub fn allocate(
             }
 
             if valid && cur == p && chain.len() >= 2 {
-                // Merge every member of `chain` into `p`!
+                // Merge every member's equivalence class in `chain` into `p`!
                 for &v in &chain {
-                    merged_into_chain[v.0 as usize] = true;
-                    coalesce_rep[v.0 as usize] = p;
+                    let vr = find_rep(&coalesce_rep, v);
+                    merge_into(p, vr, &mut coalesce_rep, &mut class_members);
                 }
+            }
+        }
+    }
+
+    // Coalesce clean 1-sided `if`-diamond merge block parameters (e.g., `if cond { x = f(x); }`)
+    // where `x` dies at the merge block and is updated linearly along the `then` branch.
+    for &bb in &rpo {
+        if loop_header_set.contains(&bb) {
+            continue;
+        }
+        let edges = &incoming_edges[bb.0 as usize];
+        if edges.len() != 2 {
+            continue;
+        }
+        let params = &m.blocks[bb.0 as usize].params;
+        if params.is_empty() {
+            continue;
+        }
+        let m_start = block_start[bb.0 as usize];
+        let (p0, ref args0) = edges[0];
+        let (p1, ref args1) = edges[1];
+        for (pi, &p) in params.iter().enumerate() {
+            if !need_alloc(p) || find_rep(&coalesce_rep, p) != p || class_members[p.0 as usize].len() > 1 {
+                continue;
+            }
+            let a0 = args0[pi];
+            let a1 = args1[pi];
+            if !need_alloc(a0) || !need_alloc(a1) {
+                continue;
+            }
+            let r0 = find_rep(&coalesce_rep, a0);
+            let r1 = find_rep(&coalesce_rep, a1);
+            if r0 == r1 {
+                continue;
+            }
+            if (cfg.class_of)(m.val_ty(p)) != (cfg.class_of)(m.val_ty(r0))
+                || (cfg.width_align_of)(m.val_ty(p)) != (cfg.width_align_of)(m.val_ty(r0))
+                || (cfg.class_of)(m.val_ty(p)) != (cfg.class_of)(m.val_ty(r1))
+                || (cfg.width_align_of)(m.val_ty(p)) != (cfg.width_align_of)(m.val_ty(r1))
+            {
+                continue;
+            }
+            // Neither incoming root may be passed to a different param of `bb`.
+            let conflict = (0..params.len()).any(|j| {
+                j != pi
+                    && (find_rep(&coalesce_rep, args0[j]) == r0
+                        || find_rep(&coalesce_rep, args0[j]) == r1
+                        || find_rep(&coalesce_rep, args1[j]) == r0
+                        || find_rep(&coalesce_rep, args1[j]) == r1)
+            });
+            if conflict {
+                continue;
+            }
+            // Try both orientations: `base_a` passed unchanged from `pass_pred`, `upd_a` computed
+            // linearly from `base_a` inside single-predecessor block `upd_pred`.
+            for &((pass_pred, base_a, base_r), (upd_pred, upd_a, upd_r)) in &[
+                ((p0, a0, r0), (p1, a1, r1)),
+                ((p1, a1, r1), (p0, a0, r0)),
+            ] {
+                if incoming_edges[upd_pred.0 as usize].len() != 1
+                    || loop_depth[upd_pred.0 as usize] != loop_depth[bb.0 as usize]
+                    || loop_depth[pass_pred.0 as usize] != loop_depth[bb.0 as usize]
+                {
+                    continue;
+                }
+                // `base_r` must die at `bb` entry (not live_in to `bb`, no uses at/after `m_start`).
+                let base_dies_at_merge = class_members[base_r.0 as usize].iter().all(|&mv| {
+                    !live_in[bb.0 as usize].contains(&mv)
+                        && val_uses[mv.0 as usize]
+                            .iter()
+                            .all(|&(_, upos)| upos < m_start)
+                });
+                if !base_dies_at_merge {
+                    continue;
+                }
+                // Trace a short single-block update chain inside `upd_pred`: `upd_a -> ... -> base_a`.
+                let mut dchain: Vec<ValueId> = vec![upd_a];
+                let mut cur = upd_a;
+                let mut ok = true;
+                for _ in 0..8 {
+                    if find_rep(&coalesce_rep, cur) == base_r {
+                        break;
+                    }
+                    let cr = find_rep(&coalesce_rep, cur);
+                    if class_members[cr.0 as usize].len() > 1 {
+                        ok = false;
+                        break;
+                    }
+                    // Must be defined inside `upd_pred` and only used inside `upd_pred`.
+                    let ValueOrigin::Inst(ciid) = m.values[cur.0 as usize].origin else {
+                        ok = false;
+                        break;
+                    };
+                    if inst_bb[ciid.0 as usize] != Some(upd_pred) {
+                        ok = false;
+                        break;
+                    }
+                    if val_uses[cur.0 as usize]
+                        .iter()
+                        .any(|&(ubb, _)| ubb != upd_pred)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let prev_cand = match m.insts[ciid.0 as usize].op {
+                        IrOp::Fma { c, .. }
+                        | IrOp::Dot4U8I8 { acc: c, .. }
+                        | IrOp::Dot4I8I8 { acc: c, .. } => Some(c),
+                        IrOp::Binary { op, lhs, rhs } => {
+                            let is_comm = matches!(
+                                op,
+                                crate::ast::BinOp::Add
+                                    | crate::ast::BinOp::Mul
+                                    | crate::ast::BinOp::BitAnd
+                                    | crate::ast::BinOp::BitOr
+                                    | crate::ast::BinOp::BitXor
+                            );
+                            if need_alloc(lhs)
+                                && (find_rep(&coalesce_rep, lhs) == base_r
+                                    || val_def_bb(lhs) == Some(upd_pred))
+                            {
+                                Some(lhs)
+                            } else if is_comm
+                                && need_alloc(rhs)
+                                && (find_rep(&coalesce_rep, rhs) == base_r
+                                    || val_def_bb(rhs) == Some(upd_pred))
+                            {
+                                Some(rhs)
+                            } else {
+                                None
+                            }
+                        }
+                        IrOp::Unary { src, .. } | IrOp::UnaryMath { src, .. } | IrOp::Copy(src) => {
+                            Some(src)
+                        }
+                        _ => None,
+                    };
+                    let Some(pr) = prev_cand else {
+                        ok = false;
+                        break;
+                    };
+                    if !need_alloc(pr)
+                        || (cfg.class_of)(m.val_ty(pr)) != (cfg.class_of)(m.val_ty(p))
+                        || (cfg.width_align_of)(m.val_ty(pr)) != (cfg.width_align_of)(m.val_ty(p))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let cur_pos = val_def_pos(cur);
+                    let pr_root = find_rep(&coalesce_rep, pr);
+                    // `pr` must not be used in `upd_pred` after `cur_pos`!
+                    if class_members[pr_root.0 as usize].iter().any(|&mv| {
+                        val_uses[mv.0 as usize]
+                            .iter()
+                            .any(|&(ubb, upos)| ubb == upd_pred && upos > cur_pos)
+                    }) {
+                        ok = false;
+                        break;
+                    }
+                    if dchain.contains(&pr) {
+                        ok = false;
+                        break;
+                    }
+                    dchain.push(pr);
+                    cur = pr;
+                }
+                if ok && find_rep(&coalesce_rep, cur) == base_r && dchain.len() >= 2 {
+                    let _ = (base_a, upd_r);
+                    for &v in &dchain {
+                        let vr = find_rep(&coalesce_rep, v);
+                        merge_into(base_r, vr, &mut coalesce_rep, &mut class_members);
+                    }
+                    merge_into(base_r, p, &mut coalesce_rep, &mut class_members);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Redirect all coalescing hints onto finalized equivalence-class representatives so linear
+    // scan honors affinity with coalesced loop accumulators and diamond merges.
+    let mut rep_hints: Vec<Vec<ValueId>> = vec![Vec::new(); n_vals];
+    for v_idx in 0..n_vals {
+        let vr = coalesce_rep[v_idx];
+        for &partner in &hints[v_idx] {
+            let pr = coalesce_rep[partner.0 as usize];
+            if pr != vr && !rep_hints[vr.0 as usize].contains(&pr) {
+                rep_hints[vr.0 as usize].push(pr);
             }
         }
     }
@@ -724,7 +1018,7 @@ pub fn allocate(
 
             // Try to honor a coalescing hint first!
             let mut chosen_reg: Option<u16> = None;
-            for &partner in &hints[cur_val.0 as usize] {
+            for &partner in &rep_hints[cur_val.0 as usize] {
                 if let PhysLoc::Reg(pc, pr) = locs[partner.0 as usize] {
                     if pc == class && can_place(pr, cur_width, cur_align, &valid_reg, &in_use) {
                         chosen_reg = Some(pr);
