@@ -1471,10 +1471,10 @@ fn build_qmd_v23(
     let smem_kb = smem_aligned.div_ceil(1024);
     let (min_cfg, target_cfg, max_cfg) = if smem_kb == 0 {
         (1u64, 9u64, 17u64) // 0 KB min, 32 KB target, 64 KB max
-    } else if smem_kb <= 16 {
-        (9u64, 9u64, 17u64) // <= 16 KB/CTA: 2+ CTAs fit in 32 KB SMEM
+    } else if smem_kb <= 12 {
+        (9u64, 9u64, 17u64) // <= 12 KB/CTA: 2-3 CTAs fit in 32 KB SMEM + full 64 KB L1
     } else {
-        (17u64, 17u64, 17u64) // > 16 KB/CTA: carve 64 KB SMEM so 2-3 CTAs/SM fit
+        (17u64, 17u64, 17u64) // > 12 KB/CTA: carve 64 KB SMEM so 3-4 CTAs/SM fit
     };
 
     qmd_set_bits(&mut q, 134, 134, 1); // SM_GLOBAL_CACHING_ENABLE

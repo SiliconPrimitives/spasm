@@ -1200,8 +1200,19 @@ fn list_schedule_slice(block: &mut [ParsedInst]) {
         }
         let load_bonus = match block[i].mem_class {
             MemClass::GlobalLoad => 64,
-            MemClass::SharedLoad => 4,
-            _ => 0,
+            MemClass::SharedLoad => 16,
+            _ => {
+                if block[i].var_write.is_some()
+                    && matches!(
+                        block[i].base_op.as_str(),
+                        "I2F" | "F2F" | "F2I" | "FRND" | "MUFU"
+                    )
+                {
+                    8
+                } else {
+                    0
+                }
+            }
         };
         cp[i] = h + load_bonus;
     }
@@ -1275,7 +1286,7 @@ fn list_schedule_slice(block: &mut [ParsedInst]) {
 }
 
 fn schedule_basic_blocks(entries: &mut [ParsedEntry]) {
-    const MAX_WINDOW: usize = 256;
+    const MAX_WINDOW: usize = 1024;
     let mut i = 0usize;
     let total = entries.len();
     while i < total {
@@ -4346,12 +4357,67 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
     // Pass 2: Basic-block list scheduling (hoist loads & predicates, hide fixed/variable latency).
     schedule_basic_blocks(&mut parsed);
 
+    // Pre-pass for Pass 3: exact sound elision of decoupled `rd_bar` (barrier 5) on ops
+    // that already allocate a `wr_bar` (LDG/LDS/I2F/F2F/etc.). If no subsequent instruction
+    // in the same basic block overwrites any of `pi.reads` before `pi`'s `wr_bar` is awaited
+    // (or drained by BAR/EXIT/BRA), `pi` is guaranteed to finish reading its inputs before
+    // they can ever be clobbered, so tagging `rd=5` is redundant and would only pollute
+    // barrier 5 for unrelated WAR waits.
+    let mut elide_rd_bar = vec![false; parsed.len()];
+    for idx in 0..parsed.len() {
+        let ParsedEntry::Inst(pi) = &parsed[idx] else {
+            continue;
+        };
+        if pi.manual_sched.is_some()
+            || !pi.decoupled_read
+            || (pi.var_write.is_none() && !pi.var_pred_write)
+            || pi.reads.is_empty()
+        {
+            continue;
+        }
+        let mut safe = false;
+        for entry_j in &parsed[(idx + 1)..] {
+            let ParsedEntry::Inst(pj) = entry_j else {
+                break; // CFG join label: conservatively keep rd_bar
+            };
+            let pj_wr = pj.write_ranges();
+            if any_range_overlaps(&pj_wr, &pi.reads) {
+                break; // Real WAR hazard before wr_bar wait: keep rd_bar!
+            }
+            if pj.drain_all {
+                safe = true;
+                break;
+            }
+            if let Some(vw) = pi.var_write {
+                if !is_zero_slot(vw.0)
+                    && (any_range_overlaps(&[vw], &pj.reads)
+                        || any_range_overlaps(&[vw], &pj_wr))
+                {
+                    safe = true;
+                    break;
+                }
+            }
+            if pi.var_pred_write {
+                let pj_pr = pj.all_pred_reads();
+                let pred_used = pi.pred_writes.iter().any(|&(pw, _)| {
+                    pj_pr.iter().any(|&(pr, _)| pr == pw)
+                        || pj.pred_writes.iter().any(|&(pw2, _)| pw2 == pw)
+                });
+                if pred_used {
+                    safe = true;
+                    break;
+                }
+            }
+        }
+        elide_rd_bar[idx] = safe;
+    }
+
     // Pass 3: Exact SM 7.5 stall-count & dependency-barrier assignment.
     let mut emitted: Vec<EmittedEntry> = Vec::with_capacity(parsed.len());
     let mut label_positions: Vec<(usize, u32)> = Vec::new();
     let mut sched_state = AutoSched::new();
 
-    for entry in parsed {
+    for (entry_idx, entry) in parsed.into_iter().enumerate() {
         match entry {
             ParsedEntry::Label(_lineno, id) => {
                 // Drain all pending barriers and fixed-latency writes before any CFG join label so
@@ -4499,7 +4565,7 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
                     } else {
                         None
                     };
-                    let rd_bar = if pi.decoupled_read {
+                    let rd_bar = if pi.decoupled_read && !(elide_rd_bar[entry_idx] && wr_bar.is_some()) {
                         let (b, rwt) = sched_state.record_decoupled_reads(&pi.reads);
                         extra_wt |= rwt;
                         b

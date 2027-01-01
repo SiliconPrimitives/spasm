@@ -222,6 +222,41 @@ pub fn allocate(
     let mut iv_start = vec![u32::MAX; n_vals];
     let mut iv_end = vec![0u32; n_vals];
     let mut weight = vec![0u64; n_vals];
+    let mut last_use_decoupled = vec![false; n_vals];
+    let mut last_use_pos = vec![0u32; n_vals];
+
+    let is_decoupled_op = |op: &IrOp| -> bool {
+        matches!(
+            op,
+            IrOp::Cast { .. }
+                | IrOp::WaveShuffleXor { .. }
+                | IrOp::Load { .. }
+                | IrOp::Store { .. }
+                | IrOp::VLoad { .. }
+                | IrOp::VLoadMasked { .. }
+                | IrOp::VStore { .. }
+                | IrOp::VStoreMasked { .. }
+                | IrOp::VGatherMasked { .. }
+                | IrOp::VScatterMasked { .. }
+                | IrOp::VGatherMaskedWide { .. }
+                | IrOp::VScatterMaskedWide { .. }
+                | IrOp::VLoad4 { .. }
+                | IrOp::VLoad4Masked { .. }
+                | IrOp::VGather4Masked { .. }
+                | IrOp::VStore4 { .. }
+                | IrOp::VStore4Masked { .. }
+                | IrOp::VScatter4Masked { .. }
+                | IrOp::SLoad { .. }
+                | IrOp::SStore { .. }
+                | IrOp::SVLoad { .. }
+                | IrOp::SVStore { .. }
+                | IrOp::SVLoadAt { .. }
+                | IrOp::SVStoreAt { .. }
+                | IrOp::SVLoad4At { .. }
+                | IrOp::SVStore4At { .. }
+                | IrOp::SVAtomicAdd { .. }
+        )
+    };
 
     let add_range = |v: ValueId, s: u32, e: u32, st: &mut [u32], en: &mut [u32]| {
         let i = v.0 as usize;
@@ -293,7 +328,17 @@ pub fn allocate(
             let inst = &m.insts[iid.0 as usize];
             let is_folded = inst.result.is_some_and(|r| skip_alloc[r.0 as usize]);
             if !is_folded {
+                let dec = is_decoupled_op(&inst.op);
                 inst.op.for_each_operand(|opv| {
+                    if need_alloc(opv) {
+                        let oi = opv.0 as usize;
+                        if pos > last_use_pos[oi] {
+                            last_use_pos[oi] = pos;
+                            last_use_decoupled[oi] = dec;
+                        } else if pos == last_use_pos[oi] && dec {
+                            last_use_decoupled[oi] = true;
+                        }
+                    }
                     mark_folded_operands(
                         m,
                         opv,
@@ -1165,12 +1210,14 @@ pub fn allocate(
                     let has_wide = intervals.iter().any(|iv| iv.width >= 4);
                     let mut lru_in_use = vec![false; max_reg_id];
                     let mut last_freed = vec![0u32; max_reg_id];
+                    let mut decoupled_freed = vec![0u32; max_reg_id];
                     let mut quad_touched = vec![false; (max_reg_id + 3) / 4];
                     let mut lru_active: Vec<usize> = Vec::new();
                     let mut lru_iv_locs = vec![PhysLoc::None; intervals.len()];
                     let mut lru_val_locs = vec![PhysLoc::None; n_vals];
                     let mut lru_used: HashSet<u16> = HashSet::new();
                     let mut ok = true;
+                    const DECOUPLED_WAR_COOLDOWN: u32 = 16;
 
                     for idx in 0..intervals.len() {
                         let cur_start = intervals[idx].start;
@@ -1184,9 +1231,13 @@ pub fn allocate(
                                 if let PhysLoc::Reg(_, r) = lru_iv_locs[a_idx] {
                                     let w = intervals[a_idx].width as usize;
                                     let end_pos = intervals[a_idx].end;
+                                    let dec_end = last_use_decoupled[intervals[a_idx].val.0 as usize];
                                     for k in 0..w {
                                         lru_in_use[r as usize + k] = false;
                                         last_freed[r as usize + k] = end_pos;
+                                        if dec_end {
+                                            decoupled_freed[r as usize + k] = end_pos;
+                                        }
                                     }
                                 }
                                 lru_active.swap_remove(i);
@@ -1199,7 +1250,12 @@ pub fn allocate(
                         let mut chosen: Option<u16> = None;
                         for &partner in &rep_hints[cur_val.0 as usize] {
                             if let PhysLoc::Reg(pc, pr) = lru_val_locs[partner.0 as usize] {
+                                let hot = (0..cur_width as usize).any(|k| {
+                                    let df = decoupled_freed[pr as usize + k];
+                                    df > 0 && cur_start < df.saturating_add(DECOUPLED_WAR_COOLDOWN)
+                                });
                                 if pc == class
+                                    && !hot
                                     && pr.saturating_add(cur_width - 1) <= cap
                                     && can_place(pr, cur_width, cur_align, &valid_reg, &lru_in_use)
                                 {
@@ -1209,7 +1265,7 @@ pub fn allocate(
                             }
                         }
                         if chosen.is_none() {
-                            let mut best: Option<(u8, u32, u16)> = None;
+                            let mut best: Option<(u8, u8, u32, u16)> = None;
                             for &r in avail_regs {
                                 if r.saturating_add(cur_width - 1) > cap {
                                     continue;
@@ -1217,6 +1273,10 @@ pub fn allocate(
                                 if !can_place(r, cur_width, cur_align, &valid_reg, &lru_in_use) {
                                     continue;
                                 }
+                                let hot_war = u8::from((0..cur_width as usize).any(|k| {
+                                    let df = decoupled_freed[r as usize + k];
+                                    df > 0 && cur_start < df.saturating_add(DECOUPLED_WAR_COOLDOWN)
+                                }));
                                 let max_f = (0..cur_width as usize)
                                     .map(|k| last_freed[r as usize + k])
                                     .max()
@@ -1236,12 +1296,12 @@ pub fn allocate(
                                 } else {
                                     0u8
                                 };
-                                let key = (penalty, max_f, r);
+                                let key = (hot_war, penalty, max_f, r);
                                 if best.map_or(true, |b| key < b) {
                                     best = Some(key);
                                 }
                             }
-                            if let Some((_, _, r)) = best {
+                            if let Some((_, _, _, r)) = best {
                                 chosen = Some(r);
                             }
                         }
