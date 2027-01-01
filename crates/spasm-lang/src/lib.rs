@@ -867,4 +867,35 @@ mod tests {
             assert!(!bc.is_empty());
         }
     }
+
+    #[test]
+    fn nv_sm75_lowering_folds_select_lop3_iadd3_exp_neg() {
+        let src = r#"
+            kernel test_folds(a_p: ptr<u32>, b_p: ptr<u32>, c_p: ptr<f32>, out_u: ptr<u32>, out_f: ptr<f32>) {
+                let a = vload(a_p);
+                let b = vload(b_p);
+                let x = vload(c_p);
+                let l = lane_id();
+                // 3-input LOP3: (a & 0x0f0f0f0f) | b -> single LOP3 ..., 0xea
+                let m = (a & splat(0x0f0f0f0f)) | b;
+                // 3-input IADD3: (a + b) + l -> single IADD3 with 3 non-RZ regs
+                let s = (a + b) + l;
+                // Folded pred compare + predicate-inverted SEL: select(a == 0, 99, s)
+                let sel = select(a == splat(0), splat(99), s);
+                vstore(out_u, m + sel);
+                // Folded exp(-x) -> FMUL ..., 0xbfb8aa3b + MUFU.EX2
+                vstore(out_f, exp(-x));
+            }
+        "#;
+        let nv = compile_to_spasm(src, Arch::NvTuringSm75, &[]).unwrap();
+        assert!(nv.contains("0xea"), "expected 3-input LOP3 0xea in:\n{nv}");
+        assert!(nv.contains("0xbfb8aa3b"), "expected folded exp(-x) in:\n{nv}");
+        assert!(
+            !nv.contains("SEL R") || !nv.contains(", RZ, 1, !P0"),
+            "expected folded select compare with zero 0/1 materialization in:\n{nv}"
+        );
+        assert!(nv.contains("!P0"), "expected predicate-inverted SEL in:\n{nv}");
+        let bc = compile_to_bytecode(src, Arch::NvTuringSm75, &[]).unwrap();
+        assert!(!bc.is_empty());
+    }
 }

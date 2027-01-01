@@ -106,12 +106,18 @@ struct NvFolds {
     folded_quad_extract: HashMap<ValueId, (ValueId, u8)>,
     /// Folded `PtrAdd`/`ByteOffset` with constant byte offset in `-0x7f_0000..=0x7f_0000`.
     folded_ptr: HashMap<ValueId, (ValueId, i32)>,
-    /// Single-use 32-bit comparison folded directly into `Terminator::Branch` (`ISETP`/`FSETP -> P0`).
-    folded_branch_cmp: HashMap<ValueId, (BinOp, ValueId, ValueId)>,
+    /// Single-use 32-bit comparison folded directly into `Branch`, `Select`, or masked ops (`P0`).
+    folded_pred_cmp: HashMap<ValueId, (BinOp, ValueId, ValueId)>,
     /// Folded `Add(base_idx, const_c)` consumed only by `SVLoadAt`/`SVStoreAt` -> `(base_idx, byte_disp)`.
     folded_smem_idx: HashMap<ValueId, (ValueId, i32)>,
     /// Single-use 32-bit vector `Mul(a, b)` folded into `Add(mul, c)` -> `IMAD R_d, R_a, R_b, R_c`.
     folded_imad: HashMap<ValueId, (ValueId, ValueId)>,
+    /// Single-use 32-bit vector/mask bitwise op folded into an outer bitwise op -> 3-input `LOP3`.
+    folded_lop3: HashMap<ValueId, (BinOp, ValueId, ValueId)>,
+    /// Single-use 32-bit vector `Add(a, b)` folded into an outer `Add(inner, c)` -> 3-input `IADD3`.
+    folded_iadd3: HashMap<ValueId, (ValueId, ValueId)>,
+    /// Single-use `Neg(x)` folded into `Exp(Neg(x))` -> `FMUL -log2(e)` + `MUFU.EX2`.
+    folded_exp_neg: HashMap<ValueId, ValueId>,
 }
 
 fn analyze_nv_folds(
@@ -354,26 +360,170 @@ fn analyze_nv_folds(
         }
     }
 
-    // 3) Fold single-use 32-bit comparisons directly into `Terminator::Branch` so loop
-    //    backedges and `if` branches emit `ISETP`/`FSETP P0` directly without materializing
-    //    a 0/1 boolean via `UISETP -> USEL -> ISETP`.
-    let mut folded_branch_cmp: HashMap<ValueId, (BinOp, ValueId, ValueId)> = HashMap::new();
+    // 3) Fold single-use 32-bit comparisons directly into predicate consumers (`Branch`,
+    //    vector `Select`, masked memory ops, and mask reductions) so they emit `ISETP`/`FSETP P0`
+    //    directly without materializing a 0/1 register via `SEL _, RZ, 1, !P0` + `ISETP.NE`.
+    let mut pred_only = vec![true; n_vals];
+    let mut used_as_pred = vec![false; n_vals];
     for &bb in &rpo {
-        if let Terminator::Branch { cond, .. } = m.blocks[bb.0 as usize].term {
-            let c = cond.0 as usize;
-            if use_count[c] == 1 && !in_asm[c] && !skip_alloc[c] {
-                if let ValueOrigin::Inst(iid) = m.values[c].origin {
-                    if let IrOp::Binary { op, lhs, rhs } = m.insts[iid.0 as usize].op {
-                        let is_cmp = matches!(
-                            op,
-                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                        );
-                        let lty = m.val_ty(lhs);
-                        if is_cmp && !is_64bit_ty(lty) && matches!(lty, IrType::Scalar(_) | IrType::Vec(_)) {
-                            skip_alloc[c] = true;
-                            folded_branch_cmp.insert(cond, (op, lhs, rhs));
-                        }
+        let b = &m.blocks[bb.0 as usize];
+        for &iid in &b.insts {
+            let inst = &m.insts[iid.0 as usize];
+            match &inst.op {
+                IrOp::Select { cond, t, f } => {
+                    let is_vec_dst = inst
+                        .result
+                        .is_some_and(|r| class_of(m.val_ty(r)) == Some(RegClass::Vec));
+                    if is_vec_dst {
+                        used_as_pred[cond.0 as usize] = true;
+                    } else {
+                        pred_only[cond.0 as usize] = false;
                     }
+                    pred_only[t.0 as usize] = false;
+                    pred_only[f.0 as usize] = false;
+                }
+                IrOp::VLoadMasked { ptr, mask, fb, .. }
+                | IrOp::VLoad4Masked { ptr, mask, fb, .. } => {
+                    used_as_pred[mask.0 as usize] = true;
+                    pred_only[ptr.0 as usize] = false;
+                    pred_only[fb.0 as usize] = false;
+                }
+                IrOp::VGatherMasked {
+                    ptr, off, mask, fb, ..
+                }
+                | IrOp::VGather4Masked {
+                    ptr, off, mask, fb, ..
+                } => {
+                    used_as_pred[mask.0 as usize] = true;
+                    pred_only[ptr.0 as usize] = false;
+                    pred_only[off.0 as usize] = false;
+                    pred_only[fb.0 as usize] = false;
+                }
+                IrOp::VGatherMaskedWide {
+                    ptr,
+                    off_lo,
+                    off_hi,
+                    mask,
+                    fb,
+                    ..
+                } => {
+                    used_as_pred[mask.0 as usize] = true;
+                    pred_only[ptr.0 as usize] = false;
+                    pred_only[off_lo.0 as usize] = false;
+                    pred_only[off_hi.0 as usize] = false;
+                    pred_only[fb.0 as usize] = false;
+                }
+                IrOp::VStoreMasked { ptr, val, mask, .. } => {
+                    used_as_pred[mask.0 as usize] = true;
+                    pred_only[ptr.0 as usize] = false;
+                    pred_only[val.0 as usize] = false;
+                }
+                IrOp::VScatterMasked {
+                    ptr,
+                    off,
+                    val,
+                    mask,
+                    ..
+                } => {
+                    used_as_pred[mask.0 as usize] = true;
+                    pred_only[ptr.0 as usize] = false;
+                    pred_only[off.0 as usize] = false;
+                    pred_only[val.0 as usize] = false;
+                }
+                IrOp::VScatterMaskedWide {
+                    ptr,
+                    off_lo,
+                    off_hi,
+                    val,
+                    mask,
+                    ..
+                } => {
+                    used_as_pred[mask.0 as usize] = true;
+                    pred_only[ptr.0 as usize] = false;
+                    pred_only[off_lo.0 as usize] = false;
+                    pred_only[off_hi.0 as usize] = false;
+                    pred_only[val.0 as usize] = false;
+                }
+                IrOp::VStore4Masked {
+                    ptr, vals, mask, ..
+                } => {
+                    used_as_pred[mask.0 as usize] = true;
+                    pred_only[ptr.0 as usize] = false;
+                    for &v in vals {
+                        pred_only[v.0 as usize] = false;
+                    }
+                }
+                IrOp::VScatter4Masked {
+                    ptr,
+                    off,
+                    vals,
+                    mask,
+                    ..
+                } => {
+                    used_as_pred[mask.0 as usize] = true;
+                    pred_only[ptr.0 as usize] = false;
+                    pred_only[off.0 as usize] = false;
+                    for &v in vals {
+                        pred_only[v.0 as usize] = false;
+                    }
+                }
+                IrOp::SVAtomicAdd {
+                    idx, val, mask, ..
+                } => {
+                    used_as_pred[mask.0 as usize] = true;
+                    pred_only[idx.0 as usize] = false;
+                    pred_only[val.0 as usize] = false;
+                }
+                IrOp::MaskAny(mask) | IrOp::MaskCount(mask) | IrOp::MaskPrefixCount(mask) => {
+                    used_as_pred[mask.0 as usize] = true;
+                }
+                other => {
+                    other.for_each_operand(|opv| {
+                        pred_only[opv.0 as usize] = false;
+                    });
+                }
+            }
+        }
+        match &b.term {
+            Terminator::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                used_as_pred[cond.0 as usize] = true;
+                for &v in then_args.iter().chain(else_args.iter()) {
+                    pred_only[v.0 as usize] = false;
+                }
+            }
+            other => {
+                other.for_each_operand(|opv| {
+                    pred_only[opv.0 as usize] = false;
+                });
+            }
+        }
+    }
+
+    let mut folded_pred_cmp: HashMap<ValueId, (BinOp, ValueId, ValueId)> = HashMap::new();
+    for &bb in &rpo {
+        for &iid in &m.blocks[bb.0 as usize].insts {
+            let inst = &m.insts[iid.0 as usize];
+            let Some(res) = inst.result else { continue };
+            let r = res.0 as usize;
+            if use_count[r] != 1 || !pred_only[r] || !used_as_pred[r] || in_asm[r] || skip_alloc[r]
+            {
+                continue;
+            }
+            if let IrOp::Binary { op, lhs, rhs } = inst.op {
+                let is_cmp = matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                );
+                let lty = m.val_ty(lhs);
+                if is_cmp && !is_64bit_ty(lty) && matches!(lty, IrType::Scalar(_) | IrType::Vec(_))
+                {
+                    skip_alloc[r] = true;
+                    folded_pred_cmp.insert(res, (op, lhs, rhs));
                 }
             }
         }
@@ -450,8 +600,11 @@ fn analyze_nv_folds(
         }
     }
 
-    // 5) Fold single-use 32-bit vector `Mul(a, b)` into `Add(mul, c)` -> single `IMAD`.
+    // 5) Fold single-use 32-bit vector `Mul(a, b)` into `Add(mul, c)` -> single `IMAD`,
+    //    and single-use 32-bit vector `Add(a, b)` into `Add(add, c)` -> single 3-input `IADD3`.
     let mut folded_imad: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    let mut folded_iadd3: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    let mut has_fused_add = vec![false; n_vals];
     for &bb in &rpo {
         for &iid in &m.blocks[bb.0 as usize].insts {
             let inst = &m.insts[iid.0 as usize];
@@ -469,6 +622,7 @@ fn analyze_nv_folds(
                 if !matches!(m.val_ty(res), IrType::Vec(ScalarType::I32 | ScalarType::U32)) {
                     continue;
                 }
+                let mut fused_mul = false;
                 for cand in [lhs, rhs] {
                     let ci = cand.0 as usize;
                     if use_count[ci] == 1 && !in_asm[ci] && !skip_alloc[ci] {
@@ -484,10 +638,121 @@ fn analyze_nv_folds(
                                     IrType::Vec(ScalarType::I32 | ScalarType::U32)
                                 ) {
                                     skip_alloc[ci] = true;
+                                    has_fused_add[r] = true;
                                     folded_imad.insert(cand, (ml, mr));
+                                    fused_mul = true;
                                     break;
                                 }
                             }
+                        }
+                    }
+                }
+                if !fused_mul {
+                    for cand in [lhs, rhs] {
+                        let ci = cand.0 as usize;
+                        if use_count[ci] == 1
+                            && !in_asm[ci]
+                            && !skip_alloc[ci]
+                            && !has_fused_add[ci]
+                        {
+                            if let ValueOrigin::Inst(aiid) = m.values[ci].origin {
+                                if let IrOp::Binary {
+                                    op: BinOp::Add,
+                                    lhs: al,
+                                    rhs: ar,
+                                } = m.insts[aiid.0 as usize].op
+                                {
+                                    if matches!(
+                                        m.val_ty(cand),
+                                        IrType::Vec(ScalarType::I32 | ScalarType::U32)
+                                    ) {
+                                        skip_alloc[ci] = true;
+                                        has_fused_add[r] = true;
+                                        folded_iadd3.insert(cand, (al, ar));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6) Fold single-use 32-bit vector/mask bitwise op into an outer bitwise op -> single 3-input `LOP3`.
+    let is_bit_op = |op: BinOp| {
+        matches!(
+            op,
+            BinOp::BitAnd | BinOp::LogAnd | BinOp::BitOr | BinOp::LogOr | BinOp::BitXor
+        )
+    };
+    let is_vec_bit_ty = |ty: IrType| {
+        matches!(
+            ty,
+            IrType::Vec(ScalarType::I32 | ScalarType::U32 | ScalarType::Bool) | IrType::Mask
+        )
+    };
+    let mut folded_lop3: HashMap<ValueId, (BinOp, ValueId, ValueId)> = HashMap::new();
+    let mut has_fused_lop3 = vec![false; n_vals];
+    for &bb in &rpo {
+        for &iid in &m.blocks[bb.0 as usize].insts {
+            let inst = &m.insts[iid.0 as usize];
+            let Some(res) = inst.result else { continue };
+            let r = res.0 as usize;
+            if skip_alloc[r] || in_asm[r] || !is_vec_bit_ty(m.val_ty(res)) {
+                continue;
+            }
+            if let IrOp::Binary { op, lhs, rhs } = inst.op {
+                if !is_bit_op(op) {
+                    continue;
+                }
+                for cand in [lhs, rhs] {
+                    let ci = cand.0 as usize;
+                    if use_count[ci] == 1
+                        && !in_asm[ci]
+                        && !skip_alloc[ci]
+                        && !has_fused_lop3[ci]
+                        && is_vec_bit_ty(m.val_ty(cand))
+                    {
+                        if let ValueOrigin::Inst(liid) = m.values[ci].origin {
+                            if let IrOp::Binary {
+                                op: inner_op,
+                                lhs: a,
+                                rhs: b,
+                            } = m.insts[liid.0 as usize].op
+                            {
+                                if is_bit_op(inner_op) {
+                                    skip_alloc[ci] = true;
+                                    has_fused_lop3[r] = true;
+                                    folded_lop3.insert(cand, (inner_op, a, b));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7) Fold single-use `Neg(x)` into `Exp(Neg(x))` -> `FMUL -log2(e)` + `MUFU.EX2`.
+    let mut folded_exp_neg: HashMap<ValueId, ValueId> = HashMap::new();
+    for &bb in &rpo {
+        for &iid in &m.blocks[bb.0 as usize].insts {
+            let inst = &m.insts[iid.0 as usize];
+            if let (Some(res), &IrOp::UnaryMath { op: MathOp::Exp, src }) = (inst.result, &inst.op)
+            {
+                let si = src.0 as usize;
+                if use_count[si] == 1 && !in_asm[si] && !skip_alloc[si] {
+                    if let ValueOrigin::Inst(niid) = m.values[si].origin {
+                        if let IrOp::Unary {
+                            op: UnOp::Neg,
+                            src: inner,
+                        } = m.insts[niid.0 as usize].op
+                        {
+                            skip_alloc[si] = true;
+                            folded_exp_neg.insert(res, inner);
                         }
                     }
                 }
@@ -500,9 +765,12 @@ fn analyze_nv_folds(
         folded_alias,
         folded_quad_extract,
         folded_ptr,
-        folded_branch_cmp,
+        folded_pred_cmp,
         folded_smem_idx,
         folded_imad,
+        folded_lop3,
+        folded_iadd3,
+        folded_exp_neg,
     }
 }
 
@@ -604,6 +872,7 @@ fn emit_nv_from_ir(m: &IrModule) -> Result<String, LangError> {
         out: String::with_capacity(4096),
         next_lbl: 0,
         asm_inout_locs: HashMap::new(),
+        p0_cache: None,
     };
 
     emitter.raw(format!("; compiled from .spcl kernel `{}`", m.kernel_name));
@@ -667,15 +936,23 @@ struct NvEmitter<'a> {
     out: String,
     next_lbl: u32,
     asm_inout_locs: HashMap<(ValueId, u8), (bool, u8)>, // (is_64, base_gpr)
+    /// Within a basic block, tracks if `P0` already holds `(v != 0)` so consecutive
+    /// `SEL`/`@P0 LDG`/`@P0 STG` ops sharing the same mask skip redundant `ISETP.NE`.
+    p0_cache: Option<ValueId>,
 }
 
 impl<'a> NvEmitter<'a> {
     fn raw(&mut self, s: impl AsRef<str>) {
+        self.p0_cache = None;
         let _ = writeln!(self.out, "{}", s.as_ref());
     }
 
     fn line(&mut self, s: impl AsRef<str>) {
-        let _ = writeln!(self.out, "    {}", s.as_ref());
+        let s = s.as_ref();
+        if s.contains(" P0,") || s.contains("BRA ") || s == "EXIT" {
+            self.p0_cache = None;
+        }
+        let _ = writeln!(self.out, "    {s}");
     }
 
     fn bb_label(bb: BlockId) -> String {
@@ -1468,24 +1745,10 @@ impl<'a> NvEmitter<'a> {
         }
     }
 
-    fn emit_cond_to_p0(&mut self, cond: ValueId) {
-        let rc = self.resolve_alias(cond);
-        if self.is_vec_gpr_loc(rc) {
-            let r = self.get_r32(cond, 1);
-            self.line(format!(
-                "ISETP.NE.U32.AND P0, PT, {}, RZ, PT",
-                Self::fmt_reg(r)
-            ));
-        } else {
-            // `ISETP` reads `UR`, `c[0][off]`, or `imm32` directly in `src1` (form 6/5/4).
-            let tok = self.alu_src32(cond);
-            self.line(format!("ISETP.NE.U32.AND P0, PT, RZ, {tok}, PT"));
-        }
-    }
-
     /// Emit `P0 = (cond != 0)` (or folded 32-bit comparison) directly into `P0`.
-    fn emit_branch_cond_to_p0(&mut self, cond: ValueId) {
-        if let Some(&(op, lhs, rhs)) = self.folds.folded_branch_cmp.get(&cond) {
+    /// Only uses scratch `R1` and sets `P0`.
+    fn emit_cond_to_p0(&mut self, cond: ValueId) {
+        if let Some(&(op, lhs, rhs)) = self.folds.folded_pred_cmp.get(&cond) {
             let lty = self.m.val_ty(lhs);
             let elem = match lty {
                 IrType::Scalar(s) | IrType::Vec(s) => s,
@@ -1535,7 +1798,22 @@ impl<'a> NvEmitter<'a> {
             }
             return;
         }
-        self.emit_cond_to_p0(cond);
+        let rc = self.resolve_alias(cond);
+        if self.p0_cache == Some(rc) {
+            return;
+        }
+        if self.is_vec_gpr_loc(rc) {
+            let r = self.get_r32(cond, 1);
+            self.line(format!(
+                "ISETP.NE.U32.AND P0, PT, {}, RZ, PT",
+                Self::fmt_reg(r)
+            ));
+        } else {
+            // `ISETP` reads `UR`, `c[0][off]`, or `imm32` directly in `src1` (form 6/5/4).
+            let tok = self.alu_src32(cond);
+            self.line(format!("ISETP.NE.U32.AND P0, PT, RZ, {tok}, PT"));
+        }
+        self.p0_cache = Some(rc);
     }
 
     fn emit_terminator(
@@ -1560,7 +1838,7 @@ impl<'a> NvEmitter<'a> {
                 else_bb,
                 else_args,
             } => {
-                self.emit_branch_cond_to_p0(cond);
+                self.emit_cond_to_p0(cond);
                 if then_args.is_empty() && else_args.is_empty() {
                     if Some(else_bb) == next_bb {
                         self.line(format!("@P0 BRA {}", Self::bb_label(then_bb)));
@@ -1751,10 +2029,18 @@ impl<'a> NvEmitter<'a> {
                             ));
                         }
                     } else {
-                        let ut = self.get_ur32(t, 4);
-                        let ft = self.ualu_src32(f, 5);
                         let d = self.dst_ur32(dst);
-                        self.line(format!("USEL UR{d}, {}, {ft}, UP0", Self::fmt_ureg(ut)));
+                        let tr = self.resolve_alias(t);
+                        let fr = self.resolve_alias(f);
+                        if !self.is_scalar_loc(tr) && self.is_scalar_loc(fr) {
+                            let uf = self.get_ur32(f, 4);
+                            let tt = self.ualu_src32(t, 5);
+                            self.line(format!("USEL UR{d}, {}, {tt}, !UP0", Self::fmt_ureg(uf)));
+                        } else {
+                            let ut = self.get_ur32(t, 4);
+                            let ft = self.ualu_src32(f, 5);
+                            self.line(format!("USEL UR{d}, {}, {ft}, UP0", Self::fmt_ureg(ut)));
+                        }
                     }
                 } else {
                     self.emit_cond_to_p0(cond);
@@ -1772,10 +2058,16 @@ impl<'a> NvEmitter<'a> {
                             self.line(format!("SEL R{}, R{}, R{}, P0", d + 1, rt + 1, rf + 1));
                         }
                     } else {
-                        let rt = self.get_r32(t, 1);
-                        let ft = self.alu_src32(f);
                         let d = self.dst_r32(dst);
-                        self.line(format!("SEL R{d}, {}, {ft}, P0", Self::fmt_reg(rt)));
+                        if !self.is_vec_gpr_loc(t) && self.is_vec_gpr_loc(f) {
+                            let rf = self.get_r32(f, 1);
+                            let tt = self.alu_src32(t);
+                            self.line(format!("SEL R{d}, {}, {tt}, !P0", Self::fmt_reg(rf)));
+                        } else {
+                            let rt = self.get_r32(t, 1);
+                            let ft = self.alu_src32(f);
+                            self.line(format!("SEL R{d}, {}, {ft}, P0", Self::fmt_reg(rt)));
+                        }
                     }
                 }
             }
@@ -2051,10 +2343,16 @@ impl<'a> NvEmitter<'a> {
                         self.line(format!("MUFU.EX2 R{d}, {st}"));
                     }
                     MathOp::Exp => {
-                        // exp(x) = exp2(x * log2(e))
-                        let rs = self.get_r32(src, 1);
-                        self.line(format!("FMUL R1, {}, 0x3fb8aa3b", Self::fmt_reg(rs)));
-                        self.line(format!("MUFU.EX2 R{d}, R1"));
+                        // exp(x) = exp2(x * log2(e)); folded exp(-x) = exp2(x * -log2(e))
+                        if let Some(&inner) = self.folds.folded_exp_neg.get(&dst) {
+                            let rs = self.get_r32(inner, 1);
+                            self.line(format!("FMUL R1, {}, 0xbfb8aa3b", Self::fmt_reg(rs)));
+                            self.line(format!("MUFU.EX2 R{d}, R1"));
+                        } else {
+                            let rs = self.get_r32(src, 1);
+                            self.line(format!("FMUL R1, {}, 0x3fb8aa3b", Self::fmt_reg(rs)));
+                            self.line(format!("MUFU.EX2 R{d}, R1"));
+                        }
                     }
                     MathOp::Log2 => {
                         let st = self.alu_src32(src);
@@ -2276,15 +2574,17 @@ impl<'a> NvEmitter<'a> {
                 elem,
             } => {
                 let dst = res.unwrap();
-                let (base, off) = self.get_mem_ptr(ptr, 4, 4);
-                let mem = self.emit_lane_mem_addr(base, elem.size_bytes(), off);
                 let d = self.dst_r32(dst);
                 let suf = ldg_suffix(elem);
                 if self.is_always_true_mask(mask) {
+                    let (base, off) = self.get_mem_ptr(ptr, 4, 4);
+                    let mem = self.emit_lane_mem_addr(base, elem.size_bytes(), off);
                     self.line(format!("LDG.E.{suf} R{d}, {mem}"));
                     self.emit_widen_half(d, elem, None);
                 } else {
                     self.emit_cond_to_p0(mask);
+                    let (base, off) = self.get_mem_ptr(ptr, 4, 4);
+                    let mem = self.emit_lane_mem_addr(base, elem.size_bytes(), off);
                     let half_fb = self.prepare_half_fb(d, elem, fb);
                     if elem.is_half() {
                         self.line(format!("MOV R{d}, RZ"));
@@ -2306,15 +2606,16 @@ impl<'a> NvEmitter<'a> {
             } => {
                 let dst = res.unwrap();
                 let d = self.dst_r32(dst);
-                let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
                 let suf = ldg_suffix(elem);
                 if self.is_always_true_mask(mask) {
+                    let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
                     let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, None);
                     self.line(format!("LDG.E.{suf} R{d}, {mem}"));
                     self.emit_widen_half(d, elem, None);
                 } else {
-                    let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, Some((d, 1)));
                     self.emit_cond_to_p0(mask);
+                    let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
+                    let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, Some((d, 1)));
                     let half_fb = self.prepare_half_fb(d, elem, fb);
                     if elem.is_half() {
                         self.line(format!("MOV R{d}, RZ"));
@@ -2336,6 +2637,7 @@ impl<'a> NvEmitter<'a> {
                 elem,
             } => {
                 let dst = res.unwrap();
+                self.emit_cond_to_p0(mask);
                 let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
                 let vlo = self.get_r32(off_lo, 1);
                 let vhi = self.get_r32(off_hi, 6);
@@ -2360,7 +2662,6 @@ impl<'a> NvEmitter<'a> {
                         ));
                     }
                 }
-                self.emit_cond_to_p0(mask);
                 let d = self.dst_r32(dst);
                 let half_fb = self.prepare_half_fb(d, elem, fb);
                 if elem.is_half() {
@@ -2392,11 +2693,11 @@ impl<'a> NvEmitter<'a> {
                 mask,
                 elem,
             } => {
+                self.emit_cond_to_p0(mask);
                 let (base, off) = self.get_mem_ptr(ptr, 4, 4);
                 let mem = self.emit_lane_mem_addr(base, elem.size_bytes(), off);
                 let vv = self.get_r32(val, 4);
                 let sv = self.emit_narrow_half(vv, elem, 5);
-                self.emit_cond_to_p0(mask);
                 let suf = stg_suffix(elem);
                 self.line(format!("@P0 STG.E.{suf} {mem}, {}", Self::fmt_reg(sv)));
             }
@@ -2408,11 +2709,11 @@ impl<'a> NvEmitter<'a> {
                 mask,
                 elem,
             } => {
+                self.emit_cond_to_p0(mask);
                 let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
                 let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, None);
                 let vv = self.get_r32(val, 4);
                 let sv = self.emit_narrow_half(vv, elem, 5);
-                self.emit_cond_to_p0(mask);
                 let suf = stg_suffix(elem);
                 self.line(format!("@P0 STG.E.{suf} {mem}, {}", Self::fmt_reg(sv)));
             }
@@ -2425,6 +2726,7 @@ impl<'a> NvEmitter<'a> {
                 mask,
                 elem,
             } => {
+                self.emit_cond_to_p0(mask);
                 let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
                 let vlo = self.get_r32(off_lo, 1);
                 let vhi = self.get_r32(off_hi, 6);
@@ -2451,7 +2753,6 @@ impl<'a> NvEmitter<'a> {
                 }
                 let vv = self.get_r32(val, 4);
                 let sv = self.emit_narrow_half(vv, elem, 5);
-                self.emit_cond_to_p0(mask);
                 let suf = stg_suffix(elem);
                 self.line(format!(
                     "@P0 STG.E.{suf} {}, {}",
@@ -2470,13 +2771,15 @@ impl<'a> NvEmitter<'a> {
 
             IrOp::VLoad4Masked { ptr, mask, fb, .. } => {
                 let dst = res.unwrap();
-                let (base, off) = self.get_mem_ptr(ptr, 4, 4);
-                let mem = self.emit_lane_mem_addr(base, 16, off);
                 let base_q = self.dst_quad(dst);
                 if self.is_always_true_mask(mask) {
+                    let (base, off) = self.get_mem_ptr(ptr, 4, 4);
+                    let mem = self.emit_lane_mem_addr(base, 16, off);
                     self.line(format!("LDG.E.128 R{base_q}, {mem}"));
                 } else {
                     self.emit_cond_to_p0(mask);
+                    let (base, off) = self.get_mem_ptr(ptr, 4, 4);
+                    let mem = self.emit_lane_mem_addr(base, 16, off);
                     let fb_tok = self.alu_src32(fb);
                     for k in 0..4u8 {
                         self.line(format!("MOV R{}, {fb_tok}", base_q + k));
@@ -2494,13 +2797,14 @@ impl<'a> NvEmitter<'a> {
             } => {
                 let dst = res.unwrap();
                 let base_q = self.dst_quad(dst);
-                let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
                 if self.is_always_true_mask(mask) {
+                    let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
                     let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, None);
                     self.line(format!("LDG.E.128 R{base_q}, {mem}"));
                 } else {
-                    let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, Some((base_q, 4)));
                     self.emit_cond_to_p0(mask);
+                    let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
+                    let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, Some((base_q, 4)));
                     let fb_tok = self.alu_src32(fb);
                     for k in 0..4u8 {
                         self.line(format!("MOV R{}, {fb_tok}", base_q + k));
@@ -2519,10 +2823,10 @@ impl<'a> NvEmitter<'a> {
             IrOp::VStore4Masked {
                 ptr, vals, mask, ..
             } => {
+                self.emit_cond_to_p0(mask);
                 let (base, off) = self.get_mem_ptr(ptr, 4, 4);
                 let mem = self.emit_lane_mem_addr(base, 16, off);
                 let base_q = self.pack_quad_vals(vals);
-                self.emit_cond_to_p0(mask);
                 self.line(format!("@P0 STG.E.128 {mem}, R{base_q}"));
             }
 
@@ -2533,10 +2837,10 @@ impl<'a> NvEmitter<'a> {
                 mask,
                 ..
             } => {
+                self.emit_cond_to_p0(mask);
                 let (base, imm_off) = self.get_mem_ptr(ptr, 4, 4);
                 let mem = self.emit_indexed_mem_addr(base, v_off, imm_off, None);
                 let base_q = self.pack_quad_vals(vals);
-                self.emit_cond_to_p0(mask);
                 self.line(format!("@P0 STG.E.128 {mem}, R{base_q}"));
             }
 
@@ -2698,11 +3002,11 @@ impl<'a> NvEmitter<'a> {
                     ScalarType::I32 => "S32",
                     _ => "U32",
                 };
+                self.emit_cond_to_p0(mask);
                 let ri = self.get_r32(idx, 1);
                 let rv = self.get_r32(val, 2);
                 let d = self.dst_r32(dst);
                 self.line(format!("SHF.L.U32.W R1, {}, 2, RZ", Self::fmt_reg(ri)));
-                self.emit_cond_to_p0(mask);
                 let rv_safe = if rv == d {
                     self.line(format!("MOV R2, {}", Self::fmt_reg(rv)));
                     2
@@ -3138,6 +3442,52 @@ impl<'a> NvEmitter<'a> {
         let lty = self.m.val_ty(lhs);
         let dst_is_scalar = self.is_scalar_loc(dst);
 
+        // Fused 3-input `LOP3` for vector/mask bitwise ops: `(a op1 b) op2 c`
+        let is_bit_op = matches!(
+            op,
+            BinOp::BitAnd | BinOp::LogAnd | BinOp::BitOr | BinOp::LogOr | BinOp::BitXor
+        );
+        if is_bit_op && !dst_is_scalar {
+            let lop3_triple = if let Some(&(op1, a, b)) = self.folds.folded_lop3.get(&lhs) {
+                Some((op1, a, b, rhs))
+            } else {
+                self.folds
+                    .folded_lop3
+                    .get(&rhs)
+                    .map(|&(op1, a, b)| (op1, a, b, lhs))
+            };
+            if let Some((op1, a, b, c)) = lop3_triple {
+                let eval_lut = |bop: BinOp, x: u8, y: u8| -> u8 {
+                    match bop {
+                        BinOp::BitAnd | BinOp::LogAnd => x & y,
+                        BinOp::BitOr | BinOp::LogOr => x | y,
+                        BinOp::BitXor => x ^ y,
+                        _ => unreachable!(),
+                    }
+                };
+                // Place any non-GPR operand (imm32 / UR / cbuf) in `src1` (0xCC) to avoid a MOV.
+                let (r0_v, s1_v, r2_v, lut) = if !self.is_vec_gpr_loc(b) {
+                    (a, b, c, eval_lut(op, eval_lut(op1, 0xF0, 0xCC), 0xAA))
+                } else if !self.is_vec_gpr_loc(a) {
+                    (b, a, c, eval_lut(op, eval_lut(op1, 0xF0, 0xCC), 0xAA))
+                } else if !self.is_vec_gpr_loc(c) {
+                    (a, c, b, eval_lut(op, eval_lut(op1, 0xF0, 0xAA), 0xCC))
+                } else {
+                    (a, b, c, eval_lut(op, eval_lut(op1, 0xF0, 0xCC), 0xAA))
+                };
+                let r0 = self.get_r32(r0_v, 1);
+                let s1 = self.alu_src32(s1_v);
+                let r2 = self.get_r32(r2_v, 2);
+                let d = self.dst_r32(dst);
+                self.line(format!(
+                    "LOP3 R{d}, {}, {s1}, {}, 0x{lut:02x}",
+                    Self::fmt_reg(r0),
+                    Self::fmt_reg(r2)
+                ));
+                return Ok(());
+            }
+        }
+
         // Mask bitwise ops (0/1 per lane)
         if lty == IrType::Mask {
             let (lhs, rhs) = if !self.is_vec_gpr_loc(lhs) && self.is_vec_gpr_loc(rhs) {
@@ -3247,7 +3597,7 @@ impl<'a> NvEmitter<'a> {
             return Ok(());
         }
 
-        // Fused integer IMAD: `Add(Mul(a, b), c)` or `Add(c, Mul(a, b))` -> `IMAD R{d}, R{a}, {b}, R{c}`
+        // Fused integer IMAD (`Add(Mul(a, b), c)`) and 3-input IADD3 (`Add(Add(a, b), c)`)
         if op == BinOp::Add && matches!(self.m.val_ty(dst), IrType::Vec(ScalarType::I32 | ScalarType::U32)) {
             let imad_pair = if let Some(&(ml, mr)) = self.folds.folded_imad.get(&lhs) {
                 Some((ml, mr, rhs))
@@ -3268,6 +3618,32 @@ impl<'a> NvEmitter<'a> {
                     "IMAD R{d}, {}, {rmt}, {}",
                     Self::fmt_reg(rml),
                     Self::fmt_reg(rc)
+                ));
+                return Ok(());
+            }
+            let iadd3_triple = if let Some(&(al, ar)) = self.folds.folded_iadd3.get(&lhs) {
+                Some((al, ar, rhs))
+            } else {
+                self.folds.folded_iadd3.get(&rhs).map(|&(al, ar)| (al, ar, lhs))
+            };
+            if let Some((a, b, c)) = iadd3_triple {
+                let (r0_v, s1_v, r2_v) = if !self.is_vec_gpr_loc(b) {
+                    (a, b, c)
+                } else if !self.is_vec_gpr_loc(a) {
+                    (b, a, c)
+                } else if !self.is_vec_gpr_loc(c) {
+                    (a, c, b)
+                } else {
+                    (a, b, c)
+                };
+                let r0 = self.get_r32(r0_v, 1);
+                let s1 = self.alu_src32(s1_v);
+                let r2 = self.get_r32(r2_v, 2);
+                let d = self.dst_r32(dst);
+                self.line(format!(
+                    "IADD3 R{d}, {}, {s1}, {}",
+                    Self::fmt_reg(r0),
+                    Self::fmt_reg(r2)
                 ));
                 return Ok(());
             }
@@ -3332,6 +3708,7 @@ impl<'a> NvEmitter<'a> {
             } else {
                 let d = self.dst_r32(dst);
                 self.line(format!("SEL R{d}, RZ, 1, !P0"));
+                self.p0_cache = Some(dst);
             }
             return Ok(());
         }
