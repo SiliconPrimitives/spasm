@@ -56,11 +56,21 @@ fn max_gpr_in_inst(w: [u32; 4]) -> u32 {
         0x981 | 0x984 | 0x983 => {
             let cnt = mem_cnt(inst.get_bits(73, 75) as u8);
             note(inst.get_bits(16, 23) as u8, cnt);
-            note(inst.get_bits(24, 31) as u8, if op12 == 0x981 { 2 } else { 1 });
+            let addr_cnt = if op12 == 0x981 && inst.get_bits(90, 90) != 0 {
+                2
+            } else {
+                1
+            };
+            note(inst.get_bits(24, 31) as u8, addr_cnt);
         }
         0x986 | 0x988 | 0x987 => {
             let cnt = mem_cnt(inst.get_bits(73, 75) as u8);
-            note(inst.get_bits(24, 31) as u8, if op12 == 0x986 { 2 } else { 1 });
+            let addr_cnt = if op12 == 0x986 && inst.get_bits(90, 90) != 0 {
+                2
+            } else {
+                1
+            };
+            note(inst.get_bits(24, 31) as u8, addr_cnt);
             note(inst.get_bits(32, 39) as u8, cnt);
         }
         0x98c | 0x9a8 => {
@@ -380,7 +390,7 @@ loop:
     IMAD.WIDE.U32 R6, R0, 4, R4
     IMAD.WIDE.S32 R8, R0, R1, R6
     IDP4A.U8.S8 R10, R1, R2, R3
-    IDP4A.S8.S8 R11, R1, 0x01020304, R3
+    IDP4A.S8.S8 R11, R1, UR4, R3
     LOP3 R12, R1, R2, R3, 0x96
     SHF.L.U32.W R13, R1, 5, RZ
     SHF.R.S32.W.HI R14, RZ, 3, R13
@@ -459,10 +469,18 @@ loop:
     WARPSYNC R1
     BAR.SYNC 0
     LDG.E.32.SYS R1, [R4.64]
+    LDG.E.32 R2, [R4.64 + 0x04]
+    LDG.E.32 R3, [UR6.64 + R0 + 0x08]
+    LDG.E.64 R4, [UR6.64]
+    LDG.E.128.CONSTANT R8, [R4.64 + 0x10]
     LDG.E.128.GPU R8, [R4.64 + 0x20]
     STG.E.64.SYS [R4.64 + 0x10], R6
+    STG.E.32 [R4.64 + 0x18], R2
+    STG.E.32 [UR6.64 + R0 + 0x0c], R3
     LDS.32 R1, [R0 + 0x40]
+    LDS.32 R2, [UR4 + R0.X4 + 0x20]
     STS.64 [R0 + 0x80], R6
+    STS.32 [UR4 + R0.X4 + 0x20], R2
     LDL.32 R2, [R0 + 0x10]
     STL.32 [R0 + 0x10], R2
     ATOMS.ADD.U32 R3, [R0 + 0x10], R1

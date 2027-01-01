@@ -1293,3 +1293,97 @@ fn nv_sm75_uniform_datapath() {
     assert_eq!(f32::from_bits(got[23]), 4.0, "FADD reading UR");
     assert_eq!(f32::from_bits(got[24]), 10.0, "FFMA reading UR");
 }
+
+#[test]
+#[ignore = "requires NVIDIA Turing (sm_75) GPU with /dev/nvidiactl"]
+fn nv_sm75_opt_addressing_bmsk_ulea_and_reuse() {
+    let (_ctx, dev) = open_nvidia_sm75();
+    let mut comp_q = dev.create_queue_kind(QueueKind::Compute).unwrap();
+
+    // Verify Turing weak L1-cached `[UR.64 + R + off]` LDG/STG, `[UR + R.X4 + off]` LDS/STS,
+    // `ULEA`+`ULEA.HI.X` 64-bit scaled pointer arithmetic, `BMSK(0, lane_id)` across lanes 0..31,
+    // and automatic BB scheduler + `.reuse` hints on real TU116M silicon.
+    let src = r#"
+.arch sm75
+.lds 512
+.kernarg 32
+    S2R R0, SR_LANEID
+    ULDC.64 UR4, c[0][0x00]          ; in_u32
+    ULDC.64 UR6, c[0][0x08]          ; out_u32 (32 lanes)
+    ULDC.64 UR8, c[0][0x10]          ; out_bmsk (32 lanes)
+    ULDC.64 UR10, c[0][0x18]         ; out_ulea (u64)
+
+    ; Weak L1-cached LDG via [UR4.64 + R1 + 0x10] (skip 4 u32s = 16 bytes)
+    SHF.L.U32.W R1, R0, 2, RZ
+    LDG.E.32 R2, [UR4.64 + R1 + 0x10]
+
+    ; Store to shared mem at [UR12 + R0.X4 + 0x20] with UR12 = 0x40 (64 bytes)
+    UMOV UR12, 0x40
+    STS.32 [UR12 + R0.X4 + 0x20], R2
+    BAR.SYNC 0
+
+    ; Read back reversed lane (31 - lane_id) via [UR12 + R3.X4 + 0x20]
+    IADD3 R3, RZ, -R0, RZ
+    IADD3 R3, R3, 31, RZ
+    LDS.32 R4, [UR12 + R3.X4 + 0x20]
+
+    ; Consecutive FMUL/IADD3 sharing R5 to exercise `.reuse` hints + BB scheduler
+    MOV R5, 10
+    IADD3 R6, R4, R5, RZ
+    IADD3 R7, R6, R5, RZ
+    STG.E.32 [UR6.64 + R1], R7
+
+    ; BMSK(pos=0, width=lane_id): lane 0 -> 0, lane k -> (1<<k)-1
+    BMSK R8, RZ, R0
+    STG.E.32 [UR8.64 + R1], R8
+
+    ; ULEA + ULEA.HI.X: base 0x0000_0001_FFFF_FFE0 + (0x0000_0002_0000_0010 << 2)
+    ;   = 0x0000_0001_FFFF_FFE0 + 0x0000_0008_0000_0040 = 0x0000_000A_0000_0020
+    UMOV UR14, 0xFFFFFFE0
+    UMOV UR15, 0x00000001
+    UMOV UR16, 0x00000010
+    UMOV UR17, 0x00000002
+    ULEA UR18, UP0, UR16, UR14, 2
+    ULEA.HI.X UR19, UR16, UR15, UR17, 2, UP0
+    ISETP.EQ.U32.AND P0, PT, R0, RZ, PT
+    MOV R10, UR18
+    MOV R11, UR19
+    @P0 STG.E.64 [UR10.64], R10
+    EXIT
+"#;
+    let bc = assemble(src, Some(Arch::NvTuringSm75)).unwrap();
+    let kern = dev.load_kernel(&bc).unwrap();
+
+    let in_data: Vec<u32> = (0..36u32).map(|i| i * 7 + 3).collect();
+    let b_in = dev.alloc_buffer_ex(36 * 4, MemKind::HostCoherent).unwrap();
+    let b_out = dev.alloc_buffer_ex(32 * 4, MemKind::HostCoherent).unwrap();
+    let b_bmsk = dev.alloc_buffer_ex(32 * 4, MemKind::HostCoherent).unwrap();
+    let b_ulea = dev.alloc_buffer_ex(8, MemKind::HostCoherent).unwrap();
+    upload_slice(&b_in, &in_data);
+    b_out.memset(0, 0, 32 * 4).unwrap();
+    b_bmsk.memset(0, 0, 32 * 4).unwrap();
+    b_ulea.memset(0, 0, 8).unwrap();
+
+    let mut args = [0u8; 32];
+    args[0..8].copy_from_slice(&b_in.gpu_va().to_le_bytes());
+    args[8..16].copy_from_slice(&b_out.gpu_va().to_le_bytes());
+    args[16..24].copy_from_slice(&b_bmsk.gpu_va().to_le_bytes());
+    args[24..32].copy_from_slice(&b_ulea.gpu_va().to_le_bytes());
+
+    comp_q
+        .dispatch_sync(&kern, [1, 1, 1], [32, 1, 1], Some(&args), 5_000)
+        .unwrap();
+
+    let got_out: Vec<u32> = download_vec(&b_out, 32);
+    let got_bmsk: Vec<u32> = download_vec(&b_bmsk, 32);
+    let got_ulea: Vec<u64> = download_vec(&b_ulea, 1);
+
+    for lane in 0..32usize {
+        let rev = 31 - lane;
+        let exp_out = in_data[rev + 4] + 20;
+        assert_eq!(got_out[lane], exp_out, "UR+R LDG/LDS/STS/STG mismatch at lane {lane}");
+        let exp_bmsk = if lane == 0 { 0u32 } else { (1u32 << lane) - 1 };
+        assert_eq!(got_bmsk[lane], exp_bmsk, "BMSK(0, {lane}) mismatch");
+    }
+    assert_eq!(got_ulea[0], 0x0000_000A_0000_0020, "ULEA + ULEA.HI.X mismatch");
+}

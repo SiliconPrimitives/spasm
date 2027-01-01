@@ -208,6 +208,18 @@ pub enum MemScope {
     Sys = 3,
 }
 
+/// Memory ordering / cache policy on Turing (`SM 7.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MemOrder {
+    /// Read-only constant-cached global load (`LDG.E.CONSTANT`, scope=SYS, order=0).
+    Constant = 0,
+    /// Weak / L1-cached default global load/store (`LDG.E` / `STG.E`, scope=CTA, order=1).
+    Weak = 1,
+    /// Strong coherent load/store (`LDG.E.<CTA|GPU|SYS>` / `STG.E.<CTA|GPU|SYS>`, order=2).
+    Strong = 2,
+}
+
 /// Integer comparison mode for `ISETP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -758,6 +770,9 @@ pub fn encode_idp4a(
     s1_signed: bool,
     sched: Sched,
 ) -> Result<Inst, String> {
+    if matches!(s1, AluSrc::Imm32(_)) {
+        return Err("IDP4A src1 cannot be an immediate on SM75 (must be GPR, UGPR, or CBuf)".into());
+    }
     let mut i = Inst::default();
     encode_alu(&mut i, 0x026, Some(dst), Some(s0), Some(s1), Some(s2))?;
     i.set_bits(73, 73, s0_signed as u64);
@@ -1195,6 +1210,70 @@ pub fn encode_mufu(
     Ok(i)
 }
 
+/// Shared-memory / atomic index scaling stride on Turing (`SM 7.5`, bits 78..79).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum OffsetStride {
+    #[default]
+    X1 = 0,
+    X4 = 1,
+    X8 = 2,
+    X16 = 3,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ldg_u(
+    guard: Guard,
+    dst: u8,
+    addr_reg: u8,
+    addr_64: bool,
+    uaddr_reg: u8,
+    uaddr_64: bool,
+    offset: i32,
+    mem_type: MemType,
+    order: MemOrder,
+    scope: MemScope,
+    sched: Sched,
+) -> Inst {
+    let eff_scope = match order {
+        MemOrder::Constant => MemScope::Sys,
+        MemOrder::Weak => MemScope::Cta,
+        MemOrder::Strong => scope,
+    };
+    let mut i = Inst::default();
+    i.set_bits(0, 11, 0x981);
+    i.set_bits(16, 23, dst as u64);
+    i.set_bits(24, 31, addr_reg as u64);
+    i.set_bits(32, 37, (uaddr_reg & 0x3F) as u64);
+    i.set_bits(40, 63, (offset as u32 as u64) & 0xFF_FFFF);
+    i.set_bits(64, 66, 0); // rev_pred(PT) = 7 - 7 = 0
+    i.set_bits(72, 72, uaddr_64 as u64);
+    i.set_bits(73, 75, mem_type as u64);
+    i.set_bits(77, 78, eff_scope as u64);
+    i.set_bits(79, 80, order as u64);
+    i.set_bits(81, 83, 7); // pred_dst = PT
+    i.set_bits(84, 86, 1); // Normal eviction
+    i.set_bits(90, 90, addr_64 as u64);
+    i.set_bits(91, 91, 1); // SM75 UGPR mode
+    i.set_pred(guard.pred, guard.inv);
+    i.set_sched(sched);
+    i
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ldg_ex(
+    guard: Guard,
+    dst: u8,
+    addr_reg: u8,
+    offset: i32,
+    mem_type: MemType,
+    order: MemOrder,
+    scope: MemScope,
+    sched: Sched,
+) -> Inst {
+    encode_ldg_u(guard, dst, addr_reg, true, 63, true, offset, mem_type, order, scope, sched)
+}
+
 pub fn encode_ldg(
     guard: Guard,
     dst: u8,
@@ -1204,24 +1283,63 @@ pub fn encode_ldg(
     scope: MemScope,
     sched: Sched,
 ) -> Inst {
+    encode_ldg_ex(guard, dst, addr_reg, offset, mem_type, MemOrder::Strong, scope, sched)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_stg_u(
+    guard: Guard,
+    addr_reg: u8,
+    addr_64: bool,
+    uaddr_reg: u8,
+    uaddr_64: bool,
+    offset: i32,
+    data_reg: u8,
+    mem_type: MemType,
+    order: MemOrder,
+    scope: MemScope,
+    sched: Sched,
+) -> Inst {
+    let eff_scope = match order {
+        MemOrder::Constant => MemScope::Cta,
+        MemOrder::Weak => MemScope::Cta,
+        MemOrder::Strong => scope,
+    };
+    let eff_order = if order == MemOrder::Constant {
+        MemOrder::Weak
+    } else {
+        order
+    };
     let mut i = Inst::default();
-    i.set_bits(0, 11, 0x981);
-    i.set_bits(16, 23, dst as u64);
+    i.set_bits(0, 11, 0x986);
     i.set_bits(24, 31, addr_reg as u64);
-    i.set_bits(32, 37, 63); // URZ
+    i.set_bits(32, 39, data_reg as u64);
     i.set_bits(40, 63, (offset as u32 as u64) & 0xFF_FFFF);
-    i.set_bits(64, 66, 0); // rev_pred(PT) = 7 - 7 = 0
-    i.set_bits(72, 72, 1); // ureg_addr 64-bit
+    i.set_bits(64, 69, (uaddr_reg & 0x3F) as u64);
+    i.set_bits(72, 72, uaddr_64 as u64);
     i.set_bits(73, 75, mem_type as u64);
-    i.set_bits(77, 78, scope as u64);
-    i.set_bits(79, 80, 2); // Strong
-    i.set_bits(81, 83, 7); // pred_dst = PT
+    i.set_bits(77, 78, eff_scope as u64);
+    i.set_bits(79, 80, eff_order as u64);
     i.set_bits(84, 86, 1); // Normal eviction
-    i.set_bits(90, 90, 1); // reg_addr 64-bit
+    i.set_bits(90, 90, addr_64 as u64);
     i.set_bits(91, 91, 1); // SM75 UGPR mode
     i.set_pred(guard.pred, guard.inv);
     i.set_sched(sched);
     i
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_stg_ex(
+    guard: Guard,
+    addr_reg: u8,
+    offset: i32,
+    data_reg: u8,
+    mem_type: MemType,
+    order: MemOrder,
+    scope: MemScope,
+    sched: Sched,
+) -> Inst {
+    encode_stg_u(guard, addr_reg, true, 63, true, offset, data_reg, mem_type, order, scope, sched)
 }
 
 pub fn encode_stg(
@@ -1233,18 +1351,28 @@ pub fn encode_stg(
     scope: MemScope,
     sched: Sched,
 ) -> Inst {
+    encode_stg_ex(guard, addr_reg, offset, data_reg, mem_type, MemOrder::Strong, scope, sched)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_lds_u(
+    guard: Guard,
+    dst: u8,
+    addr_reg: u8,
+    uaddr_reg: u8,
+    stride: OffsetStride,
+    offset: i32,
+    mem_type: MemType,
+    sched: Sched,
+) -> Inst {
     let mut i = Inst::default();
-    i.set_bits(0, 11, 0x986);
+    i.set_bits(0, 11, 0x984);
+    i.set_bits(16, 23, dst as u64);
     i.set_bits(24, 31, addr_reg as u64);
-    i.set_bits(32, 39, data_reg as u64);
+    i.set_bits(32, 37, (uaddr_reg & 0x3F) as u64);
     i.set_bits(40, 63, (offset as u32 as u64) & 0xFF_FFFF);
-    i.set_bits(64, 69, 63); // URZ
-    i.set_bits(72, 72, 1); // ureg_addr 64-bit
     i.set_bits(73, 75, mem_type as u64);
-    i.set_bits(77, 78, scope as u64);
-    i.set_bits(79, 80, 2); // Strong
-    i.set_bits(84, 86, 1); // Normal eviction
-    i.set_bits(90, 90, 1); // reg_addr 64-bit
+    i.set_bits(78, 79, stride as u64);
     i.set_bits(91, 91, 1); // SM75 UGPR mode
     i.set_pred(guard.pred, guard.inv);
     i.set_sched(sched);
@@ -1259,13 +1387,28 @@ pub fn encode_lds(
     mem_type: MemType,
     sched: Sched,
 ) -> Inst {
+    encode_lds_u(guard, dst, addr_reg, 63, OffsetStride::X1, offset, mem_type, sched)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sts_u(
+    guard: Guard,
+    addr_reg: u8,
+    uaddr_reg: u8,
+    stride: OffsetStride,
+    offset: i32,
+    data_reg: u8,
+    mem_type: MemType,
+    sched: Sched,
+) -> Inst {
     let mut i = Inst::default();
-    i.set_bits(0, 11, 0x984);
-    i.set_bits(16, 23, dst as u64);
+    i.set_bits(0, 11, 0x988);
     i.set_bits(24, 31, addr_reg as u64);
-    i.set_bits(32, 37, 63); // URZ
+    i.set_bits(32, 39, data_reg as u64);
     i.set_bits(40, 63, (offset as u32 as u64) & 0xFF_FFFF);
+    i.set_bits(64, 69, (uaddr_reg & 0x3F) as u64);
     i.set_bits(73, 75, mem_type as u64);
+    i.set_bits(78, 79, stride as u64);
     i.set_bits(91, 91, 1); // SM75 UGPR mode
     i.set_pred(guard.pred, guard.inv);
     i.set_sched(sched);
@@ -1280,17 +1423,7 @@ pub fn encode_sts(
     mem_type: MemType,
     sched: Sched,
 ) -> Inst {
-    let mut i = Inst::default();
-    i.set_bits(0, 11, 0x988);
-    i.set_bits(24, 31, addr_reg as u64);
-    i.set_bits(32, 39, data_reg as u64);
-    i.set_bits(40, 63, (offset as u32 as u64) & 0xFF_FFFF);
-    i.set_bits(64, 69, 63); // URZ
-    i.set_bits(73, 75, mem_type as u64);
-    i.set_bits(91, 91, 1); // SM75 UGPR mode
-    i.set_pred(guard.pred, guard.inv);
-    i.set_sched(sched);
-    i
+    encode_sts_u(guard, addr_reg, 63, OffsetStride::X1, offset, data_reg, mem_type, sched)
 }
 
 // =========================================================================
@@ -2497,24 +2630,94 @@ pub fn disassemble_inst(inst: Inst) -> String {
         0x992 => format!("MEMBAR.{}", fmt_mem_scope(inst.get_bits(76, 78))),
         0x981 => {
             let mt = fmt_mem_type(inst.get_bits(73, 75));
-            let sc = fmt_mem_scope(inst.get_bits(77, 78));
-            let mem = fmt_mem_off(format!("{}.64", fmt_reg(s0_r)), inst.get_bits(40, 63));
-            format!("LDG.E.{mt}.{sc} {}, {mem}", fmt_reg(dst))
+            let ord = inst.get_bits(79, 80);
+            let ur = inst.get_bits(32, 37) as u8;
+            let r64 = inst.get_bits(90, 90) != 0;
+            let base = if ur != 63 {
+                if s0_r != 255 {
+                    format!("{}.64 + {}", fmt_ureg(ur), fmt_reg(s0_r))
+                } else {
+                    format!("{}.64", fmt_ureg(ur))
+                }
+            } else if r64 {
+                format!("{}.64", fmt_reg(s0_r))
+            } else {
+                fmt_reg(s0_r)
+            };
+            let mem = fmt_mem_off(base, inst.get_bits(40, 63));
+            match ord {
+                0 => format!("LDG.E.{mt}.CONSTANT {}, {mem}", fmt_reg(dst)),
+                1 => format!("LDG.E.{mt} {}, {mem}", fmt_reg(dst)),
+                _ => {
+                    let sc = fmt_mem_scope(inst.get_bits(77, 78));
+                    format!("LDG.E.{mt}.{sc} {}, {mem}", fmt_reg(dst))
+                }
+            }
         }
         0x986 => {
             let mt = fmt_mem_type(inst.get_bits(73, 75));
-            let sc = fmt_mem_scope(inst.get_bits(77, 78));
-            let mem = fmt_mem_off(format!("{}.64", fmt_reg(s0_r)), inst.get_bits(40, 63));
-            format!("STG.E.{mt}.{sc} {mem}, {}", fmt_reg(s1_r))
+            let ord = inst.get_bits(79, 80);
+            let ur = inst.get_bits(64, 69) as u8;
+            let r64 = inst.get_bits(90, 90) != 0;
+            let base = if ur != 63 {
+                if s0_r != 255 {
+                    format!("{}.64 + {}", fmt_ureg(ur), fmt_reg(s0_r))
+                } else {
+                    format!("{}.64", fmt_ureg(ur))
+                }
+            } else if r64 {
+                format!("{}.64", fmt_reg(s0_r))
+            } else {
+                fmt_reg(s0_r)
+            };
+            let mem = fmt_mem_off(base, inst.get_bits(40, 63));
+            if ord == 1 {
+                format!("STG.E.{mt} {mem}, {}", fmt_reg(s1_r))
+            } else {
+                let sc = fmt_mem_scope(inst.get_bits(77, 78));
+                format!("STG.E.{mt}.{sc} {mem}, {}", fmt_reg(s1_r))
+            }
         }
         0x984 => {
             let mt = fmt_mem_type(inst.get_bits(73, 75));
-            let mem = fmt_mem_off(fmt_reg(s0_r), inst.get_bits(40, 63));
+            let ur = inst.get_bits(32, 37) as u8;
+            let stride = match inst.get_bits(78, 79) {
+                1 => ".X4",
+                2 => ".X8",
+                3 => ".X16",
+                _ => "",
+            };
+            let base = if ur != 63 {
+                if s0_r != 255 {
+                    format!("{} + {}{stride}", fmt_ureg(ur), fmt_reg(s0_r))
+                } else {
+                    fmt_ureg(ur)
+                }
+            } else {
+                format!("{}{stride}", fmt_reg(s0_r))
+            };
+            let mem = fmt_mem_off(base, inst.get_bits(40, 63));
             format!("LDS.{mt} {}, {mem}", fmt_reg(dst))
         }
         0x988 => {
             let mt = fmt_mem_type(inst.get_bits(73, 75));
-            let mem = fmt_mem_off(fmt_reg(s0_r), inst.get_bits(40, 63));
+            let ur = inst.get_bits(64, 69) as u8;
+            let stride = match inst.get_bits(78, 79) {
+                1 => ".X4",
+                2 => ".X8",
+                3 => ".X16",
+                _ => "",
+            };
+            let base = if ur != 63 {
+                if s0_r != 255 {
+                    format!("{} + {}{stride}", fmt_ureg(ur), fmt_reg(s0_r))
+                } else {
+                    fmt_ureg(ur)
+                }
+            } else {
+                format!("{}{stride}", fmt_reg(s0_r))
+            };
+            let mem = fmt_mem_off(base, inst.get_bits(40, 63));
             format!("STS.{mt} {mem}, {}", fmt_reg(s1_r))
         }
         0x983 => {

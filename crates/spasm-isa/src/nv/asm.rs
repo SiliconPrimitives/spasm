@@ -7,15 +7,16 @@ use crate::nv::sm75::{
     encode_brev, encode_cs2r, encode_exit, encode_f2f, encode_f2i, encode_fadd, encode_ffma,
     encode_flo, encode_fmnmx, encode_fmul, encode_frnd, encode_fsetp, encode_hadd2, encode_hfma2,
     encode_hmul2, encode_hset2, encode_hsetp2, encode_i2f, encode_iabs, encode_iadd3_full,
-    encode_idp4a, encode_imad, encode_imnmx, encode_isetp, encode_ldc, encode_ldg, encode_ldl,
-    encode_lds, encode_lea_full, encode_lop3, encode_match, encode_membar, encode_mov,
+    encode_idp4a, encode_imad, encode_imnmx, encode_isetp, encode_ldc, encode_ldg_u, encode_ldl,
+    encode_lds_u, encode_lea_full, encode_lop3, encode_match, encode_membar, encode_mov,
     encode_mufu, encode_nop, encode_plop3, encode_popc, encode_prmt, encode_r2ur, encode_red,
-    encode_s2r, encode_s2ur, encode_sel, encode_sgxt, encode_shf, encode_shfl, encode_stg,
-    encode_stl, encode_sts, encode_ubmsk, encode_ubrev, encode_uflo, encode_uiadd3_full,
+    encode_s2r, encode_s2ur, encode_sel, encode_sgxt, encode_shf, encode_shfl, encode_stg_u,
+    encode_stl, encode_sts_u, encode_ubmsk, encode_ubrev, encode_uflo, encode_uiadd3_full,
     encode_uimad, encode_uisetp, encode_uldc, encode_uldcg, encode_ulea_full, encode_ulop3,
     encode_umov, encode_upopc, encode_uprmt, encode_usel, encode_usgxt, encode_ushf, encode_uvote,
     encode_vote, encode_warpsync, parse_special_reg, AluSrc, AtomOp, AtomType, FloatCmp, Guard,
-    Inst, IntCmp, MemScope, MemType, MufuOp, PredCombine, RndMode, Sched, ShflOp, Swizzle, VoteOp,
+    Inst, IntCmp, MemOrder, MemScope, MemType, MufuOp, OffsetStride, PredCombine, RndMode, Sched,
+    ShflOp, Swizzle, VoteOp,
 };
 use crate::{Arch, Builder};
 use std::collections::HashMap;
@@ -272,6 +273,103 @@ fn parse_umem_operand(tok: &str) -> Result<(u8, i32), String> {
     Ok((reg, offset))
 }
 
+/// Parsed Turing memory operand supporting `[Raddr.64 + off]`, `[URaddr.64 + Roff + off]`,
+/// `[URaddr + Roff.X4 + off]`, and `[Raddr.X4 + off]`.
+struct ParsedMemOp {
+    reg: u8,
+    reg_64: bool,
+    ureg: u8,
+    ureg_64: bool,
+    stride: OffsetStride,
+    offset: i32,
+}
+
+fn parse_mem_operand_ex(tok: &str, default_global: bool) -> Result<ParsedMemOp, String> {
+    let t = tok.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("expected memory operand [...], got '{t}'"))?
+        .trim();
+
+    // Split on top-level '+' and '-' into signed terms.
+    let mut terms: Vec<(bool, &str)> = Vec::new();
+    let mut neg = false;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        if ch == '+' || ch == '-' {
+            let part = inner[start..i].trim();
+            if !part.is_empty() {
+                terms.push((neg, part));
+            }
+            neg = ch == '-';
+            start = i + 1;
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        terms.push((neg, tail));
+    }
+
+    let mut reg = 255u8;
+    let mut reg_64 = false;
+    let mut ureg = 63u8;
+    let mut ureg_64 = false;
+    let mut stride = OffsetStride::X1;
+    let mut offset: i64 = 0;
+
+    for (is_neg, raw) in terms {
+        let up = raw.to_ascii_uppercase();
+        if !is_neg && (up.starts_with("UR") || up == "URZ") {
+            let (base, is64) = if let Some(b) = raw.strip_suffix(".64") {
+                (b, true)
+            } else {
+                (raw, default_global)
+            };
+            ureg = parse_ugpr(base)?;
+            ureg_64 = is64;
+        } else if !is_neg && (up.starts_with('R') || up == "RZ") {
+            let mut base = raw;
+            let mut is64 = false;
+            if let Some(b) = base.strip_suffix(".64") {
+                base = b;
+                is64 = true;
+            } else if let Some(b) = base.strip_suffix(".X4").or_else(|| base.strip_suffix(".x4")) {
+                base = b;
+                stride = OffsetStride::X4;
+            } else if let Some(b) = base.strip_suffix(".X8").or_else(|| base.strip_suffix(".x8")) {
+                base = b;
+                stride = OffsetStride::X8;
+            } else if let Some(b) = base.strip_suffix(".X16").or_else(|| base.strip_suffix(".x16")) {
+                base = b;
+                stride = OffsetStride::X16;
+            }
+            reg = parse_gpr(base)?;
+            reg_64 = is64;
+        } else {
+            let v = parse_i64(raw)?;
+            offset += if is_neg { -v } else { v };
+        }
+    }
+
+    if default_global && ureg == 63 {
+        // When UGPR is URZ (unused), Mesa NAK sets ureg_64 = true so GPR can be 64-bit.
+        ureg_64 = true;
+        if reg != 255 {
+            reg_64 = true;
+        }
+    }
+
+    Ok(ParsedMemOp {
+        reg,
+        reg_64,
+        ureg,
+        ureg_64,
+        stride,
+        offset: offset as i32,
+    })
+}
+
 /// Parse `[R4.64]`, `[R4.64 + 0x10]`, `[R4]`, `[R4 + 16]`.
 fn parse_mem_operand(tok: &str) -> Result<(u8, i32), String> {
     let t = tok.trim();
@@ -332,6 +430,93 @@ fn is_zero_slot(slot: u16) -> bool {
     slot == 255 || slot == UREG_SLOT_BASE + 63
 }
 
+/// SM 7.5 execution pipe class for exact RAW/WAW stall calculation (from MIT Mesa NAK).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pipe {
+    Alu,
+    Fma,
+    Fp16,
+    Udp,
+    Uldc,
+    Umov,
+    R2ur,
+    Decoupled,
+}
+
+impl Pipe {
+    fn of_op(base_op: &str) -> Self {
+        match base_op {
+            "FADD" | "FMUL" | "FFMA" | "IMAD" | "IDP4A" | "DP4A" => Pipe::Fma,
+            "HADD2" | "HFMA2" | "HMUL2" | "HSET2" | "HSETP2" => Pipe::Fp16,
+            "ULDC" | "ULDCG" | "UVOTE" => Pipe::Uldc,
+            "UMOV" => Pipe::Umov,
+            "S2UR" | "R2UR" => Pipe::R2ur,
+            "UIADD3" | "UIMAD" | "ULOP3" | "USHF" | "ULEA" | "UBMSK" | "USGXT" | "UFLO"
+            | "UBREV" | "UPOPC" | "UPRMT" | "USEL" | "UISETP" | "UPLOP3" => Pipe::Udp,
+            "LDG" | "STG" | "LDS" | "STS" | "LDL" | "STL" | "LDC" | "ATOMS" | "ATOMG" | "RED"
+            | "MUFU" | "SHFL" | "F2F" | "F2I" | "I2F" | "FRND" | "POPC" | "FLO" | "BREV"
+            | "MATCH" | "S2R" | "BAR" | "MEMBAR" | "WARPSYNC" | "BRA" | "EXIT" => Pipe::Decoupled,
+            _ => Pipe::Alu,
+        }
+    }
+
+    fn raw_latency(writer: Pipe, reader: Pipe) -> u8 {
+        match writer {
+            Pipe::Alu => match reader {
+                Pipe::Alu => 4,
+                Pipe::Fma => 5,
+                Pipe::Fp16 | Pipe::Decoupled | Pipe::R2ur => 6,
+                _ => 5,
+            },
+            Pipe::Fma => match reader {
+                Pipe::Fma => 4,
+                Pipe::Alu => 5,
+                Pipe::Fp16 | Pipe::Decoupled | Pipe::R2ur => 6,
+                _ => 5,
+            },
+            Pipe::Fp16 => match reader {
+                Pipe::Fp16 => 6,
+                _ => 8,
+            },
+            Pipe::Udp => match reader {
+                Pipe::Udp => 4,
+                Pipe::Alu | Pipe::Fma | Pipe::Fp16 => 6,
+                Pipe::Umov => 7,
+                Pipe::Decoupled | Pipe::R2ur => 9,
+                Pipe::Uldc => 12,
+            },
+            Pipe::Uldc | Pipe::Umov => match reader {
+                Pipe::Uldc => 5,
+                _ => 2,
+            },
+            Pipe::R2ur => 2,
+            Pipe::Decoupled => 1,
+        }
+    }
+
+    /// Exact SM 7.5 WAW latency between fixed-latency pipes (from MIT Mesa NAK).
+    fn waw_latency(w1: Pipe, w2: Pipe, w2_predicated: bool) -> u8 {
+        match (w1, w2) {
+            (Pipe::Udp, Pipe::Umov | Pipe::Uldc) => 7,
+            (Pipe::Udp, Pipe::R2ur) => if w2_predicated { 10 } else { 6 },
+            (Pipe::Uldc | Pipe::Umov, Pipe::R2ur) => 4,
+            (Pipe::R2ur, Pipe::Udp | Pipe::Umov | Pipe::Uldc | Pipe::R2ur) => 2,
+            (Pipe::Fp16, Pipe::Alu | Pipe::Fma) => 4,
+            (_, Pipe::Decoupled) => Pipe::raw_latency(w1, Pipe::Decoupled),
+            _ => 1,
+        }
+    }
+
+    /// Exact SM 7.5 WAR latency between fixed-latency pipes (from MIT Mesa NAK).
+    fn war_latency(reader: Pipe, writer: Pipe) -> u8 {
+        match (reader, writer) {
+            (Pipe::Udp, Pipe::Umov | Pipe::Uldc) => 3,
+            (Pipe::Alu | Pipe::Fma, Pipe::Fp16 | Pipe::Decoupled) => 2,
+            _ => 1,
+        }
+    }
+}
+
 /// Lightweight dependency tracker for automatic Turing `sm_75` barrier/stall scheduling.
 /// Tracks both vector GPRs (`0..254`, `255=RZ`) and uniform GPRs (`256..318`, `319=URZ`),
 /// plus vector predicates (`0..6`, `7=PT`) and uniform predicates (`8..14`, `15=UPT`).
@@ -342,10 +527,13 @@ struct AutoSched {
     reg_rd_bar: [u8; 320],
     /// Next rotating scoreboard barrier index (`0..6`).
     next_bar: u8,
-    /// Last instructions' fixed-latency destination slots `(base_slot, count, cycles_needed)`.
-    prev_writes: Vec<(u16, u8, u8)>,
-    /// Pending predicate (`0..7`) and uniform predicate (`8..15`) writes needing stalls.
-    pred_pending: [u8; 16],
+    /// Pending fixed-latency writes: `(base_slot, count, elapsed_cycles, writer_pipe)`.
+    prev_writes: Vec<(u16, u8, u8, Pipe)>,
+    /// Pending fixed-latency reads for non-trivial WAR hazards (`Udp -> Umov/Uldc = 3`,
+    /// `Alu/Fma -> Fp16/Decoupled = 2`): `(base_slot, count, elapsed_cycles, reader_pipe)`.
+    prev_reads: Vec<(u16, u8, u8, Pipe)>,
+    /// Pending predicate (`0..7`) and uniform predicate (`8..15`) writes: `(rem_alu, rem_guard)`.
+    pred_pending: [(u8, u8); 16],
 }
 
 impl AutoSched {
@@ -355,7 +543,8 @@ impl AutoSched {
             reg_rd_bar: [0; 320],
             next_bar: 0,
             prev_writes: Vec::new(),
-            pred_pending: [0; 16],
+            prev_reads: Vec::new(),
+            pred_pending: [(0, 0); 16],
         }
     }
 
@@ -369,11 +558,27 @@ impl AutoSched {
 
     fn max_pending_fixed_stall(&self) -> u8 {
         let mut s = 0u8;
-        for &(_, _, cyc) in &self.prev_writes {
-            s = s.max(cyc);
+        for &(_, _, elapsed, wpipe) in &self.prev_writes {
+            let worst: u8 = match wpipe {
+                Pipe::Alu | Pipe::Fma => 6,
+                Pipe::Fp16 => 8,
+                Pipe::Udp => 12,
+                Pipe::Uldc | Pipe::Umov => 5,
+                Pipe::R2ur => 2,
+                Pipe::Decoupled => 1,
+            };
+            s = s.max(worst.saturating_sub(elapsed));
         }
-        for &p in &self.pred_pending {
-            s = s.max(p);
+        for &(_, _, elapsed, rpipe) in &self.prev_reads {
+            let worst: u8 = match rpipe {
+                Pipe::Udp => 3,
+                Pipe::Alu | Pipe::Fma => 2,
+                _ => 1,
+            };
+            s = s.max(worst.saturating_sub(elapsed));
+        }
+        for &(pa, pg) in &self.pred_pending {
+            s = s.max(pa).max(pg);
         }
         s
     }
@@ -392,7 +597,8 @@ impl AutoSched {
         self.reg_wr_bar = [0; 320];
         self.reg_rd_bar = [0; 320];
         self.prev_writes.clear();
-        self.pred_pending = [0; 16];
+        self.prev_reads.clear();
+        self.pred_pending = [(0, 0); 16];
     }
 
     fn alloc_bar(&mut self) -> (u8, u8) {
@@ -440,42 +646,67 @@ impl AutoSched {
         read_regs: &[(u16, u8)],
         write_regs: &[(u16, u8)],
         pred_reads: &[u8],
+        reader_pipe: Pipe,
         is_decoupled: bool,
+        pred_needs_disp_lat: bool,
     ) -> u8 {
         let mut stall = 0u8;
         if guard.pred < 7 {
-            stall = stall.max(self.pred_pending[guard.pred as usize]);
+            stall = stall.max(self.pred_pending[guard.pred as usize].1);
         }
         for &p in pred_reads {
             if p < 7 || (p >= UPRED_SLOT_BASE && p < UPRED_SLOT_BASE + 7) {
-                stall = stall.max(self.pred_pending[p as usize]);
+                let (pa, pg) = self.pred_pending[p as usize];
+                let need = if pred_needs_disp_lat { pg } else { pa };
+                stall = stall.max(need);
             }
         }
-        // On Turing SM 7.5, Coupled -> Decoupled RAW and WAW both require 6 cycles
-        // (whereas Coupled -> Coupled RAW requires 4..5 cycles).
-        let extra = if is_decoupled { 1u8 } else { 0u8 };
         for &(rbase, rcnt) in read_regs {
             if is_zero_slot(rbase) {
                 continue;
             }
             let r_end = rbase.saturating_add(rcnt as u16);
-            for &(wbase, wcnt, cyc) in &self.prev_writes {
+            for &(wbase, wcnt, elapsed, wpipe) in &self.prev_writes {
                 let w_end = wbase.saturating_add(wcnt as u16);
                 if rbase < w_end && wbase < r_end {
-                    stall = stall.max(cyc.saturating_add(extra));
+                    let lat = Pipe::raw_latency(wpipe, reader_pipe);
+                    stall = stall.max(lat.saturating_sub(elapsed));
                 }
             }
         }
-        if is_decoupled {
-            for &(dbase, dcnt) in write_regs {
-                if is_zero_slot(dbase) {
-                    continue;
+        let w2_pred = guard.pred < 7;
+        for &(dbase, dcnt) in write_regs {
+            if is_zero_slot(dbase) {
+                continue;
+            }
+            let d_end = dbase.saturating_add(dcnt as u16);
+            // Fixed-latency WAW hazards (e.g. Udp -> Umov/Uldc = 7, Udp -> R2UR = 6/10,
+            // Fp16 -> Alu/Fma = 4, and any fixed write -> Decoupled).
+            for &(wbase, wcnt, elapsed, wpipe) in &self.prev_writes {
+                let w_end = wbase.saturating_add(wcnt as u16);
+                if dbase < w_end && wbase < d_end {
+                    let mut lat = Pipe::waw_latency(wpipe, reader_pipe, w2_pred);
+                    if is_decoupled {
+                        lat = lat.max(Pipe::raw_latency(wpipe, Pipe::Decoupled));
+                    }
+                    if lat > 1 {
+                        stall = stall.max(lat.saturating_sub(elapsed));
+                    }
                 }
-                let d_end = dbase.saturating_add(dcnt as u16);
-                for &(wbase, wcnt, cyc) in &self.prev_writes {
-                    let w_end = wbase.saturating_add(wcnt as u16);
-                    if dbase < w_end && wbase < d_end {
-                        stall = stall.max(cyc.saturating_add(1));
+            }
+            // Fixed-latency WAR hazards (e.g. Udp read -> Umov/Uldc write = 3,
+            // Alu/Fma read -> Fp16/Decoupled write = 2).
+            let eff_writer_pipe = if is_decoupled {
+                Pipe::Decoupled
+            } else {
+                reader_pipe
+            };
+            for &(rbase, rcnt, elapsed, rpipe) in &self.prev_reads {
+                let r_end = rbase.saturating_add(rcnt as u16);
+                if dbase < r_end && rbase < d_end {
+                    let lat = Pipe::war_latency(rpipe, eff_writer_pipe);
+                    if lat > 1 {
+                        stall = stall.max(lat.saturating_sub(elapsed));
                     }
                 }
             }
@@ -484,16 +715,32 @@ impl AutoSched {
     }
 
     fn advance_cycles(&mut self, cyc: u8) {
-        self.prev_writes.retain_mut(|(_, _, rem)| {
-            *rem = rem.saturating_sub(cyc);
-            *rem > 0
+        self.prev_writes.retain_mut(|(_, _, elapsed, _)| {
+            *elapsed = elapsed.saturating_add(cyc);
+            *elapsed < 15
         });
-        for p in &mut self.pred_pending {
-            *p = p.saturating_sub(cyc);
+        self.prev_reads.retain_mut(|(_, _, elapsed, _)| {
+            *elapsed = elapsed.saturating_add(cyc);
+            *elapsed < 4
+        });
+        for (pa, pg) in &mut self.pred_pending {
+            *pa = pa.saturating_sub(cyc);
+            *pg = pg.saturating_sub(cyc);
         }
     }
 
-    fn record_fixed_write(&mut self, base: u16, cnt: u8, latency: u8) {
+    fn record_fixed_reads(&mut self, read_regs: &[(u16, u8)], pipe: Pipe) {
+        if !matches!(pipe, Pipe::Udp | Pipe::Alu | Pipe::Fma) {
+            return;
+        }
+        for &(base, cnt) in read_regs {
+            if !is_zero_slot(base) {
+                self.prev_reads.push((base, cnt, 0, pipe));
+            }
+        }
+    }
+
+    fn record_fixed_write(&mut self, base: u16, cnt: u8, pipe: Pipe) {
         if is_zero_slot(base) {
             return;
         }
@@ -501,7 +748,7 @@ impl AutoSched {
         for r in base..base.saturating_add(cnt as u16).min(limit) {
             self.reg_wr_bar[r as usize] = 0;
         }
-        self.prev_writes.push((base, cnt, latency));
+        self.prev_writes.push((base, cnt, 0, pipe));
     }
 
     fn record_var_write(&mut self, base: u16, cnt: u8) -> (u8, u8) {
@@ -539,9 +786,9 @@ impl AutoSched {
         (Some(b), reuse_wt)
     }
 
-    fn record_pred_write(&mut self, pred: u8, latency: u8) {
+    fn record_pred_write(&mut self, pred: u8, alu_lat: u8, guard_lat: u8) {
         if pred < 7 || (pred >= UPRED_SLOT_BASE && pred < UPRED_SLOT_BASE + 7) {
-            self.pred_pending[pred as usize] = latency;
+            self.pred_pending[pred as usize] = (alu_lat, guard_lat);
         }
     }
 }
@@ -553,6 +800,455 @@ enum Emitted {
         sched: Sched,
         label_id: u32,
     },
+}
+
+/// Memory ordering class used by the basic-block instruction scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemClass {
+    None,
+    GlobalLoad,
+    GlobalStore,
+    SharedLoad,
+    SharedStore,
+    LocalLoad,
+    LocalStore,
+    Barrier,
+}
+
+impl MemClass {
+    fn of_op(base_op: &str) -> Self {
+        match base_op {
+            "LDG" | "ULDCG" => MemClass::GlobalLoad,
+            "STG" | "ATOMG" | "RED" => MemClass::GlobalStore,
+            "LDS" => MemClass::SharedLoad,
+            "STS" | "ATOMS" => MemClass::SharedStore,
+            "LDL" => MemClass::LocalLoad,
+            "STL" => MemClass::LocalStore,
+            "CS2R" | "BAR" | "MEMBAR" | "WARPSYNC" | "BRA" | "EXIT" | "NOP" => MemClass::Barrier,
+            _ => MemClass::None,
+        }
+    }
+
+    fn conflicts(a: MemClass, b: MemClass) -> bool {
+        use MemClass::*;
+        match (a, b) {
+            (Barrier, _) | (_, Barrier) => true,
+            (GlobalStore, GlobalLoad | GlobalStore) | (GlobalLoad, GlobalStore) => true,
+            (SharedStore, SharedLoad | SharedStore) | (SharedLoad, SharedStore) => true,
+            (LocalStore, LocalLoad | LocalStore) | (LocalLoad, LocalStore) => true,
+            _ => false,
+        }
+    }
+}
+
+struct ParsedInst {
+    item: Emitted,
+    guard: Guard,
+    base_op: String,
+    pipe: Pipe,
+    mem_class: MemClass,
+    reads: Vec<(u16, u8)>,
+    pred_reads: Vec<u8>,
+    fixed_write: Option<(u16, u8, u8)>,
+    var_write: Option<(u16, u8)>,
+    decoupled_read: bool,
+    drain_all: bool,
+    pred_writes: Vec<(u8, u8)>,
+    manual_sched: Option<Sched>,
+}
+
+impl ParsedInst {
+    fn is_schedulable(&self) -> bool {
+        self.manual_sched.is_none() && !self.drain_all && self.mem_class != MemClass::Barrier
+    }
+
+    fn is_decoupled(&self) -> bool {
+        self.var_write.is_some() || self.decoupled_read
+    }
+
+    fn write_ranges(&self) -> Vec<(u16, u8)> {
+        let mut out = Vec::with_capacity(2);
+        if let Some((base, cnt, _)) = self.fixed_write {
+            if !is_zero_slot(base) {
+                out.push((base, cnt));
+            }
+        }
+        if let Some((base, cnt)) = self.var_write {
+            if !is_zero_slot(base) && !out.iter().any(|&(b, c)| b == base && c == cnt) {
+                out.push((base, cnt));
+            }
+        }
+        out
+    }
+
+    fn pred_needs_disp_lat(&self) -> bool {
+        // On SM 7.5, VOTE/UVOTE (CoupledDisp), FP16, and Decoupled ops read source predicates
+        // with 12-cycle (14 for FP16 writer) latency rather than 4-cycle CoupledAlu latency.
+        self.is_decoupled()
+            || matches!(self.pipe, Pipe::Fp16 | Pipe::Decoupled | Pipe::Uldc)
+            || self.base_op == "VOTE"
+    }
+
+    fn all_pred_reads(&self) -> Vec<(u8, bool)> {
+        // (pred_slot, needs_guard_latency)
+        let mut out = Vec::with_capacity(self.pred_reads.len() + 1);
+        if self.guard.pred < 7 {
+            out.push((self.guard.pred, true));
+        }
+        let disp_pred = self.pred_needs_disp_lat();
+        for &p in &self.pred_reads {
+            if p < 7 || (p >= UPRED_SLOT_BASE && p < UPRED_SLOT_BASE + 7) {
+                out.push((p, disp_pred));
+            }
+        }
+        out
+    }
+
+    fn sched_raw_latency(&self, reader: &ParsedInst) -> u8 {
+        if self.var_write.is_some() {
+            match self.base_op.as_str() {
+                "LDG" | "LDL" | "ATOMG" => 24,
+                "LDS" | "LDC" | "ATOMS" => 16,
+                _ => 12,
+            }
+        } else {
+            Pipe::raw_latency(self.pipe, reader.pipe)
+        }
+    }
+}
+
+enum ParsedEntry {
+    Label(usize, u32),
+    Inst(ParsedInst),
+}
+
+fn ranges_overlap(a: (u16, u8), b: (u16, u8)) -> bool {
+    if is_zero_slot(a.0) || is_zero_slot(b.0) {
+        return false;
+    }
+    let a_end = a.0.saturating_add(a.1 as u16);
+    let b_end = b.0.saturating_add(b.1 as u16);
+    a.0 < b_end && b.0 < a_end
+}
+
+fn any_range_overlaps(xs: &[(u16, u8)], ys: &[(u16, u8)]) -> bool {
+    for &x in xs {
+        for &y in ys {
+            if ranges_overlap(x, y) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Basic-block list scheduler for Turing `sm_75`: builds exact RAW/WAR/WAW + predicate +
+/// memory-ordering DAG edges and schedules instructions to hoist loads & predicates and
+/// fill fixed/variable latency slots with independent ALU/UALU work.
+fn list_schedule_slice(block: &mut [ParsedInst]) {
+    let n = block.len();
+    if n < 2 {
+        return;
+    }
+
+    let writes: Vec<Vec<(u16, u8)>> = block.iter().map(|i| i.write_ranges()).collect();
+    let pred_reads: Vec<Vec<(u8, bool)>> = block.iter().map(|i| i.all_pred_reads()).collect();
+    let pred_writes: Vec<Vec<u8>> = block
+        .iter()
+        .map(|i| {
+            i.pred_writes
+                .iter()
+                .map(|&(p, _)| p)
+                .filter(|&p| p < 7 || (p >= UPRED_SLOT_BASE && p < UPRED_SLOT_BASE + 7))
+                .collect()
+        })
+        .collect();
+
+    let mut succs: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
+    let mut in_deg: Vec<u32> = vec![0; n];
+
+    for i in 0..n {
+        let u = &block[i];
+        let u_wr = &writes[i];
+        let u_rd = &u.reads;
+        let u_pr = &pred_reads[i];
+        let u_pw = &pred_writes[i];
+        let u_decoupled = u.is_decoupled();
+
+        for j in (i + 1)..n {
+            let v = &block[j];
+            let v_wr = &writes[j];
+            let v_rd = &v.reads;
+            let v_pr = &pred_reads[j];
+            let v_pw = &pred_writes[j];
+
+            let mut edge_lat: Option<u8> = None;
+
+            // 1. Register RAW (u writes -> v reads)
+            if any_range_overlaps(u_wr, v_rd) {
+                let lat = u.sched_raw_latency(v);
+                edge_lat = Some(edge_lat.map_or(lat, |m| m.max(lat)));
+            }
+            // 2. Register WAW (u writes -> v writes)
+            if any_range_overlaps(u_wr, v_wr) {
+                let lat = if u.var_write.is_some() {
+                    10
+                } else {
+                    Pipe::waw_latency(u.pipe, v.pipe, v.guard.pred < 7)
+                };
+                edge_lat = Some(edge_lat.map_or(lat, |m| m.max(lat)));
+            }
+            // 3. Register WAR (u reads -> v writes)
+            if any_range_overlaps(u_rd, v_wr) {
+                let lat = if u_decoupled {
+                    6
+                } else {
+                    let v_pipe = if v.is_decoupled() {
+                        Pipe::Decoupled
+                    } else {
+                        v.pipe
+                    };
+                    Pipe::war_latency(u.pipe, v_pipe)
+                };
+                edge_lat = Some(edge_lat.map_or(lat, |m| m.max(lat)));
+            }
+            // 4. Predicate RAW / WAW / WAR
+            for &pw in u_pw {
+                for &(pr, needs_guard) in v_pr {
+                    if pw == pr {
+                        let lat = if u.pipe == Pipe::Fp16 {
+                            if needs_guard { 14 } else { 8 }
+                        } else if needs_guard {
+                            12
+                        } else {
+                            4
+                        };
+                        edge_lat = Some(edge_lat.map_or(lat, |m| m.max(lat)));
+                    }
+                }
+                if v_pw.contains(&pw) {
+                    edge_lat = Some(edge_lat.map_or(1, |m| m.max(1)));
+                }
+            }
+            for &(pr, _) in u_pr {
+                if v_pw.contains(&pr) {
+                    edge_lat = Some(edge_lat.map_or(0, |m| m.max(0)));
+                }
+            }
+            // 5. Memory ordering within the same address space
+            if MemClass::conflicts(u.mem_class, v.mem_class) {
+                edge_lat = Some(edge_lat.map_or(1, |m| m.max(1)));
+            }
+
+            if let Some(lat) = edge_lat {
+                succs[i].push((j, lat));
+                in_deg[j] += 1;
+            }
+        }
+    }
+
+    // Compute backward critical-path height (with bonus for global/shared loads so independent
+    // memory loads issue as early as possible).
+    let mut cp: Vec<u32> = vec![0; n];
+    for i in (0..n).rev() {
+        let mut h = 0u32;
+        for &(j, lat) in &succs[i] {
+            h = h.max(lat as u32 + cp[j]);
+        }
+        let load_bonus = match block[i].mem_class {
+            MemClass::GlobalLoad => 8,
+            MemClass::SharedLoad => 4,
+            _ => 0,
+        };
+        cp[i] = h + load_bonus;
+    }
+
+    let mut ready: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    let mut ready_cycle: Vec<u32> = vec![0; n];
+    let mut cur_cycle: u32 = 0;
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+
+    while !ready.is_empty() {
+        // Pick ready instruction with minimum stall right now, breaking ties by highest critical
+        // path height and then earliest original program order.
+        let mut best_idx = 0usize;
+        let mut best_key = (u32::MAX, 0u32, usize::MAX);
+        for (ri, &node) in ready.iter().enumerate() {
+            let stall = ready_cycle[node].saturating_sub(cur_cycle);
+            let key = (stall, u32::MAX - cp[node], node);
+            if key < best_key {
+                best_key = key;
+                best_idx = ri;
+            }
+        }
+        let u = ready.swap_remove(best_idx);
+        let issue_cycle = cur_cycle.max(ready_cycle[u]);
+        cur_cycle = issue_cycle + 1;
+        order.push(u);
+
+        for &(v, lat) in &succs[u] {
+            let avail = issue_cycle + lat as u32;
+            if avail > ready_cycle[v] {
+                ready_cycle[v] = avail;
+            }
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.push(v);
+            }
+        }
+    }
+
+    debug_assert_eq!(order.len(), n);
+    if order.iter().enumerate().all(|(idx, &o)| idx == o) {
+        return;
+    }
+
+    // Permute `block` in-place according to `order`.
+    let mut slots: Vec<Option<ParsedInst>> = block.iter_mut().map(|x| {
+        Some(std::mem::replace(
+            x,
+            ParsedInst {
+                item: Emitted::Raw(Inst::default()),
+                guard: Guard::default(),
+                base_op: String::new(),
+                pipe: Pipe::Alu,
+                mem_class: MemClass::None,
+                reads: Vec::new(),
+                pred_reads: Vec::new(),
+                fixed_write: None,
+                var_write: None,
+                decoupled_read: false,
+                drain_all: false,
+                pred_writes: Vec::new(),
+                manual_sched: None,
+            },
+        ))
+    }).collect();
+
+    for (dst_idx, &src_idx) in order.iter().enumerate() {
+        block[dst_idx] = slots[src_idx].take().unwrap();
+    }
+}
+
+fn schedule_basic_blocks(entries: &mut [ParsedEntry]) {
+    const MAX_WINDOW: usize = 256;
+    let mut i = 0usize;
+    let total = entries.len();
+    while i < total {
+        let is_ok = matches!(&entries[i], ParsedEntry::Inst(pi) if pi.is_schedulable());
+        if !is_ok {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < total
+            && (i - start) < MAX_WINDOW
+            && matches!(&entries[i], ParsedEntry::Inst(pi) if pi.is_schedulable())
+        {
+            i += 1;
+        }
+        let len = i - start;
+        if len >= 2 {
+            let mut tmp: Vec<ParsedInst> = Vec::with_capacity(len);
+            for slot in &mut entries[start..i] {
+                if let ParsedEntry::Inst(pi) = std::mem::replace(slot, ParsedEntry::Label(0, 0)) {
+                    tmp.push(pi);
+                }
+            }
+            list_schedule_slice(&mut tmp);
+            for (dst, pi) in entries[start..i].iter_mut().zip(tmp.into_iter()) {
+                *dst = ParsedEntry::Inst(pi);
+            }
+        }
+    }
+}
+
+/// Extract Turing hardware GPR operand slots (`[slot0 (24..31), slot1 (32..39), slot2 (64..71)]`)
+/// eligible for register-file `.reuse` caching on vector ALU/FMA/FP16 instructions.
+fn extract_reuse_slots(base_op: &str, inst: &Inst) -> [Option<u8>; 3] {
+    let form = inst.get_bits(9, 11) as u8;
+    let s0 = inst.get_bits(24, 31) as u8;
+    let s1 = inst.get_bits(32, 39) as u8;
+    let s2 = inst.get_bits(64, 71) as u8;
+    let reg_opt = |r: u8| if r < 255 { Some(r) } else { None };
+
+    match base_op {
+        "FFMA" | "IADD3" | "IMAD" | "IDP4A" | "DP4A" | "LOP3" | "SHF" | "HFMA2" | "PRMT"
+        | "LEA" => [
+            reg_opt(s0),
+            if form == 1 { reg_opt(s1) } else { None },
+            reg_opt(s2),
+        ],
+        "FADD" | "FMUL" | "SEL" | "FMNMX" | "IMNMX" | "HADD2" | "HMUL2" | "HSET2" | "HSETP2"
+        | "ISETP" | "FSETP" | "BMSK" | "SGXT" => [
+            reg_opt(s0),
+            if form == 1 { reg_opt(s1) } else { None },
+            None,
+        ],
+        "MOV" => [None, if form == 1 { reg_opt(s1) } else { None }, None],
+        _ => [None, None, None],
+    }
+}
+
+struct EmittedEntry {
+    item: Emitted,
+    is_auto: bool,
+    guard_uncond: bool,
+    reuse_slots: [Option<u8>; 3],
+    written_gprs: (u8, u8), // (base_gpr, count); base == 255 if none
+}
+
+fn assign_reuse_hints(emitted: &mut [EmittedEntry], label_positions: &[(usize, u32)]) {
+    let mut is_label_target = vec![false; emitted.len() + 1];
+    for &(pos, _) in label_positions {
+        if pos < is_label_target.len() {
+            is_label_target[pos] = true;
+        }
+    }
+
+    for i in 0..emitted.len().saturating_sub(1) {
+        if !emitted[i].is_auto || !emitted[i].guard_uncond {
+            continue;
+        }
+        // Do not propagate reuse hints across a basic-block boundary (label target).
+        if is_label_target[i + 1] || !emitted[i + 1].guard_uncond {
+            continue;
+        }
+        let next_slots = emitted[i + 1].reuse_slots;
+        if next_slots == [None, None, None] {
+            continue;
+        }
+        let next_wt = match &emitted[i + 1].item {
+            Emitted::Raw(ni) => ni.sched().wt_mask,
+            Emitted::Branch { .. } => continue,
+        };
+        if next_wt != 0 {
+            continue;
+        }
+        let cur_slots = emitted[i].reuse_slots;
+        let (wbase, wcnt) = emitted[i].written_gprs;
+        if let Emitted::Raw(ref mut inst) = emitted[i].item {
+            let mut sc = inst.sched();
+            if sc.yld || sc.delay > 6 {
+                continue;
+            }
+            let mut reuse_mask = 0u8;
+            for k in 0..3usize {
+                if let (Some(r), Some(nr)) = (cur_slots[k], next_slots[k]) {
+                    if r == nr {
+                        let written = wbase < 255 && r >= wbase && r < wbase.saturating_add(wcnt);
+                        if !written {
+                            reuse_mask |= 1u8 << k;
+                        }
+                    }
+                }
+            }
+            if reuse_mask != 0 {
+                sc.reuse |= reuse_mask;
+                inst.set_sched(sc);
+            }
+        }
+    }
 }
 
 fn collect_alu_reads(srcs: &[AluSrc], out: &mut Vec<(u16, u8)>) {
@@ -569,8 +1265,7 @@ fn collect_alu_reads(srcs: &[AluSrc], out: &mut Vec<(u16, u8)>) {
 pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
     let mut b = Builder::new(arch);
     let mut labels: HashMap<String, u32> = HashMap::new();
-    let mut emitted: Vec<(usize, Emitted)> = Vec::new();
-    let mut sched_state = AutoSched::new();
+    let mut parsed: Vec<ParsedEntry> = Vec::new();
 
     // Pre-pass: register all labels so forward branches resolve cleanly.
     for raw_line in src.lines() {
@@ -584,8 +1279,7 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
         }
     }
 
-    let mut label_positions: Vec<(usize, u32)> = Vec::new();
-
+    // Pass 1: Parse instructions & labels into intermediate basic blocks.
     for (line_idx, raw_line) in src.lines().enumerate() {
         let lineno = line_idx + 1;
         let line = strip_comment(raw_line);
@@ -597,44 +1291,7 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
             let id = *labels
                 .get(name)
                 .ok_or_else(|| AsmError::new(lineno, format!("unknown label '{name}'")))?;
-            // Drain all pending barriers and fixed-latency writes before any CFG join label so
-            // no async scoreboard barrier or pipeline hazard ever crosses a basic block edge.
-            let pending_mask = sched_state.all_pending_bar_mask();
-            let raw_stall = sched_state.max_pending_fixed_stall();
-            let pending_stall = if raw_stall > 0 { raw_stall.saturating_add(1) } else { 0 };
-            if pending_stall > 0 {
-                if let Some((_, prev_em)) = emitted.last_mut() {
-                    match prev_em {
-                        Emitted::Raw(prev) => {
-                            let mut sc = prev.sched();
-                            if sc.delay < pending_stall {
-                                sc.delay = pending_stall.min(15);
-                                prev.set_sched(sc);
-                            }
-                        }
-                        Emitted::Branch { sched, .. } => {
-                            if sched.delay < pending_stall {
-                                sched.delay = pending_stall.min(15);
-                            }
-                        }
-                    }
-                }
-            }
-            if pending_mask != 0 {
-                emitted.push((
-                    lineno,
-                    Emitted::Raw(encode_nop(
-                        Guard::default(),
-                        Sched {
-                            delay: 1,
-                            wt_mask: pending_mask,
-                            ..Sched::default()
-                        },
-                    )),
-                ));
-            }
-            sched_state.clear_all();
-            label_positions.push((emitted.len(), id));
+            parsed.push(ParsedEntry::Label(lineno, id));
             continue;
         }
         if line.starts_with('.') {
@@ -1852,10 +2509,7 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
                 reads.push((gpr_slot(addr), 2));
                 reads.push((gpr_slot(data), regs));
                 decoupled_read = true;
-                let sc = manual_sched.unwrap_or(Sched {
-                    delay: 5,
-                    ..Sched::default()
-                });
+                let sc = manual_sched.unwrap_or(Sched::default());
                 Emitted::Raw(encode_red(guard, addr, off, data, aop, aty, scope, sc))
             }
             "MEMBAR" => {
@@ -2135,63 +2789,105 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
             }
             "LDG" => {
                 if ops.len() != 2 {
-                    return Err(AsmError::new(lineno, "LDG expects Rd, [Raddr.64 + off]"));
+                    return Err(AsmError::new(lineno, "LDG expects Rd, [addr + off]"));
                 }
                 let dst = parse_gpr(ops[0]).map_err(|e| AsmError::new(lineno, e))?;
-                let (addr, off) = parse_mem_operand(ops[1]).map_err(|e| AsmError::new(lineno, e))?;
+                let mem = parse_mem_operand_ex(ops[1], true).map_err(|e| AsmError::new(lineno, e))?;
                 let mt = parse_mem_type(&parts[1..]);
-                let scope = parse_mem_scope(&parts[1..]);
-                reads.push((gpr_slot(addr), 2));
+                let (order, scope) = parse_mem_order_and_scope(&parts[1..], true);
+                if mem.reg != 255 {
+                    reads.push((gpr_slot(mem.reg), if mem.reg_64 { 2 } else { 1 }));
+                }
+                if mem.ureg != 63 {
+                    reads.push((ugpr_slot(mem.ureg), if mem.ureg_64 { 2 } else { 1 }));
+                }
                 var_write = Some((gpr_slot(dst), mt.regs()));
                 decoupled_read = true;
                 let sc = manual_sched.unwrap_or(Sched::default());
-                Emitted::Raw(encode_ldg(guard, dst, addr, off, mt, scope, sc))
+                Emitted::Raw(encode_ldg_u(
+                    guard,
+                    dst,
+                    mem.reg,
+                    mem.reg_64,
+                    mem.ureg,
+                    mem.ureg_64,
+                    mem.offset,
+                    mt,
+                    order,
+                    scope,
+                    sc,
+                ))
             }
             "STG" => {
                 if ops.len() != 2 {
-                    return Err(AsmError::new(lineno, "STG expects [Raddr.64 + off], Rs"));
+                    return Err(AsmError::new(lineno, "STG expects [addr + off], Rs"));
                 }
-                let (addr, off) = parse_mem_operand(ops[0]).map_err(|e| AsmError::new(lineno, e))?;
+                let mem = parse_mem_operand_ex(ops[0], true).map_err(|e| AsmError::new(lineno, e))?;
                 let data = parse_gpr(ops[1]).map_err(|e| AsmError::new(lineno, e))?;
                 let mt = parse_mem_type(&parts[1..]);
-                let scope = parse_mem_scope(&parts[1..]);
-                reads.push((gpr_slot(addr), 2));
+                let (order, scope) = parse_mem_order_and_scope(&parts[1..], false);
+                if mem.reg != 255 {
+                    reads.push((gpr_slot(mem.reg), if mem.reg_64 { 2 } else { 1 }));
+                }
+                if mem.ureg != 63 {
+                    reads.push((ugpr_slot(mem.ureg), if mem.ureg_64 { 2 } else { 1 }));
+                }
                 reads.push((gpr_slot(data), mt.regs()));
                 decoupled_read = true;
-                let sc = manual_sched.unwrap_or(Sched {
-                    delay: 5,
-                    ..Sched::default()
-                });
-                Emitted::Raw(encode_stg(guard, addr, off, data, mt, scope, sc))
+                let sc = manual_sched.unwrap_or(Sched::default());
+                Emitted::Raw(encode_stg_u(
+                    guard,
+                    mem.reg,
+                    mem.reg_64,
+                    mem.ureg,
+                    mem.ureg_64,
+                    mem.offset,
+                    data,
+                    mt,
+                    order,
+                    scope,
+                    sc,
+                ))
             }
             "LDS" => {
                 if ops.len() != 2 {
-                    return Err(AsmError::new(lineno, "LDS expects Rd, [Raddr + off]"));
+                    return Err(AsmError::new(lineno, "LDS expects Rd, [addr + off]"));
                 }
                 let dst = parse_gpr(ops[0]).map_err(|e| AsmError::new(lineno, e))?;
-                let (addr, off) = parse_mem_operand(ops[1]).map_err(|e| AsmError::new(lineno, e))?;
+                let mem = parse_mem_operand_ex(ops[1], false).map_err(|e| AsmError::new(lineno, e))?;
                 let mt = parse_mem_type(&parts[1..]);
-                reads.push((gpr_slot(addr), 1));
+                if mem.reg != 255 {
+                    reads.push((gpr_slot(mem.reg), 1));
+                }
+                if mem.ureg != 63 {
+                    reads.push((ugpr_slot(mem.ureg), 1));
+                }
                 var_write = Some((gpr_slot(dst), mt.regs()));
                 decoupled_read = true;
                 let sc = manual_sched.unwrap_or(Sched::default());
-                Emitted::Raw(encode_lds(guard, dst, addr, off, mt, sc))
+                Emitted::Raw(encode_lds_u(
+                    guard, dst, mem.reg, mem.ureg, mem.stride, mem.offset, mt, sc,
+                ))
             }
             "STS" => {
                 if ops.len() != 2 {
-                    return Err(AsmError::new(lineno, "STS expects [Raddr + off], Rs"));
+                    return Err(AsmError::new(lineno, "STS expects [addr + off], Rs"));
                 }
-                let (addr, off) = parse_mem_operand(ops[0]).map_err(|e| AsmError::new(lineno, e))?;
+                let mem = parse_mem_operand_ex(ops[0], false).map_err(|e| AsmError::new(lineno, e))?;
                 let data = parse_gpr(ops[1]).map_err(|e| AsmError::new(lineno, e))?;
                 let mt = parse_mem_type(&parts[1..]);
-                reads.push((gpr_slot(addr), 1));
+                if mem.reg != 255 {
+                    reads.push((gpr_slot(mem.reg), 1));
+                }
+                if mem.ureg != 63 {
+                    reads.push((ugpr_slot(mem.ureg), 1));
+                }
                 reads.push((gpr_slot(data), mt.regs()));
                 decoupled_read = true;
-                let sc = manual_sched.unwrap_or(Sched {
-                    delay: 5,
-                    ..Sched::default()
-                });
-                Emitted::Raw(encode_sts(guard, addr, off, data, mt, sc))
+                let sc = manual_sched.unwrap_or(Sched::default());
+                Emitted::Raw(encode_sts_u(
+                    guard, mem.reg, mem.ureg, mem.stride, mem.offset, data, mt, sc,
+                ))
             }
             "LDL" => {
                 if ops.len() != 2 {
@@ -2216,10 +2912,7 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
                 reads.push((gpr_slot(addr), 1));
                 reads.push((gpr_slot(data), mt.regs()));
                 decoupled_read = true;
-                let sc = manual_sched.unwrap_or(Sched {
-                    delay: 5,
-                    ..Sched::default()
-                });
+                let sc = manual_sched.unwrap_or(Sched::default());
                 Emitted::Raw(encode_stl(guard, addr, off, data, mt, sc))
             }
             _ => {
@@ -2230,125 +2923,224 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
             }
         };
 
-        // Apply automatic barrier/stall scheduling unless the user supplied an explicit `[...]`.
-        let mut item = emit_item;
-        if manual_sched.is_none() {
-            let mut writes: Vec<(u16, u8)> = Vec::new();
-            if let Some((base, cnt, _)) = fixed_write {
-                writes.push((base, cnt));
-            }
-            if let Some((base, cnt)) = var_write {
-                writes.push((base, cnt));
-            }
-            let is_decoupled = var_write.is_some() || decoupled_read;
+        parsed.push(ParsedEntry::Inst(ParsedInst {
+            item: emit_item,
+            guard,
+            base_op: base_op.to_owned(),
+            pipe: Pipe::of_op(base_op),
+            mem_class: MemClass::of_op(base_op),
+            reads,
+            pred_reads,
+            fixed_write,
+            var_write,
+            decoupled_read,
+            drain_all,
+            pred_writes,
+            manual_sched,
+        }));
+    }
 
-            // 1. If the current instruction depends on a recent fixed-latency or predicate write
-            //    (or drains at a CFG boundary), increase the PREVIOUS instruction's stall count.
-            let mut needed = sched_state.needed_stall_for_prev(
-                guard,
-                &reads,
-                &writes,
-                &pred_reads,
-                is_decoupled,
-            );
-            // On SM 7.5, UDP -> ULDCG RAW latency is 12 cycles (vs 6..9 for other readers).
-            if base_op == "ULDCG" && needed > 0 {
-                needed = needed.saturating_add(6).min(15);
-            }
-            if drain_all {
-                needed = needed.max(sched_state.max_pending_fixed_stall().saturating_add(1));
-            }
-            if needed > 0 {
-                if let Some((_, prev_em)) = emitted.last_mut() {
-                    match prev_em {
-                        Emitted::Raw(pi) => {
-                            let mut psc = pi.sched();
-                            if psc.delay < needed {
-                                psc.delay = needed.min(15);
-                                pi.set_sched(psc);
+    // Pass 2: Basic-block list scheduling (hoist loads & predicates, hide fixed/variable latency).
+    schedule_basic_blocks(&mut parsed);
+
+    // Pass 3: Exact SM 7.5 stall-count & dependency-barrier assignment.
+    let mut emitted: Vec<EmittedEntry> = Vec::with_capacity(parsed.len());
+    let mut label_positions: Vec<(usize, u32)> = Vec::new();
+    let mut sched_state = AutoSched::new();
+
+    for entry in parsed {
+        match entry {
+            ParsedEntry::Label(_lineno, id) => {
+                // Drain all pending barriers and fixed-latency writes before any CFG join label so
+                // no async scoreboard barrier or pipeline hazard ever crosses a basic block edge.
+                let pending_mask = sched_state.all_pending_bar_mask();
+                let raw_stall = sched_state.max_pending_fixed_stall();
+                let pending_stall = if raw_stall > 0 {
+                    raw_stall.saturating_add(1)
+                } else {
+                    0
+                };
+                if pending_stall > 0 {
+                    if let Some(prev_entry) = emitted.last_mut() {
+                        match &mut prev_entry.item {
+                            Emitted::Raw(prev) => {
+                                let mut sc = prev.sched();
+                                if sc.delay < pending_stall {
+                                    sc.delay = pending_stall.min(15);
+                                    prev.set_sched(sc);
+                                }
                             }
-                            sched_state.advance_cycles(psc.delay);
+                            Emitted::Branch { sched, .. } => {
+                                if sched.delay < pending_stall {
+                                    sched.delay = pending_stall.min(15);
+                                }
+                            }
+                        }
+                    }
+                }
+                if pending_mask != 0 {
+                    emitted.push(EmittedEntry {
+                        item: Emitted::Raw(encode_nop(
+                            Guard::default(),
+                            Sched {
+                                delay: 1,
+                                wt_mask: pending_mask,
+                                ..Sched::default()
+                            },
+                        )),
+                        is_auto: false,
+                        guard_uncond: true,
+                        reuse_slots: [None, None, None],
+                        written_gprs: (255, 0),
+                    });
+                }
+                sched_state.clear_all();
+                label_positions.push((emitted.len(), id));
+            }
+            ParsedEntry::Inst(pi) => {
+                let pred_needs_disp = pi.pred_needs_disp_lat();
+                let mut item = pi.item;
+                let reuse_slots = match &item {
+                    Emitted::Raw(inst) => extract_reuse_slots(&pi.base_op, inst),
+                    Emitted::Branch { .. } => [None, None, None],
+                };
+                let written_gprs = match (pi.fixed_write, pi.var_write) {
+                    (Some((base, cnt, _)), _) if base < 255 => (base as u8, cnt),
+                    (_, Some((base, cnt))) if base < 255 => (base as u8, cnt),
+                    _ => (255, 0),
+                };
+                let is_auto = pi.manual_sched.is_none();
+
+                if is_auto {
+                    let mut writes: Vec<(u16, u8)> = Vec::new();
+                    if let Some((base, cnt, _)) = pi.fixed_write {
+                        writes.push((base, cnt));
+                    }
+                    if let Some((base, cnt)) = pi.var_write {
+                        writes.push((base, cnt));
+                    }
+                    let is_decoupled = pi.var_write.is_some() || pi.decoupled_read;
+                    let inst_pipe = pi.pipe;
+
+                    // 1. If the current instruction depends on a recent fixed-latency or predicate
+                    //    write (or drains at a CFG boundary), increase the PREVIOUS instruction's
+                    //    stall count.
+                    let mut needed = sched_state.needed_stall_for_prev(
+                        pi.guard,
+                        &pi.reads,
+                        &writes,
+                        &pi.pred_reads,
+                        inst_pipe,
+                        is_decoupled,
+                        pred_needs_disp,
+                    );
+                    if pi.drain_all {
+                        needed = needed.max(sched_state.max_pending_fixed_stall().saturating_add(1));
+                    }
+                    if needed > 0 {
+                        if let Some(prev_entry) = emitted.last_mut() {
+                            match &mut prev_entry.item {
+                                Emitted::Raw(prev_i) => {
+                                    let mut psc = prev_i.sched();
+                                    if psc.delay < needed {
+                                        psc.delay = needed.min(15);
+                                        prev_i.set_sched(psc);
+                                    }
+                                    sched_state.advance_cycles(psc.delay);
+                                }
+                                Emitted::Branch { sched, .. } => {
+                                    if sched.delay < needed {
+                                        sched.delay = needed.min(15);
+                                    }
+                                    sched_state.advance_cycles(sched.delay);
+                                }
+                            }
+                        }
+                    } else if !emitted.is_empty() {
+                        sched_state.advance_cycles(1);
+                    }
+
+                    // 2. Collect wait-barrier mask for RAW/WAW/WAR (or all pending bars on CFG/BAR/EXIT).
+                    let wt_mask = if pi.drain_all {
+                        let m = sched_state.all_pending_bar_mask();
+                        sched_state.retire_bars(m);
+                        m
+                    } else {
+                        sched_state.collect_wait_mask(&pi.reads, &writes)
+                    };
+
+                    // 3. Allocate write/read barrier if this instruction is variable-latency/decoupled.
+                    //    Record fixed_write BEFORE var_write so ops with both (S2UR/R2UR) retain wr_bar.
+                    sched_state.record_fixed_reads(&pi.reads, inst_pipe);
+                    if let Some((base, cnt, _)) = pi.fixed_write {
+                        sched_state.record_fixed_write(base, cnt, inst_pipe);
+                    }
+                    let mut extra_wt = 0u8;
+                    let wr_bar = pi.var_write.map(|(base, cnt)| {
+                        let (b, rwt) = sched_state.record_var_write(base, cnt);
+                        extra_wt |= rwt;
+                        b
+                    });
+                    let rd_bar = if pi.decoupled_read {
+                        let (b, rwt) = sched_state.record_decoupled_reads(&pi.reads);
+                        extra_wt |= rwt;
+                        b
+                    } else {
+                        if let Some(wb) = wr_bar {
+                            sched_state.record_reads_on_bar(&pi.reads, wb);
+                        }
+                        None
+                    };
+                    let wt_mask = wt_mask | extra_wt;
+                    let (pred_alu_lat, pred_guard_lat) = match inst_pipe {
+                        Pipe::Fp16 => (8u8, 14u8),
+                        _ => (4u8, 12u8),
+                    };
+                    for (p, _) in pi.pred_writes {
+                        sched_state.record_pred_write(p, pred_alu_lat, pred_guard_lat);
+                    }
+
+                    match &mut item {
+                        Emitted::Raw(inst) => {
+                            let mut sc = inst.sched();
+                            sc.wt_mask |= wt_mask;
+                            if let Some(b_id) = wr_bar {
+                                sc.wr_bar = Some(b_id);
+                            }
+                            if let Some(b_id) = rd_bar {
+                                sc.rd_bar = Some(b_id);
+                            }
+                            inst.set_sched(sc);
                         }
                         Emitted::Branch { sched, .. } => {
-                            if sched.delay < needed {
-                                sched.delay = needed.min(15);
-                            }
-                            sched_state.advance_cycles(sched.delay);
+                            sched.wt_mask |= wt_mask;
                         }
                     }
                 }
-            } else if !emitted.is_empty() {
-                sched_state.advance_cycles(1);
-            }
 
-            // 2. Collect wait-barrier mask for RAW/WAW/WAR (or all pending bars on CFG/BAR/EXIT).
-            let wt_mask = if drain_all {
-                let m = sched_state.all_pending_bar_mask();
-                sched_state.retire_bars(m);
-                m
-            } else {
-                sched_state.collect_wait_mask(&reads, &writes)
-            };
-
-            // 3. Allocate write/read barrier if this instruction is variable-latency/decoupled.
-            //    Record fixed_write BEFORE var_write so ops with both (S2UR/R2UR) retain wr_bar.
-            if let Some((base, cnt, lat)) = fixed_write {
-                sched_state.record_fixed_write(base, cnt, lat);
-            }
-            let mut extra_wt = 0u8;
-            let wr_bar = var_write.map(|(base, cnt)| {
-                let (b, rwt) = sched_state.record_var_write(base, cnt);
-                extra_wt |= rwt;
-                b
-            });
-            let rd_bar = if decoupled_read {
-                let (b, rwt) = sched_state.record_decoupled_reads(&reads);
-                extra_wt |= rwt;
-                b
-            } else {
-                // Non-LSU variable-latency ops (MUFU, SHFL, F2F/F2I/I2F/FRND, POPC) also read
-                // operands asynchronously; track WAR on their write barrier (which always completes
-                // after source reads) without allocating a separate rd_bar.
-                if let Some(wb) = wr_bar {
-                    sched_state.record_reads_on_bar(&reads, wb);
-                }
-                None
-            };
-            let wt_mask = wt_mask | extra_wt;
-            for (p, lat) in pred_writes {
-                sched_state.record_pred_write(p, lat);
-            }
-
-            match &mut item {
-                Emitted::Raw(inst) => {
-                    let mut sc = inst.sched();
-                    sc.wt_mask |= wt_mask;
-                    if let Some(b_id) = wr_bar {
-                        sc.wr_bar = Some(b_id);
-                    }
-                    if let Some(b_id) = rd_bar {
-                        sc.rd_bar = Some(b_id);
-                    }
-                    inst.set_sched(sc);
-                }
-                Emitted::Branch { sched, .. } => {
-                    sched.wt_mask |= wt_mask;
-                }
+                emitted.push(EmittedEntry {
+                    item,
+                    is_auto,
+                    guard_uncond: pi.guard.pred >= 7,
+                    reuse_slots,
+                    written_gprs,
+                });
             }
         }
-
-        emitted.push((lineno, item));
     }
+
+    // Pass 4: Assign Turing operand `.reuse` cache hints for consecutive vector ALU instructions.
+    assign_reuse_hints(&mut emitted, &label_positions);
 
     // Emit instructions and bind labels in order.
     let mut lp_idx = 0usize;
-    for (idx, (_, item)) in emitted.into_iter().enumerate() {
+    for (idx, entry) in emitted.into_iter().enumerate() {
         while lp_idx < label_positions.len() && label_positions[lp_idx].0 == idx {
             b.bind_label(label_positions[lp_idx].1)
                 .map_err(|e| AsmError::new(0, e.to_string()))?;
             lp_idx += 1;
         }
-        match item {
+        match entry.item {
             Emitted::Raw(inst) => {
                 b.emit_nv_raw(inst.0)
                     .map_err(|e| AsmError::new(0, e.to_string()))?;
@@ -2398,6 +3190,20 @@ fn parse_mem_scope(mods: &[&str]) -> MemScope {
         }
     }
     MemScope::Sys
+}
+
+fn parse_mem_order_and_scope(mods: &[&str], allow_const: bool) -> (MemOrder, MemScope) {
+    for &m in mods {
+        match m {
+            "CTA" => return (MemOrder::Strong, MemScope::Cta),
+            "GPU" => return (MemOrder::Strong, MemScope::Gpu),
+            "SYS" => return (MemOrder::Strong, MemScope::Sys),
+            "CONSTANT" | "CONST" if allow_const => return (MemOrder::Constant, MemScope::Sys),
+            "WEAK" => return (MemOrder::Weak, MemScope::Cta),
+            _ => {}
+        }
+    }
+    (MemOrder::Weak, MemScope::Cta)
 }
 
 fn parse_int_cmp(mods: &[&str]) -> Option<IntCmp> {
