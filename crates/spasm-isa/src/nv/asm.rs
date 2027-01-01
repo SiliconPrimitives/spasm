@@ -529,6 +529,10 @@ struct AutoSched {
     bar_count: [u8; 6],
     /// Next rotating write scoreboard barrier index (`0..5`; barrier 5 is dedicated to `rd_bar`).
     next_bar: u8,
+    /// Active write-barrier burst index and flag so consecutive LDS/LDG loads share one barrier,
+    /// preserving distinct barriers across software-pipelined stages (e.g. LDS prefetch vs FFMA).
+    cur_wr_bar: u8,
+    wr_burst_open: bool,
     /// Pending fixed-latency writes: `(base_slot, count, elapsed_cycles, writer_pipe)`.
     prev_writes: Vec<(u16, u8, u8, Pipe)>,
     /// Pending fixed-latency reads for non-trivial WAR hazards (`Udp -> Umov/Uldc = 3`,
@@ -545,6 +549,8 @@ impl AutoSched {
             reg_rd_bar: [0; 320],
             bar_count: [0; 6],
             next_bar: 0,
+            cur_wr_bar: 0,
+            wr_burst_open: false,
             prev_writes: Vec::new(),
             prev_reads: Vec::new(),
             pred_pending: [(0, 0); 16],
@@ -604,21 +610,36 @@ impl AutoSched {
                 self.bar_count[i as usize] = 0;
             }
         }
+        if (mask & (1u8 << self.cur_wr_bar)) != 0 {
+            self.wr_burst_open = false;
+        }
     }
 
     fn clear_all(&mut self) {
         self.reg_wr_bar = [0; 320];
         self.reg_rd_bar = [0; 320];
         self.bar_count = [0; 6];
+        self.wr_burst_open = false;
         self.prev_writes.clear();
         self.prev_reads.clear();
         self.pred_pending = [(0, 0); 16];
     }
 
+    fn end_wr_burst(&mut self) {
+        self.wr_burst_open = false;
+    }
+
     fn alloc_wr_bar(&mut self) -> (u8, u8) {
-        // Prefer an idle barrier in 0..5 so independent ops don't wait on each other.
-        // Barrier 5 is reserved for decoupled rd_bar so rd_bar never collides with wr_bar
-        // and short-latency address WARs never stall on 300-cycle LDG write barriers.
+        // Group consecutive variable-latency writes (e.g., an LDS/LDG burst) onto one barrier
+        // so distinct software-pipelined stages get distinct barriers (B0..B4) instead of
+        // wrapping around and forcing FFMA stage N to stall on prefetch stage N+1.
+        if self.wr_burst_open && self.bar_count[self.cur_wr_bar as usize] < 24 {
+            let b = self.cur_wr_bar;
+            self.bar_count[b as usize] += 1;
+            return (b, 0);
+        }
+        // Prefer an idle barrier in 0..5 so independent stages don't wait on each other.
+        // Barrier 5 is reserved for decoupled rd_bar.
         let mut chosen = self.next_bar;
         for i in 0..5u8 {
             let cand = (self.next_bar + i) % 5;
@@ -628,11 +649,12 @@ impl AutoSched {
             }
         }
         self.next_bar = (chosen + 1) % 5;
+        self.cur_wr_bar = chosen;
+        self.wr_burst_open = true;
         let bit = 1u8 << chosen;
-        // SM 7.5 hardware barriers are 6-bit counters (max 63 ops in flight); reuse
-        // without stalling until approaching the limit so full LDG/LDS bursts overlap.
         let reuse_wt = if self.bar_count[chosen as usize] >= 32 {
             self.retire_bars(bit);
+            self.wr_burst_open = true;
             bit
         } else {
             0
@@ -3117,6 +3139,9 @@ pub fn assemble_sm75(src: &str, arch: Arch) -> Result<Vec<u8>, AsmError> {
                         sched_state.record_fixed_write(base, cnt, inst_pipe);
                     }
                     let mut extra_wt = 0u8;
+                    if pi.var_write.is_none() {
+                        sched_state.end_wr_burst();
+                    }
                     let wr_bar = pi.var_write.map(|(base, cnt)| {
                         let (b, rwt) = sched_state.record_var_write(base, cnt);
                         extra_wt |= rwt;
