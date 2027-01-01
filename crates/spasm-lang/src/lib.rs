@@ -187,7 +187,7 @@ where
     let checked = typeck::check_program(&prog, target, defines)?;
     if arch.is_x86_64() {
         lower_x86_64::lower_to_x86_64(&checked, arch)
-    } else if arch.is_rdna35() || arch.is_rdna4() {
+    } else if arch.is_rdna35() || arch.is_rdna4() || arch.is_gcn5() {
         lower_rdna::lower_to_rdna(&checked, arch)
     } else if arch.is_nvidia() {
         lower_nv::lower_to_nv(&checked, arch)
@@ -465,6 +465,7 @@ mod tests {
     #[test]
     fn compiles_rms_norm_for_all_four_targets() {
         for arch in [
+            Arch::Gcn5Gfx90c,
             Arch::Rdna35Gfx1150,
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
@@ -548,6 +549,7 @@ mod tests {
 
         // Must assemble cleanly on all 4 targets (including 8x unroll on AVX2 without exhausting ymm!)
         for arch in [
+            Arch::Gcn5Gfx90c,
             Arch::Rdna35Gfx1150,
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
@@ -634,6 +636,7 @@ mod tests {
             }
         "#;
         for arch in [
+            Arch::Gcn5Gfx90c,
             Arch::Rdna35Gfx1150,
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
@@ -716,6 +719,7 @@ mod tests {
             }
         };
         for arch in [
+            Arch::Gcn5Gfx90c,
             Arch::Rdna35Gfx1150,
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
@@ -794,6 +798,7 @@ mod tests {
             }
         "#;
         for arch in [
+            Arch::Gcn5Gfx90c,
             Arch::Rdna35Gfx1150,
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
@@ -822,6 +827,7 @@ mod tests {
             }
         "#;
         for arch in [
+            Arch::Gcn5Gfx90c,
             Arch::Rdna35Gfx1150,
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
@@ -856,6 +862,7 @@ mod tests {
         assert!(rdna.contains("ds_load_b128"), "expected ds_load_b128 in:\n{rdna}");
 
         for arch in [
+            Arch::Gcn5Gfx90c,
             Arch::Rdna35Gfx1150,
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,
@@ -927,6 +934,7 @@ mod tests {
         assert!(rdna.contains("v_cvt_pk_rtz_f16_f32"), "expected v_cvt_pk_rtz_f16_f32 in:\n{rdna}");
 
         for arch in [
+            Arch::Gcn5Gfx90c,
             Arch::Rdna35Gfx1150,
             Arch::Rdna4Gfx1201,
             Arch::X86_64Avx512,

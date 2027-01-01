@@ -1,7 +1,9 @@
 pub mod asm;
+mod asm_gcn5;
 mod asm_rdna;
 mod asm_rdna35;
 mod decode_rdna;
+pub mod gcn5;
 pub mod nv;
 pub mod pack;
 pub mod preprocess;
@@ -24,6 +26,7 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Arch {
+    Gcn5Gfx90c = 90012,
     Rdna35Gfx1150 = 110500,
     Rdna35Gfx1151 = 110501,
     Rdna35Gfx1152 = 110502,
@@ -39,6 +42,7 @@ pub enum Arch {
 impl Arch {
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
+            90012 => Some(Self::Gcn5Gfx90c),
             110500 => Some(Self::Rdna35Gfx1150),
             110501 => Some(Self::Rdna35Gfx1151),
             110502 => Some(Self::Rdna35Gfx1152),
@@ -55,6 +59,7 @@ impl Arch {
 
     pub fn from_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "gcn5" | "vega" | "renoir" | "gfx9" | "gfx90c" => Some(Self::Gcn5Gfx90c),
             "rdna35" | "rdna3.5" | "gfx115" | "gfx1150" => Some(Self::Rdna35Gfx1150),
             "gfx1151" => Some(Self::Rdna35Gfx1151),
             "gfx1152" => Some(Self::Rdna35Gfx1152),
@@ -71,7 +76,8 @@ impl Arch {
 
     pub fn vendor(self) -> &'static str {
         match self {
-            Self::Rdna35Gfx1150
+            Self::Gcn5Gfx90c
+            | Self::Rdna35Gfx1150
             | Self::Rdna35Gfx1151
             | Self::Rdna35Gfx1152
             | Self::Rdna35Gfx1153
@@ -84,6 +90,7 @@ impl Arch {
 
     pub fn family(self) -> &'static str {
         match self {
+            Self::Gcn5Gfx90c => "gcn",
             Self::Rdna35Gfx1150
             | Self::Rdna35Gfx1151
             | Self::Rdna35Gfx1152
@@ -97,6 +104,7 @@ impl Arch {
 
     pub fn uarch(self) -> &'static str {
         match self {
+            Self::Gcn5Gfx90c => "gcn5",
             Self::Rdna35Gfx1150
             | Self::Rdna35Gfx1151
             | Self::Rdna35Gfx1152
@@ -111,6 +119,7 @@ impl Arch {
 
     pub fn model(self) -> &'static str {
         match self {
+            Self::Gcn5Gfx90c => "gfx90c",
             Self::Rdna35Gfx1150 => "gfx1150",
             Self::Rdna35Gfx1151 => "gfx1151",
             Self::Rdna35Gfx1152 => "gfx1152",
@@ -126,6 +135,7 @@ impl Arch {
 
     pub fn target_chain(self) -> &'static [&'static str] {
         match self {
+            Self::Gcn5Gfx90c => &["amd/gcn/gcn5/gfx90c", "amd/gcn/gcn5", "amd/gcn", "common"],
             Self::Rdna35Gfx1150 => &["amd/rdna/rdna35/gfx1150", "amd/rdna/rdna35", "amd/rdna", "common"],
             Self::Rdna35Gfx1151 => &["amd/rdna/rdna35/gfx1151", "amd/rdna/rdna35", "amd/rdna", "common"],
             Self::Rdna35Gfx1152 => &["amd/rdna/rdna35/gfx1152", "amd/rdna/rdna35", "amd/rdna", "common"],
@@ -150,6 +160,10 @@ impl Arch {
             ("SPASM_UARCH", self.uarch()),
             ("SPASM_MODEL", self.model()),
         ]
+    }
+
+    pub fn is_gcn5(self) -> bool {
+        matches!(self, Self::Gcn5Gfx90c)
     }
 
     pub fn is_rdna35(self) -> bool {
@@ -184,6 +198,7 @@ impl Arch {
     /// True if a device running `self` can execute bytecode compiled for `kernel_arch`.
     pub fn can_execute(self, kernel_arch: Arch) -> bool {
         match (self, kernel_arch) {
+            (a, b) if a.is_gcn5() && b.is_gcn5() => true,
             (a, b) if a.is_rdna35() && b.is_rdna35() => true,
             (a, b) if a.is_rdna4() && b.is_rdna4() => true,
             (Self::X86_64Avx512, b) if b.is_x86_64() => true,
@@ -351,6 +366,20 @@ pub enum Op {
         wt_mask: u8,
         label: u32,
     },
+    /// Pre-encoded GCN 5 (GFX9) instruction words (1..=4 DWORDs) + highest VGPR/SGPR counts touched.
+    Gcn5Raw {
+        words: [u32; 4],
+        len: u8,
+        vgpr_count: u16,
+        sgpr_count: u16,
+    },
+    /// Symbolic GCN 5 (GFX9) label branch (`SOPP` or `SOPK`).
+    Gcn5BranchRaw {
+        is_sopk: bool,
+        op: u8,
+        sdst: u8,
+        label: u32,
+    },
 }
 
 const BYTECODE_MAGIC: [u8; 4] = *b"SPMB";
@@ -379,6 +408,8 @@ const TAG_X86_64_RAW: u8 = 0x40;
 const TAG_X86_64_BRANCH: u8 = 0x41;
 const TAG_NV_RAW: u8 = 0x50;
 const TAG_NV_BRANCH: u8 = 0x51;
+const TAG_GCN5_RAW: u8 = 0x60;
+const TAG_GCN5_BRANCH_RAW: u8 = 0x61;
 
 /// Programmatic kernel builder emitting a flat instruction stream into bytecode.
 #[derive(Debug, Clone)]
@@ -814,6 +845,53 @@ impl Builder {
         Ok(())
     }
 
+    pub fn emit_gcn5_raw(
+        &mut self,
+        words: &[u32],
+        vgpr_count: u16,
+        sgpr_count: u16,
+    ) -> Result<(), IsaError> {
+        if !self.arch.is_gcn5() {
+            return Err(IsaError::UnsupportedArch(self.arch as u32));
+        }
+        if words.is_empty() || words.len() > 4 {
+            return Err(IsaError::InvalidInstruction(
+                "raw GCN 5 instruction must be 1..=4 DWORDs",
+            ));
+        }
+        let mut buf = [0u32; 4];
+        buf[..words.len()].copy_from_slice(words);
+        self.ops.push(Op::Gcn5Raw {
+            words: buf,
+            len: words.len() as u8,
+            vgpr_count,
+            sgpr_count,
+        });
+        Ok(())
+    }
+
+    pub fn emit_gcn5_branch_raw(
+        &mut self,
+        is_sopk: bool,
+        op: u8,
+        sdst: u8,
+        label: u32,
+    ) -> Result<(), IsaError> {
+        if !self.arch.is_gcn5() {
+            return Err(IsaError::UnsupportedArch(self.arch as u32));
+        }
+        if label >= self.next_label {
+            return Err(IsaError::InvalidInstruction("unknown branch target label"));
+        }
+        self.ops.push(Op::Gcn5BranchRaw {
+            is_sopk,
+            op,
+            sdst,
+            label,
+        });
+        Ok(())
+    }
+
     pub fn emit_nv_raw(&mut self, words: [u32; 4]) -> Result<(), IsaError> {
         if !self.arch.is_nvidia() {
             return Err(IsaError::UnsupportedArch(self.arch as u32));
@@ -1092,6 +1170,32 @@ impl Builder {
                     out.push((pred & 7) | ((pred_inv as u8) << 3));
                     out.push(delay);
                     out.push(wt_mask);
+                    out.extend_from_slice(&label.to_le_bytes());
+                }
+                Op::Gcn5Raw {
+                    words,
+                    len,
+                    vgpr_count,
+                    sgpr_count,
+                } => {
+                    out.push(TAG_GCN5_RAW);
+                    out.push(len);
+                    out.extend_from_slice(&vgpr_count.to_le_bytes());
+                    out.extend_from_slice(&sgpr_count.to_le_bytes());
+                    for &w in &words[..(len as usize).min(4)] {
+                        out.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+                Op::Gcn5BranchRaw {
+                    is_sopk,
+                    op,
+                    sdst,
+                    label,
+                } => {
+                    out.push(TAG_GCN5_BRANCH_RAW);
+                    out.push(u8::from(is_sopk));
+                    out.push(op);
+                    out.push(sdst);
                     out.extend_from_slice(&label.to_le_bytes());
                 }
             }
@@ -1666,6 +1770,36 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
                     label,
                 });
             }
+            TAG_GCN5_RAW => {
+                let len = read_u8(bytes, &mut pos)?;
+                if len == 0 || len > 4 {
+                    return Err(IsaError::InvalidBytecode("invalid raw GCN 5 instruction length"));
+                }
+                let vgpr_count = read_u16(bytes, &mut pos)?;
+                let sgpr_count = read_u16(bytes, &mut pos)?;
+                let mut words = [0u32; 4];
+                for w in words.iter_mut().take(len as usize) {
+                    *w = read_u32(bytes, &mut pos)?;
+                }
+                ops.push(Op::Gcn5Raw {
+                    words,
+                    len,
+                    vgpr_count,
+                    sgpr_count,
+                });
+            }
+            TAG_GCN5_BRANCH_RAW => {
+                let is_sopk = read_u8(bytes, &mut pos)? != 0;
+                let op = read_u8(bytes, &mut pos)?;
+                let sdst = read_u8(bytes, &mut pos)?;
+                let label = read_u32(bytes, &mut pos)?;
+                ops.push(Op::Gcn5BranchRaw {
+                    is_sopk,
+                    op,
+                    sdst,
+                    label,
+                });
+            }
             _ => return Err(IsaError::InvalidBytecode("unknown instruction tag")),
         }
     }
@@ -1687,11 +1821,12 @@ pub fn decode_bytecode(bytes: &[u8]) -> Result<DecodedBytecode, IsaError> {
 #[derive(Debug, Clone)]
 pub struct LoweredKernel {
     pub arch: Arch,
-    /// Fixed-width 32-bit machine words (populated for RDNA targets).
+    /// Fixed-width 32-bit machine words (populated for GPU targets).
     pub words: Vec<u32>,
     /// Variable-length machine bytes (populated for byte-oriented targets such as x86-64).
     pub code: Vec<u8>,
     pub vgpr_count: u32,
+    pub sgpr_count: u32,
     pub lds_bytes: u32,
     pub kernarg_size: u32,
     pub kernel_flags: u16,
@@ -1723,13 +1858,26 @@ pub fn bytecode_arch(bytes: &[u8]) -> Result<Arch, IsaError> {
 /// Lower `spasm` bytecode for its target architecture (RDNA 3.5, RDNA4, or x86-64).
 pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredKernel, IsaError> {
     let arch = bytecode_arch(bytecode)?;
-    if arch.is_nvidia() {
+    if arch.is_gcn5() {
+        let l = gcn5::lower_detailed(bytecode)?;
+        Ok(LoweredKernel {
+            arch,
+            words: l.words,
+            code: Vec::new(),
+            vgpr_count: l.vgpr_count,
+            sgpr_count: l.sgpr_count,
+            lds_bytes: l.lds_bytes,
+            kernarg_size: l.kernarg_size,
+            kernel_flags: l.kernel_flags,
+        })
+    } else if arch.is_nvidia() {
         let l = nv::lower_detailed(bytecode)?;
         Ok(LoweredKernel {
             arch,
             words: l.words,
             code: Vec::new(),
             vgpr_count: l.reg_count,
+            sgpr_count: 0,
             lds_bytes: l.lds_bytes,
             kernarg_size: l.kernarg_size,
             kernel_flags: l.kernel_flags,
@@ -1741,6 +1889,7 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredKernel, IsaError> {
             words: Vec::new(),
             code: l.code,
             vgpr_count: 0,
+            sgpr_count: 0,
             lds_bytes: l.lds_bytes,
             kernarg_size: l.kernarg_size,
             kernel_flags: l.kernel_flags,
@@ -1752,6 +1901,7 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredKernel, IsaError> {
             words: l.words,
             code: Vec::new(),
             vgpr_count: l.vgpr_count,
+            sgpr_count: 0,
             lds_bytes: l.lds_bytes,
             kernarg_size: l.kernarg_size,
             kernel_flags: l.kernel_flags,
@@ -1763,6 +1913,7 @@ pub fn lower_detailed(bytecode: &[u8]) -> Result<LoweredKernel, IsaError> {
             words: l.words,
             code: Vec::new(),
             vgpr_count: l.vgpr_count,
+            sgpr_count: 0,
             lds_bytes: l.lds_bytes,
             kernarg_size: l.kernarg_size,
             kernel_flags: l.kernel_flags,
@@ -1779,7 +1930,29 @@ pub fn build_code_object_for_arch(
     kernarg_size: u32,
     kernel_flags: u16,
 ) -> Vec<u8> {
-    if arch.is_rdna35() {
+    build_code_object_for_arch_ex(arch, words, vgpr_count, 0, lds_bytes, kernarg_size, kernel_flags)
+}
+
+/// Build a ready-to-load AMDHSA code object blob with explicit SGPR count (used by GCN 5 / GFX9).
+pub fn build_code_object_for_arch_ex(
+    arch: Arch,
+    words: &[u32],
+    vgpr_count: u32,
+    sgpr_count: u32,
+    lds_bytes: u32,
+    kernarg_size: u32,
+    kernel_flags: u16,
+) -> Vec<u8> {
+    if arch.is_gcn5() {
+        gcn5::build_code_object_with_flags(
+            words,
+            vgpr_count,
+            sgpr_count,
+            lds_bytes,
+            kernarg_size,
+            kernel_flags,
+        )
+    } else if arch.is_rdna35() {
         rdna35::build_code_object_with_flags(words, vgpr_count, lds_bytes, kernarg_size, kernel_flags)
     } else {
         rdna4::build_code_object_with_flags(words, vgpr_count, lds_bytes, kernarg_size, kernel_flags)
@@ -1795,7 +1968,9 @@ pub fn lower_to_words(bytecode: &[u8]) -> Result<(Vec<u32>, u32, u32, u32), IsaE
 /// Disassemble `spasm` bytecode by lowering it to native machine code and decoding it.
 pub fn disassemble_bytecode(bytecode: &[u8]) -> Result<String, IsaError> {
     let l = lower_detailed(bytecode)?;
-    if l.arch.is_nvidia() {
+    if l.arch.is_gcn5() {
+        gcn5::disassemble_to_string(&l.words)
+    } else if l.arch.is_nvidia() {
         nv::disassemble_to_string(&l.words)
     } else if l.arch.is_x86_64() {
         x86_64::disassemble_to_string(&l.code)

@@ -62,11 +62,21 @@ fn rdna_width_align_of(ty: IrType) -> (u16, u16) {
     }
 }
 
-fn is_64bit_scalar_ty(ty: IrType) -> bool {
+fn gcn5_width_align_of(ty: IrType) -> (u16, u16) {
+    match ty {
+        IrType::Ptr(_) | IrType::Scalar(ScalarType::U64 | ScalarType::I64) | IrType::Mask => {
+            (2, 2)
+        }
+        IrType::Quad(_) => (4, 1),
+        _ => (1, 1),
+    }
+}
+
+fn is_64bit_scalar_ty(ty: IrType, is_gcn5: bool) -> bool {
     matches!(
         ty,
         IrType::Ptr(_) | IrType::Scalar(ScalarType::U64 | ScalarType::I64)
-    )
+    ) || (is_gcn5 && ty == IrType::Mask)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -635,6 +645,8 @@ fn emit_rdna_from_ir(m: &IrModule, prog: &CheckedProgram) -> Result<String, Lang
         }
     }
 
+    let is_gcn5 = arch.is_gcn5();
+    let max_s: u8 = if is_gcn5 { 101 } else { 103 };
     let mut chosen: Option<(
         Option<u8>,
         u8,
@@ -651,7 +663,7 @@ fn emit_rdna_from_ir(m: &IrModule, prog: &CheckedProgram) -> Result<String, Lang
         let mut sub32_fixups: Vec<(u8, u8, u32, ScalarType)> = Vec::new();
         let ka_base_s = if preload_dwords > 0 {
             let base = (cur_fixed_s + 3) & !3;
-            if (base as u32) + (preload_dwords as u32) > 103 {
+            if (base as u32) + (preload_dwords as u32) > max_s as u32 {
                 continue;
             }
             cur_fixed_s = base + preload_dwords;
@@ -671,7 +683,7 @@ fn emit_rdna_from_ir(m: &IrModule, prog: &CheckedProgram) -> Result<String, Lang
                     param_locs[i] = ParamLoc::Sgpr32(src_r);
                 } else {
                     let dst_r = cur_fixed_s;
-                    if dst_r > 103 {
+                    if dst_r > max_s {
                         overflow = true;
                         break;
                     }
@@ -695,14 +707,18 @@ fn emit_rdna_from_ir(m: &IrModule, prog: &CheckedProgram) -> Result<String, Lang
             None
         };
 
-        let scalar_regs: Vec<u16> = (cur_fixed_s as u16..=103).collect();
+        let scalar_regs: Vec<u16> = (cur_fixed_s as u16..=max_s as u16).collect();
         let vec_regs: Vec<u16> = (8u16..=254).collect();
         let cfg = RegAllocConfig {
             scalar_regs: &scalar_regs,
             vec_regs: &vec_regs,
             mask_regs: &[],
             class_of: rdna_class_of,
-            width_align_of: rdna_width_align_of,
+            width_align_of: if is_gcn5 {
+                gcn5_width_align_of
+            } else {
+                rdna_width_align_of
+            },
             vec_lru_bucket: None,
         };
         let ra = regalloc::allocate(m, &cfg, &folds.skip_alloc);
@@ -771,6 +787,189 @@ fn emit_rdna_from_ir(m: &IrModule, prog: &CheckedProgram) -> Result<String, Lang
 impl<'a> RdnaIrLower<'a> {
     fn is_rdna4(&self) -> bool {
         self.arch.is_rdna4()
+    }
+
+    fn is_gcn5(&self) -> bool {
+        self.arch.is_gcn5()
+    }
+
+    fn lane_width(&self) -> u32 {
+        match self.prog.consts.get("W") {
+            Some((_, ConstVal::Int(w))) => *w as u32,
+            _ => if self.is_gcn5() { 64 } else { 32 },
+        }
+    }
+
+    fn s_load_op(&self, dwords: u8) -> &'static str {
+        if self.is_gcn5() {
+            match dwords {
+                1 => "s_load_dword",
+                2 => "s_load_dwordx2",
+                4 => "s_load_dwordx4",
+                8 => "s_load_dwordx8",
+                16 => "s_load_dwordx16",
+                _ => unreachable!(),
+            }
+        } else {
+            match dwords {
+                1 => "s_load_b32",
+                2 => "s_load_b64",
+                4 => "s_load_b128",
+                8 => "s_load_b256",
+                16 => "s_load_b512",
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn ds_read_op(&self, bytes: u8) -> &'static str {
+        match (self.is_gcn5(), bytes) {
+            (true, 4) => "ds_read_b32",
+            (true, 16) => "ds_read_b128",
+            (false, 4) => "ds_load_b32",
+            (false, 16) => "ds_load_b128",
+            _ => unreachable!(),
+        }
+    }
+
+    fn ds_write_op(&self, bytes: u8) -> &'static str {
+        match (self.is_gcn5(), bytes) {
+            (true, 4) => "ds_write_b32",
+            (true, 16) => "ds_write_b128",
+            (false, 4) => "ds_store_b32",
+            (false, 16) => "ds_store_b128",
+            _ => unreachable!(),
+        }
+    }
+
+    fn v_add_u32_op(&self) -> &'static str {
+        if self.is_gcn5() {
+            "v_add_u32"
+        } else {
+            "v_add_nc_u32"
+        }
+    }
+
+    fn v_sub_u32_op(&self) -> &'static str {
+        if self.is_gcn5() {
+            "v_sub_u32"
+        } else {
+            "v_sub_nc_u32"
+        }
+    }
+
+    fn v_subrev_u32_op(&self) -> &'static str {
+        if self.is_gcn5() {
+            "v_subrev_u32"
+        } else {
+            "v_subrev_nc_u32"
+        }
+    }
+
+    fn v_cvt_pkrtz_op(&self) -> &'static str {
+        if self.is_gcn5() {
+            "v_cvt_pkrtz_f16_f32"
+        } else {
+            "v_cvt_pk_rtz_f16_f32"
+        }
+    }
+
+    fn global_load_b128_op(&self) -> &'static str {
+        if self.is_gcn5() {
+            "global_load_dwordx4"
+        } else {
+            "global_load_b128"
+        }
+    }
+
+    fn global_store_b128_op(&self) -> &'static str {
+        if self.is_gcn5() {
+            "global_store_dwordx4"
+        } else {
+            "global_store_b128"
+        }
+    }
+
+    fn global_load_scalar_op(&self, elem: ScalarType) -> &'static str {
+        if self.is_gcn5() {
+            match elem {
+                ScalarType::U8 | ScalarType::Bool => "global_load_ubyte",
+                ScalarType::I8 => "global_load_sbyte",
+                ScalarType::U16 | ScalarType::F16 | ScalarType::BF16 => "global_load_ushort",
+                ScalarType::I16 => "global_load_sshort",
+                ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_load_dword",
+                ScalarType::U64 | ScalarType::I64 => "global_load_dwordx2",
+            }
+        } else {
+            match elem {
+                ScalarType::U8 | ScalarType::Bool => "global_load_u8",
+                ScalarType::I8 => "global_load_i8",
+                ScalarType::U16 | ScalarType::F16 | ScalarType::BF16 => "global_load_u16",
+                ScalarType::I16 => "global_load_i16",
+                ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_load_b32",
+                ScalarType::U64 | ScalarType::I64 => "global_load_b64",
+            }
+        }
+    }
+
+    fn global_store_scalar_op(&self, elem: ScalarType) -> &'static str {
+        if self.is_gcn5() {
+            match elem {
+                ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => "global_store_byte",
+                ScalarType::U16 | ScalarType::I16 | ScalarType::F16 | ScalarType::BF16 => {
+                    "global_store_short"
+                }
+                ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_store_dword",
+                ScalarType::U64 | ScalarType::I64 => "global_store_dwordx2",
+            }
+        } else {
+            match elem {
+                ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => "global_store_b8",
+                ScalarType::U16 | ScalarType::I16 | ScalarType::F16 | ScalarType::BF16 => {
+                    "global_store_b16"
+                }
+                ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_store_b32",
+                ScalarType::U64 | ScalarType::I64 => "global_store_b64",
+            }
+        }
+    }
+
+    /// Materialize a wave mask into an SGPR (RDNA Wave32) or even-aligned SGPR pair (GCN5 Wave64).
+    /// `scratch_even` MUST be even (e.g. `6` -> `s[6:7]`) so it never conflicts with `s[2:3]` (exec) or `s[4:5]` (ptr).
+    fn get_mask_tok(&mut self, mask: ValueId, scratch_even: u8) -> String {
+        if self.is_gcn5() {
+            let r = self.get_s64(mask, scratch_even);
+            format!("s[{}:{}]", r, r + 1)
+        } else {
+            let r = self.get_s32(mask, scratch_even);
+            format!("s{r}")
+        }
+    }
+
+    fn emit_save_exec_and_mask(&mut self, mask_tok: &str) {
+        if self.is_gcn5() {
+            self.line(format!("s_and_saveexec_b64 s[2:3], {mask_tok}"));
+        } else {
+            self.line(format!("s_and_saveexec_b32 s2, {mask_tok}"));
+        }
+    }
+
+    fn emit_restore_exec(&mut self) {
+        if self.is_gcn5() {
+            self.line("s_mov_b64 exec, s[2:3]");
+        } else {
+            self.line("s_mov_b32 exec_lo, s2");
+        }
+    }
+
+    fn emit_save_exec_lane0(&mut self) {
+        if self.is_gcn5() {
+            self.line("s_mov_b64 s[2:3], exec");
+            self.line("s_mov_b64 exec, 1");
+        } else {
+            self.line("s_mov_b32 s2, exec_lo");
+            self.line("s_mov_b32 exec_lo, 1");
+        }
     }
 
     fn line(&mut self, s: impl AsRef<str>) {
@@ -888,6 +1087,8 @@ impl<'a> RdnaIrLower<'a> {
     fn emit_wait_store(&mut self) {
         if self.is_rdna4() {
             self.line("s_wait_storecnt 0");
+        } else if self.is_gcn5() {
+            self.line("s_waitcnt vmcnt(0)");
         } else {
             self.line("s_waitcnt_vscnt null, 0");
         }
@@ -1187,8 +1388,9 @@ impl<'a> RdnaIrLower<'a> {
                 IrOp::Param(idx) => {
                     if let ParamLoc::Kernarg(off) = self.param_locs[idx as usize] {
                         let aligned = off & !3;
+                        let sop = self.s_load_op(1);
                         self.line(format!(
-                            "s_load_b32 s{scratch_s}, s[0:1], 0x{aligned:x}"
+                            "{sop} s{scratch_s}, s[0:1], 0x{aligned:x}"
                         ));
                         self.emit_wait_km();
                         let shift = (off & 3) * 8;
@@ -1263,14 +1465,28 @@ impl<'a> RdnaIrLower<'a> {
             match self.m.insts[iid.0 as usize].op {
                 IrOp::Param(idx) => {
                     if let ParamLoc::Kernarg(off) = self.param_locs[idx as usize] {
+                        let sop = self.s_load_op(2);
                         self.line(format!(
-                            "s_load_b64 s[{}:{}], s[0:1], 0x{off:x}",
+                            "{sop} s[{}:{}], s[0:1], 0x{off:x}",
                             scratch_s64,
                             scratch_s64 + 1
                         ));
                         self.emit_wait_km();
                         return scratch_s64;
                     }
+                }
+                IrOp::ConstBool(b) => {
+                    if b && self.is_gcn5() {
+                        self.line(format!(
+                            "s_mov_b64 s[{}:{}], exec",
+                            scratch_s64,
+                            scratch_s64 + 1
+                        ));
+                    } else {
+                        self.line(format!("s_mov_b32 s{scratch_s64}, {}", u32::from(b)));
+                        self.line(format!("s_mov_b32 s{}, 0", scratch_s64 + 1));
+                    }
+                    return scratch_s64;
                 }
                 IrOp::Undef => {
                     self.line(format!("s_mov_b32 s{scratch_s64}, 0"));
@@ -1349,12 +1565,11 @@ impl<'a> RdnaIrLower<'a> {
             }
             ScalarType::BF16 => {
                 // IEEE RNE f32 -> bf16: ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16)
+                let vadd = self.v_add_u32_op();
                 self.line(format!("v_lshrrev_b32 v{scratch_v}, 16, v{v_src}"));
                 self.line(format!("v_and_b32 v{scratch_v}, 1, v{scratch_v}"));
-                self.line(format!(
-                    "v_add_nc_u32 v{scratch_v}, v{v_src}, v{scratch_v}"
-                ));
-                self.line(format!("v_add_nc_u32 v{scratch_v}, 0x7fff, v{scratch_v}"));
+                self.line(format!("{vadd} v{scratch_v}, v{v_src}, v{scratch_v}"));
+                self.line(format!("{vadd} v{scratch_v}, 0x7fff, v{scratch_v}"));
                 self.line(format!("v_lshrrev_b32 v{scratch_v}, 16, v{scratch_v}"));
                 scratch_v
             }
@@ -1362,7 +1577,12 @@ impl<'a> RdnaIrLower<'a> {
         }
     }
 
-    fn emit_widen_half_vec(&mut self, v: u8, elem: ScalarType, mask_and_fb: Option<(u8, ValueId)>) {
+    fn emit_widen_half_vec(
+        &mut self,
+        v: u8,
+        elem: ScalarType,
+        mask_and_fb: Option<(&str, ValueId)>,
+    ) {
         if !elem.is_half() {
             return;
         }
@@ -1372,11 +1592,11 @@ impl<'a> RdnaIrLower<'a> {
             ScalarType::BF16 => self.line(format!("v_lshlrev_b32 v{v}, 16, v{v}")),
             _ => unreachable!(),
         }
-        if let Some((s_mask, fb)) = mask_and_fb {
+        if let Some((sm_tok, fb)) = mask_and_fb {
             if !self.is_zero_const(fb) {
-                let fb_tok = self.scalar_op_tok(fb, 3, true);
+                let fb_tok = self.scalar_op_tok(fb, 2, true);
                 self.line(format!("v_mov_b32 v4, {fb_tok}"));
-                self.line(format!("v_cndmask_b32_e64 v{v}, v4, v{v}, s{s_mask}"));
+                self.line(format!("v_cndmask_b32_e64 v{v}, v4, v{v}, {sm_tok}"));
             }
         }
     }
@@ -1427,10 +1647,11 @@ impl<'a> RdnaIrLower<'a> {
         preload_dwords: u8,
         sub32_fixups: &[(u8, u8, u32, ScalarType)],
     ) {
+        let w = self.lane_width();
         let _ = writeln!(
             self.out,
             "; Generated by spasm-lang (.spcl -> SSA IR -> .spasm)\n\
-             ; kernel {} (kernarg_size={}, W=32, NUM_WAVES={}, lds_bytes={})\n\
+             ; kernel {} (kernarg_size={}, W={w}, NUM_WAVES={}, lds_bytes={})\n\
              .arch {}",
             self.m.kernel_name,
             self.m.kernarg_size,
@@ -1446,13 +1667,14 @@ impl<'a> RdnaIrLower<'a> {
         }
         self.out.push('\n');
 
-        // 0) Multi-wave workgroups: extract wave_id and mask v0 = lane_id (0..31)
+        // 0) Multi-wave workgroups: extract wave_id and mask v0 = lane_id (0..W-1)
         if self.m.num_waves > 1 {
+            let (sh, mask) = if self.is_gcn5() { (6, 63) } else { (5, 31) };
             if let Some(sw) = self.s_wave_id {
-                self.line("v_lshrrev_b32 v3, 5, v0");
+                self.line(format!("v_lshrrev_b32 v3, {sh}, v0"));
                 self.line(format!("v_readfirstlane_b32 s{sw}, v3"));
             }
-            self.line("v_and_b32 v0, 31, v0");
+            self.line(format!("v_and_b32 v0, {mask}, v0"));
         }
 
         // 1) Save hardware workgroup IDs BEFORE any s_load / scratch clobber!
@@ -1486,19 +1708,24 @@ impl<'a> RdnaIrLower<'a> {
                 let r = base_s + dw;
                 let off = (dw as u32) * 4;
                 if rem >= 16 && r.is_multiple_of(4) {
-                    self.line(format!("s_load_b512 s[{}:{}], s[0:1], 0x{off:x}", r, r + 15));
+                    let op = self.s_load_op(16);
+                    self.line(format!("{op} s[{}:{}], s[0:1], 0x{off:x}", r, r + 15));
                     dw += 16;
                 } else if rem >= 8 && r.is_multiple_of(4) {
-                    self.line(format!("s_load_b256 s[{}:{}], s[0:1], 0x{off:x}", r, r + 7));
+                    let op = self.s_load_op(8);
+                    self.line(format!("{op} s[{}:{}], s[0:1], 0x{off:x}", r, r + 7));
                     dw += 8;
                 } else if rem >= 4 && r.is_multiple_of(4) {
-                    self.line(format!("s_load_b128 s[{}:{}], s[0:1], 0x{off:x}", r, r + 3));
+                    let op = self.s_load_op(4);
+                    self.line(format!("{op} s[{}:{}], s[0:1], 0x{off:x}", r, r + 3));
                     dw += 4;
                 } else if rem >= 2 && r.is_multiple_of(2) {
-                    self.line(format!("s_load_b64 s[{}:{}], s[0:1], 0x{off:x}", r, r + 1));
+                    let op = self.s_load_op(2);
+                    self.line(format!("{op} s[{}:{}], s[0:1], 0x{off:x}", r, r + 1));
                     dw += 2;
                 } else {
-                    self.line(format!("s_load_b32 s{r}, s[0:1], 0x{off:x}"));
+                    let op = self.s_load_op(1);
+                    self.line(format!("{op} s{r}, s[0:1], 0x{off:x}"));
                     dw += 1;
                 }
             }
@@ -1581,7 +1808,7 @@ impl<'a> RdnaIrLower<'a> {
             match p_loc {
                 PhysLoc::Reg(RegClass::Scalar, pd) => {
                     let pd = pd as u8;
-                    if is_64bit_scalar_ty(p_ty) {
+                    if is_64bit_scalar_ty(p_ty, self.is_gcn5()) {
                         if let Some(ps) = self.fixed_s64(arg) {
                             if ps != pd {
                                 s_reg_copies.push((pd, ps));
@@ -1696,7 +1923,7 @@ impl<'a> RdnaIrLower<'a> {
             match p_loc {
                 PhysLoc::Reg(RegClass::Scalar, pd) => {
                     let pd = pd as u8;
-                    if is_64bit_scalar_ty(p_ty) {
+                    if is_64bit_scalar_ty(p_ty, self.is_gcn5()) {
                         if self.fixed_s64(arg) != Some(pd) {
                             return true;
                         }
@@ -1761,8 +1988,13 @@ impl<'a> RdnaIrLower<'a> {
                 self.line(format!("{br} {target}"));
             }
             IrOp::MaskAny(mask) => {
-                let m = self.get_s32(mask, 2);
-                self.line(format!("s_cmp_lg_u32 s{m}, 0"));
+                if self.is_gcn5() {
+                    let m = self.get_s64(mask, 4);
+                    self.line(format!("s_and_b64 s[2:3], s[{}:{}], exec", m, m + 1));
+                } else {
+                    let m = self.get_s32(mask, 2);
+                    self.line(format!("s_cmp_lg_u32 s{m}, 0"));
+                }
                 let br = if branch_on {
                     "s_cbranch_scc1"
                 } else {
@@ -1803,7 +2035,11 @@ impl<'a> RdnaIrLower<'a> {
                     };
                     self.line(format!("v_mov_b32 v3, {lt}"));
                     self.line(format!("v_mov_b32 v4, {rt}"));
-                    self.line(format!("v_cmp_{cc}_f32_e64 s2, v3, v4"));
+                    if self.is_gcn5() {
+                        self.line(format!("v_cmp_{cc}_f32_e64 s[2:3], v3, v4"));
+                    } else {
+                        self.line(format!("v_cmp_{cc}_f32_e64 s2, v3, v4"));
+                    }
                     self.line("s_and_b32 s2, s2, 1");
                     self.line("s_cmp_eq_u32 s2, 0");
                     let br = if branch_on {
@@ -1923,7 +2159,7 @@ impl<'a> RdnaIrLower<'a> {
                     if s != d {
                         self.line(format!("v_mov_b32 v{d}, v{s}"));
                     }
-                } else if is_64bit_scalar_ty(ty) {
+                } else if is_64bit_scalar_ty(ty, self.is_gcn5()) {
                     let d = self.dst_s64(dst);
                     let s = self.get_s64(src, d);
                     if s != d {
@@ -1968,7 +2204,8 @@ impl<'a> RdnaIrLower<'a> {
                     (UnOp::Neg, IrType::Vec(ScalarType::I32)) => {
                         let sv = self.get_v32(src, 3);
                         let d = self.dst_v32(dst);
-                        self.line(format!("v_sub_nc_u32 v{d}, 0, v{sv}"));
+                        let vsub = self.v_sub_u32_op();
+                        self.line(format!("{vsub} v{d}, 0, v{sv}"));
                     }
                     (UnOp::Not, IrType::Scalar(ScalarType::Bool)) => {
                         let s = self.get_s32(src, 2);
@@ -1976,9 +2213,21 @@ impl<'a> RdnaIrLower<'a> {
                         self.line(format!("s_xor_b32 s{d}, s{s}, 1"));
                     }
                     (UnOp::Not, IrType::Mask) => {
-                        let s = self.get_s32(src, 2);
-                        let d = self.dst_s32(dst);
-                        self.line(format!("s_not_b32 s{d}, s{s}"));
+                        if self.is_gcn5() {
+                            let s = self.get_s64(src, 4);
+                            let d = self.dst_s64(dst);
+                            self.line(format!(
+                                "s_andn2_b64 s[{}:{}], exec, s[{}:{}]",
+                                d,
+                                d + 1,
+                                s,
+                                s + 1
+                            ));
+                        } else {
+                            let s = self.get_s32(src, 2);
+                            let d = self.dst_s32(dst);
+                            self.line(format!("s_not_b32 s{d}, s{s}"));
+                        }
                     }
                     _ => {
                         return Err(LangError::new(
@@ -2073,9 +2322,22 @@ impl<'a> RdnaIrLower<'a> {
                 let vb = self.get_v32(b, 4);
                 let vc = self.get_v32(acc, 5);
                 let d = self.dst_v32(dst);
-                self.line(format!(
-                    "v_dot4_i32_iu8 v{d}, v{va}, v{vb}, v{vc} neg_lo:[0,1,0]"
-                ));
+                if self.is_gcn5() {
+                    let acc_v = if d != va && d != vb { d } else { 5 };
+                    for (k, bit) in [0u32, 8, 16, 24].iter().enumerate() {
+                        let prev = if k == 0 { vc } else { acc_v };
+                        self.line(format!("v_bfe_u32 v6, v{va}, {bit}, 8"));
+                        self.line(format!("v_bfe_i32 v7, v{vb}, {bit}, 8"));
+                        self.line(format!("v_mad_i32_i24 v{acc_v}, v6, v7, v{prev}"));
+                    }
+                    if acc_v != d {
+                        self.line(format!("v_mov_b32 v{d}, v{acc_v}"));
+                    }
+                } else {
+                    self.line(format!(
+                        "v_dot4_i32_iu8 v{d}, v{va}, v{vb}, v{vc} neg_lo:[0,1,0]"
+                    ));
+                }
             }
             IrOp::Dot4I8I8 { a, b, acc } => {
                 let dst = res.unwrap();
@@ -2083,20 +2345,35 @@ impl<'a> RdnaIrLower<'a> {
                 let vb = self.get_v32(b, 4);
                 let vc = self.get_v32(acc, 5);
                 let d = self.dst_v32(dst);
-                self.line(format!("v_dot4_i32_i8 v{d}, v{va}, v{vb}, v{vc}"));
+                if self.is_gcn5() {
+                    let acc_v = if d != va && d != vb { d } else { 5 };
+                    for (k, bit) in [0u32, 8, 16, 24].iter().enumerate() {
+                        let prev = if k == 0 { vc } else { acc_v };
+                        self.line(format!("v_bfe_i32 v6, v{va}, {bit}, 8"));
+                        self.line(format!("v_bfe_i32 v7, v{vb}, {bit}, 8"));
+                        self.line(format!("v_mad_i32_i24 v{acc_v}, v6, v7, v{prev}"));
+                    }
+                    if acc_v != d {
+                        self.line(format!("v_mov_b32 v{d}, v{acc_v}"));
+                    }
+                } else {
+                    self.line(format!("v_dot4_i32_i8 v{d}, v{va}, v{vb}, v{vc}"));
+                }
             }
             IrOp::PackF16x2 { lo, hi } => {
                 let dst = res.unwrap();
                 let vlo = self.get_v32(lo, 3);
                 let vhi = self.get_v32(hi, 4);
                 let d = self.dst_v32(dst);
-                self.line(format!("v_cvt_pk_rtz_f16_f32 v{d}, v{vlo}, v{vhi}"));
+                let op = self.v_cvt_pkrtz_op();
+                self.line(format!("{op} v{d}, v{vlo}, v{vhi}"));
             }
             IrOp::SplatF16x2(x) => {
                 let dst = res.unwrap();
                 let vx = self.get_v32(x, 3);
                 let d = self.dst_v32(dst);
-                self.line(format!("v_cvt_pk_rtz_f16_f32 v{d}, v{vx}, v{vx}"));
+                let op = self.v_cvt_pkrtz_op();
+                self.line(format!("{op} v{d}, v{vx}, v{vx}"));
             }
             IrOp::UnpackF16x2Lo(x) => {
                 let dst = res.unwrap();
@@ -2161,7 +2438,8 @@ impl<'a> RdnaIrLower<'a> {
                 self.line("v_and_b32 v6, 0x08080808, v3");
                 self.line("v_lshrrev_b32 v6, 3, v6");
                 self.line("v_lshlrev_b32 v7, 7, v6");
-                self.line("v_sub_nc_u32 v6, v7, v6");
+                let vsub = self.v_sub_u32_op();
+                self.line(format!("{vsub} v6, v7, v6"));
                 self.line("v_or_b32 v6, v6, v7");
                 self.line(format!("v_bfi_b32 v{d}, v6, v4, v5"));
             }
@@ -2284,12 +2562,12 @@ impl<'a> RdnaIrLower<'a> {
 
             IrOp::Select { cond, t, f } => {
                 let dst = res.unwrap();
-                let sm = self.get_s32(cond, 2);
+                let sm_tok = self.get_mask_tok(cond, 6);
                 let vt = self.get_v32(t, 3);
                 let vf = self.get_v32(f, 4);
                 let d = self.dst_v32(dst);
-                // RDNA v_cndmask_b32 vdst, src0(false), src1(true), ssrc2(mask)
-                self.line(format!("v_cndmask_b32_e64 v{d}, v{vf}, v{vt}, s{sm}"));
+                // AMD v_cndmask_b32 vdst, src0(false), src1(true), ssrc2(mask)
+                self.line(format!("v_cndmask_b32_e64 v{d}, v{vf}, v{vt}, {sm_tok}"));
             }
 
             IrOp::UnaryMath { op, src } => {
@@ -2341,7 +2619,7 @@ impl<'a> RdnaIrLower<'a> {
                     (ReduceOp::Sum, ScalarType::F32) => "v_add_f32",
                     (ReduceOp::Max, ScalarType::F32) => self.v_max_f32_op(),
                     (ReduceOp::Min, ScalarType::F32) => self.v_min_f32_op(),
-                    (ReduceOp::Sum, _) => "v_add_nc_u32",
+                    (ReduceOp::Sum, _) => self.v_add_u32_op(),
                     (ReduceOp::Max, ScalarType::I32) => "v_max_i32",
                     (ReduceOp::Min, ScalarType::I32) => "v_min_i32",
                     (ReduceOp::Max, ScalarType::U32) => "v_max_u32",
@@ -2349,16 +2627,40 @@ impl<'a> RdnaIrLower<'a> {
                     _ => unreachable!(),
                 };
                 self.line(format!("v_mov_b32 v3, v{sv}"));
-                self.line(format!("{comb}_dpp v3, v3, v3 quad_perm:[1,0,3,2]"));
-                self.line(format!("{comb}_dpp v3, v3, v3 quad_perm:[2,3,0,1]"));
-                self.line(format!("{comb}_dpp v3, v3, v3 row_xmask:4"));
-                self.line(format!("{comb}_dpp v3, v3, v3 row_xmask:8"));
-                self.line("s_mov_b32 s2, 0x76543210");
-                self.line("s_mov_b32 s3, 0xfedcba98");
-                self.line("v_permlanex16_b32 v4, v3, s2, s3");
-                self.line(format!("{comb} v3, v3, v4"));
-                let d = self.dst_s32(dst);
-                self.line(format!("v_readfirstlane_b32 s{d}, v3"));
+                if self.is_gcn5() {
+                    // GFX9 DPP RAW hazard: 2 wait states (s_nop 1) between VALU write and DPP read.
+                    self.line("s_nop 1");
+                    self.line(format!("{comb}_dpp v3, v3, v3 quad_perm:[1,0,3,2]"));
+                    self.line("s_nop 1");
+                    self.line(format!("{comb}_dpp v3, v3, v3 quad_perm:[2,3,0,1]"));
+                    self.line("s_nop 1");
+                    self.line(format!("{comb}_dpp v3, v3, v3 row_shr:4 row_mask:0xf bank_mask:0xe"));
+                    self.line("s_nop 1");
+                    self.line(format!("{comb}_dpp v3, v3, v3 row_shr:8 row_mask:0xf bank_mask:0xc"));
+                    self.line("s_nop 1");
+                    self.line(format!("{comb}_dpp v3, v3, v3 row_bcast:15 row_mask:0xa bank_mask:0xf"));
+                    let d = self.dst_s32(dst);
+                    if self.lane_width() == 32 {
+                        self.line(format!("v_readlane_b32 s{d}, v3, 31"));
+                    } else {
+                        self.line("s_nop 1");
+                        self.line(format!(
+                            "{comb}_dpp v3, v3, v3 row_bcast:31 row_mask:0xc bank_mask:0xf"
+                        ));
+                        self.line(format!("v_readlane_b32 s{d}, v3, 63"));
+                    }
+                } else {
+                    self.line(format!("{comb}_dpp v3, v3, v3 quad_perm:[1,0,3,2]"));
+                    self.line(format!("{comb}_dpp v3, v3, v3 quad_perm:[2,3,0,1]"));
+                    self.line(format!("{comb}_dpp v3, v3, v3 row_xmask:4"));
+                    self.line(format!("{comb}_dpp v3, v3, v3 row_xmask:8"));
+                    self.line("s_mov_b32 s2, 0x76543210");
+                    self.line("s_mov_b32 s3, 0xfedcba98");
+                    self.line("v_permlanex16_b32 v4, v3, s2, s3");
+                    self.line(format!("{comb} v3, v3, v4"));
+                    let d = self.dst_s32(dst);
+                    self.line(format!("v_readfirstlane_b32 s{d}, v3"));
+                }
             }
 
             IrOp::WaveShuffleXor { src, mask } => {
@@ -2366,31 +2668,59 @@ impl<'a> RdnaIrLower<'a> {
                 let sv = self.get_v32(src, 3);
                 let d = self.dst_v32(dst);
                 let target_v = if d == sv && mask != 0 { 3 } else { d };
-                match mask {
-                    0 => {
-                        if d != sv {
-                            self.line(format!("v_mov_b32 v{d}, v{sv}"));
+                if self.is_gcn5() {
+                    match mask {
+                        0 => {
+                            if d != sv {
+                                self.line(format!("v_mov_b32 v{d}, v{sv}"));
+                            }
+                        }
+                        1 => {
+                            self.line("s_nop 1");
+                            self.line(format!(
+                                "v_mov_b32_dpp v{target_v}, v{sv} quad_perm:[1,0,3,2]"
+                            ));
+                        }
+                        2 => {
+                            self.line("s_nop 1");
+                            self.line(format!(
+                                "v_mov_b32_dpp v{target_v}, v{sv} quad_perm:[2,3,0,1]"
+                            ));
+                        }
+                        m => {
+                            self.line(format!("v_xor_b32 v4, {m}, v0"));
+                            self.line("v_lshlrev_b32 v4, 2, v4");
+                            self.line(format!("ds_bpermute_b32 v{target_v}, v4, v{sv}"));
+                            self.emit_wait_ds();
                         }
                     }
-                    1 => self.line(format!(
-                        "v_mov_b32_dpp v{target_v}, v{sv} quad_perm:[1,0,3,2]"
-                    )),
-                    2 => self.line(format!(
-                        "v_mov_b32_dpp v{target_v}, v{sv} quad_perm:[2,3,0,1]"
-                    )),
-                    4 => self.line(format!("v_mov_b32_dpp v{target_v}, v{sv} row_xmask:4")),
-                    8 => self.line(format!("v_mov_b32_dpp v{target_v}, v{sv} row_xmask:8")),
-                    16 => {
-                        self.line("s_mov_b32 s2, 0x76543210");
-                        self.line("s_mov_b32 s3, 0xfedcba98");
-                        self.line(format!("v_permlanex16_b32 v{target_v}, v{sv}, s2, s3"));
-                    }
-                    m => {
-                        let off = ((m & 31) << 10) | 0x1f;
-                        self.line(format!(
-                            "ds_swizzle_b32 v{target_v}, v{sv} offset:0x{off:04x}"
-                        ));
-                        self.emit_wait_ds();
+                } else {
+                    match mask {
+                        0 => {
+                            if d != sv {
+                                self.line(format!("v_mov_b32 v{d}, v{sv}"));
+                            }
+                        }
+                        1 => self.line(format!(
+                            "v_mov_b32_dpp v{target_v}, v{sv} quad_perm:[1,0,3,2]"
+                        )),
+                        2 => self.line(format!(
+                            "v_mov_b32_dpp v{target_v}, v{sv} quad_perm:[2,3,0,1]"
+                        )),
+                        4 => self.line(format!("v_mov_b32_dpp v{target_v}, v{sv} row_xmask:4")),
+                        8 => self.line(format!("v_mov_b32_dpp v{target_v}, v{sv} row_xmask:8")),
+                        16 => {
+                            self.line("s_mov_b32 s2, 0x76543210");
+                            self.line("s_mov_b32 s3, 0xfedcba98");
+                            self.line(format!("v_permlanex16_b32 v{target_v}, v{sv}, s2, s3"));
+                        }
+                        m => {
+                            let off = ((m & 31) << 10) | 0x1f;
+                            self.line(format!(
+                                "ds_swizzle_b32 v{target_v}, v{sv} offset:0x{off:04x}"
+                            ));
+                            self.emit_wait_ds();
+                        }
                     }
                 }
                 if target_v != d {
@@ -2400,25 +2730,46 @@ impl<'a> RdnaIrLower<'a> {
 
             IrOp::MaskAny(mask) => {
                 let dst = res.unwrap();
-                let sm = self.get_s32(mask, 2);
-                let d = self.dst_s32(dst);
-                self.line(format!("s_cmp_lg_u32 s{sm}, 0"));
-                self.line(format!("s_cselect_b32 s{d}, 1, 0"));
+                if self.is_gcn5() {
+                    let sm = self.get_s64(mask, 4);
+                    let d = self.dst_s32(dst);
+                    self.line(format!("s_and_b64 s[2:3], s[{}:{}], exec", sm, sm + 1));
+                    self.line(format!("s_cselect_b32 s{d}, 1, 0"));
+                } else {
+                    let sm = self.get_s32(mask, 2);
+                    let d = self.dst_s32(dst);
+                    self.line(format!("s_cmp_lg_u32 s{sm}, 0"));
+                    self.line(format!("s_cselect_b32 s{d}, 1, 0"));
+                }
             }
 
             IrOp::MaskCount(mask) => {
                 let dst = res.unwrap();
-                let sm = self.get_s32(mask, 2);
-                let d = self.dst_s32(dst);
-                self.line(format!("s_bcnt1_i32_b32 s{d}, s{sm}"));
+                if self.is_gcn5() {
+                    let sm = self.get_s64(mask, 4);
+                    let d = self.dst_s32(dst);
+                    self.line(format!("s_and_b64 s[2:3], s[{}:{}], exec", sm, sm + 1));
+                    self.line(format!("s_bcnt1_i32_b64 s{d}, s[2:3]"));
+                } else {
+                    let sm = self.get_s32(mask, 2);
+                    let d = self.dst_s32(dst);
+                    self.line(format!("s_bcnt1_i32_b32 s{d}, s{sm}"));
+                }
             }
 
             IrOp::MaskPrefixCount(mask) => {
                 let dst = res.unwrap();
-                let sm = self.get_s32(mask, 2);
-                let d = self.dst_v32(dst);
-                self.line("v_mov_b32 v3, 0");
-                self.line(format!("v_mbcnt_lo_u32_b32 v{d}, s{sm}, v3"));
+                if self.is_gcn5() {
+                    let sm = self.get_s64(mask, 4);
+                    let d = self.dst_v32(dst);
+                    self.line(format!("v_mbcnt_lo_u32_b32 v3, s{sm}, 0"));
+                    self.line(format!("v_mbcnt_hi_u32_b32 v{d}, s{}, v3", sm + 1));
+                } else {
+                    let sm = self.get_s32(mask, 2);
+                    let d = self.dst_v32(dst);
+                    self.line("v_mov_b32 v3, 0");
+                    self.line(format!("v_mbcnt_lo_u32_b32 v{d}, s{sm}, v3"));
+                }
             }
 
             // ---- Global memory ----
@@ -2439,8 +2790,9 @@ impl<'a> RdnaIrLower<'a> {
                 if can_kcache {
                     if elem.is_64bit() {
                         let d = self.dst_s64(dst);
+                        let sop = self.s_load_op(2);
                         self.line(format!(
-                            "s_load_b64 s[{}:{}], s[{}:{}], 0x{off:x}",
+                            "{sop} s[{}:{}], s[{}:{}], 0x{off:x}",
                             d,
                             d + 1,
                             p,
@@ -2450,7 +2802,8 @@ impl<'a> RdnaIrLower<'a> {
                         self.mark_pending_sload(d + 1);
                     } else {
                         let d = self.dst_s32(dst);
-                        self.line(format!("s_load_b32 s{d}, s[{}:{}], 0x{off:x}", p, p + 1));
+                        let sop = self.s_load_op(1);
+                        self.line(format!("{sop} s{d}, s[{}:{}], 0x{off:x}", p, p + 1));
                         self.mark_pending_sload(d);
                     }
                 } else {
@@ -2464,14 +2817,7 @@ impl<'a> RdnaIrLower<'a> {
                         (p, off)
                     };
                     self.line("v_mov_b32 v3, 0");
-                    let load_op = match elem {
-                        ScalarType::U8 | ScalarType::Bool => "global_load_u8",
-                        ScalarType::I8 => "global_load_i8",
-                        ScalarType::U16 | ScalarType::F16 | ScalarType::BF16 => "global_load_u16",
-                        ScalarType::I16 => "global_load_i16",
-                        ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_load_b32",
-                        ScalarType::U64 | ScalarType::I64 => "global_load_b64",
-                    };
+                    let load_op = self.global_load_scalar_op(elem);
                     let off_s = if off > 0 {
                         format!(" offset:{off}")
                     } else {
@@ -2499,14 +2845,7 @@ impl<'a> RdnaIrLower<'a> {
 
             IrOp::Store { ptr, val, elem } => {
                 let (p, off) = self.get_mem_ptr(ptr, 4);
-                let store_op = match elem {
-                    ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => "global_store_b8",
-                    ScalarType::U16 | ScalarType::I16 | ScalarType::F16 | ScalarType::BF16 => {
-                        "global_store_b16"
-                    }
-                    ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => "global_store_b32",
-                    ScalarType::U64 | ScalarType::I64 => "global_store_b64",
-                };
+                let store_op = self.global_store_scalar_op(elem);
                 let off_s = if off > 0 {
                     format!(" offset:{off}")
                 } else {
@@ -2517,18 +2856,16 @@ impl<'a> RdnaIrLower<'a> {
                     let sv = self.get_s64(val, 6);
                     self.line(format!("v_mov_b32 v4, s{sv}"));
                     self.line(format!("v_mov_b32 v5, s{}", sv + 1));
-                    self.line("s_mov_b32 s2, exec_lo");
-                    self.line("s_mov_b32 exec_lo, 1");
+                    self.emit_save_exec_lane0();
                     self.line(format!("{store_op} v3, v[4:5], s[{}:{}]{off_s}", p, p + 1));
-                    self.line("s_mov_b32 exec_lo, s2");
+                    self.emit_restore_exec();
                 } else {
                     let vt = self.scalar_op_tok(val, 3, true);
                     self.line(format!("v_mov_b32 v5, {vt}"));
                     let sv = self.emit_narrow_half_vec(5, elem, 4);
-                    self.line("s_mov_b32 s2, exec_lo");
-                    self.line("s_mov_b32 exec_lo, 1");
+                    self.emit_save_exec_lane0();
                     self.line(format!("{store_op} v3, v{sv}, s[{}:{}]{off_s}", p, p + 1));
-                    self.line("s_mov_b32 exec_lo, s2");
+                    self.emit_restore_exec();
                 }
                 self.mark_pending_vstore(ptr);
             }
@@ -2539,7 +2876,7 @@ impl<'a> RdnaIrLower<'a> {
                 let (p, off) = self.get_mem_ptr(ptr, 4);
                 let d = self.dst_v32(dst);
                 let voff = self.lane_byte_offset_v(elem);
-                let load_op = global_load_op(elem, sp)?;
+                let load_op = global_load_op(self.is_gcn5(), elem, sp)?;
                 if off > 0 {
                     self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}] offset:{off}", p, p + 1));
                 } else {
@@ -2560,7 +2897,7 @@ impl<'a> RdnaIrLower<'a> {
                 let dst = res.unwrap();
                 self.wait_vstores_for_ptr(ptr);
                 let (p, off) = self.get_mem_ptr(ptr, 4);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 let d = self.dst_v32(dst);
                 if elem.is_half() {
                     self.line(format!("v_mov_b32 v{d}, 0"));
@@ -2569,20 +2906,20 @@ impl<'a> RdnaIrLower<'a> {
                     self.line(format!("v_mov_b32 v{d}, {fb_tok}"));
                 }
                 let voff = self.lane_byte_offset_v(elem);
-                let load_op = global_load_op(elem, sp)?;
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                let load_op = global_load_op(self.is_gcn5(), elem, sp)?;
+                self.emit_save_exec_and_mask(&sm_tok);
                 if off > 0 {
                     self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}] offset:{off}", p, p + 1));
                 } else {
                     self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}]", p, p + 1));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 self.mark_pending_vload(d);
                 if elem.is_half() {
                     if self.is_zero_const(fb) {
                         self.pending_half_widens[d as usize] = Some(elem);
                     } else {
-                        self.emit_widen_half_vec(d, elem, Some((sm, fb)));
+                        self.emit_widen_half_vec(d, elem, Some((&sm_tok, fb)));
                     }
                 }
             }
@@ -2598,7 +2935,7 @@ impl<'a> RdnaIrLower<'a> {
                 self.wait_vstores_for_ptr(ptr);
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let mut vo = self.get_v32(v_off, 3);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 let d = self.dst_v32(dst);
                 if vo == d {
                     self.line(format!("v_mov_b32 v3, v{vo}"));
@@ -2610,8 +2947,8 @@ impl<'a> RdnaIrLower<'a> {
                     let fb_tok = self.scalar_op_tok(fb, 2, true);
                     self.line(format!("v_mov_b32 v{d}, {fb_tok}"));
                 }
-                let load_op = global_load_op(elem, sp)?;
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                let load_op = global_load_op(self.is_gcn5(), elem, sp)?;
+                self.emit_save_exec_and_mask(&sm_tok);
                 if imm_off > 0 {
                     self.line(format!(
                         "{load_op} v{d}, v{vo}, s[{}:{}] offset:{imm_off}",
@@ -2621,13 +2958,13 @@ impl<'a> RdnaIrLower<'a> {
                 } else {
                     self.line(format!("{load_op} v{d}, v{vo}, s[{}:{}]", p, p + 1));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 self.mark_pending_vload(d);
                 if elem.is_half() {
                     if self.is_zero_const(fb) {
                         self.pending_half_widens[d as usize] = Some(elem);
                     } else {
-                        self.emit_widen_half_vec(d, elem, Some((sm, fb)));
+                        self.emit_widen_half_vec(d, elem, Some((&sm_tok, fb)));
                     }
                 }
             }
@@ -2645,13 +2982,21 @@ impl<'a> RdnaIrLower<'a> {
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let vlo = self.get_v32(off_lo, 3);
                 let vhi = self.get_v32(off_hi, 6);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 // Compute 64-bit lane addresses into v[4:5] BEFORE touching dst v{d}
-                self.line(format!("v_add_co_u32 v4, vcc_lo, s{p}, v{vlo}"));
-                self.line(format!(
-                    "v_add_co_ci_u32 v5, vcc_lo, s{}, v{vhi}, vcc_lo",
-                    p + 1
-                ));
+                if self.is_gcn5() {
+                    self.line(format!("v_add_co_u32 v4, vcc, s{p}, v{vlo}"));
+                    self.line(format!(
+                        "v_addc_co_u32 v5, vcc, s{}, v{vhi}, vcc",
+                        p + 1
+                    ));
+                } else {
+                    self.line(format!("v_add_co_u32 v4, vcc_lo, s{p}, v{vlo}"));
+                    self.line(format!(
+                        "v_add_co_ci_u32 v5, vcc_lo, s{}, v{vhi}, vcc_lo",
+                        p + 1
+                    ));
+                }
                 let d = self.dst_v32(dst);
                 if elem.is_half() {
                     self.line(format!("v_mov_b32 v{d}, 0"));
@@ -2659,20 +3004,20 @@ impl<'a> RdnaIrLower<'a> {
                     let fb_tok = self.scalar_op_tok(fb, 2, true);
                     self.line(format!("v_mov_b32 v{d}, {fb_tok}"));
                 }
-                let load_op = global_load_op(elem, sp)?;
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                let load_op = global_load_op(self.is_gcn5(), elem, sp)?;
+                self.emit_save_exec_and_mask(&sm_tok);
                 if imm_off > 0 {
                     self.line(format!("{load_op} v{d}, v[4:5], off offset:{imm_off}"));
                 } else {
                     self.line(format!("{load_op} v{d}, v[4:5], off"));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 self.mark_pending_vload(d);
                 if elem.is_half() {
                     if self.is_zero_const(fb) {
                         self.pending_half_widens[d as usize] = Some(elem);
                     } else {
-                        self.emit_widen_half_vec(d, elem, Some((sm, fb)));
+                        self.emit_widen_half_vec(d, elem, Some((&sm_tok, fb)));
                     }
                 }
             }
@@ -2682,7 +3027,7 @@ impl<'a> RdnaIrLower<'a> {
                 let vv = self.get_v32(val, 4);
                 let sv = self.emit_narrow_half_vec(vv, elem, 4);
                 let voff = self.lane_byte_offset_v(elem);
-                let store_op = global_store_op(elem, sp)?;
+                let store_op = global_store_op(self.is_gcn5(), elem, sp)?;
                 if off > 0 {
                     self.line(format!(
                         "{store_op} v{voff}, v{sv}, s[{}:{}] offset:{off}",
@@ -2703,11 +3048,11 @@ impl<'a> RdnaIrLower<'a> {
             } => {
                 let (p, off) = self.get_mem_ptr(ptr, 4);
                 let vv = self.get_v32(val, 4);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 let sv = self.emit_narrow_half_vec(vv, elem, 4);
                 let voff = self.lane_byte_offset_v(elem);
-                let store_op = global_store_op(elem, sp)?;
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                let store_op = global_store_op(self.is_gcn5(), elem, sp)?;
+                self.emit_save_exec_and_mask(&sm_tok);
                 if off > 0 {
                     self.line(format!(
                         "{store_op} v{voff}, v{sv}, s[{}:{}] offset:{off}",
@@ -2717,7 +3062,7 @@ impl<'a> RdnaIrLower<'a> {
                 } else {
                     self.line(format!("{store_op} v{voff}, v{sv}, s[{}:{}]", p, p + 1));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 self.mark_pending_vstore(ptr);
             }
 
@@ -2731,10 +3076,10 @@ impl<'a> RdnaIrLower<'a> {
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let vo = self.get_v32(v_off, 3);
                 let vv = self.get_v32(val, 4);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 let sv = self.emit_narrow_half_vec(vv, elem, 4);
-                let store_op = global_store_op(elem, sp)?;
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                let store_op = global_store_op(self.is_gcn5(), elem, sp)?;
+                self.emit_save_exec_and_mask(&sm_tok);
                 if imm_off > 0 {
                     self.line(format!(
                         "{store_op} v{vo}, v{sv}, s[{}:{}] offset:{imm_off}",
@@ -2744,7 +3089,7 @@ impl<'a> RdnaIrLower<'a> {
                 } else {
                     self.line(format!("{store_op} v{vo}, v{sv}, s[{}:{}]", p, p + 1));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 self.mark_pending_vstore(ptr);
             }
 
@@ -2760,21 +3105,29 @@ impl<'a> RdnaIrLower<'a> {
                 let vlo = self.get_v32(off_lo, 3);
                 let vhi = self.get_v32(off_hi, 6);
                 let vv = self.get_v32(val, 7);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 let sv = self.emit_narrow_half_vec(vv, elem, 7);
-                self.line(format!("v_add_co_u32 v4, vcc_lo, s{p}, v{vlo}"));
-                self.line(format!(
-                    "v_add_co_ci_u32 v5, vcc_lo, s{}, v{vhi}, vcc_lo",
-                    p + 1
-                ));
-                let store_op = global_store_op(elem, sp)?;
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                if self.is_gcn5() {
+                    self.line(format!("v_add_co_u32 v4, vcc, s{p}, v{vlo}"));
+                    self.line(format!(
+                        "v_addc_co_u32 v5, vcc, s{}, v{vhi}, vcc",
+                        p + 1
+                    ));
+                } else {
+                    self.line(format!("v_add_co_u32 v4, vcc_lo, s{p}, v{vlo}"));
+                    self.line(format!(
+                        "v_add_co_ci_u32 v5, vcc_lo, s{}, v{vhi}, vcc_lo",
+                        p + 1
+                    ));
+                }
+                let store_op = global_store_op(self.is_gcn5(), elem, sp)?;
+                self.emit_save_exec_and_mask(&sm_tok);
                 if imm_off > 0 {
                     self.line(format!("{store_op} v[4:5], v{sv}, off offset:{imm_off}"));
                 } else {
                     self.line(format!("{store_op} v[4:5], v{sv}, off"));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 self.mark_pending_vstore(ptr);
             }
 
@@ -2783,9 +3136,10 @@ impl<'a> RdnaIrLower<'a> {
                 self.wait_vstores_for_ptr(ptr);
                 let (p, off) = self.get_mem_ptr(ptr, 4);
                 let base_v = self.dst_quad(dst);
+                let load_op = self.global_load_b128_op();
                 if off > 0 {
                     self.line(format!(
-                        "global_load_b128 v[{}:{}], v2, s[{}:{}] offset:{off}",
+                        "{load_op} v[{}:{}], v2, s[{}:{}] offset:{off}",
                         base_v,
                         base_v + 3,
                         p,
@@ -2793,7 +3147,7 @@ impl<'a> RdnaIrLower<'a> {
                     ));
                 } else {
                     self.line(format!(
-                        "global_load_b128 v[{}:{}], v2, s[{}:{}]",
+                        "{load_op} v[{}:{}], v2, s[{}:{}]",
                         base_v,
                         base_v + 3,
                         p,
@@ -2809,16 +3163,17 @@ impl<'a> RdnaIrLower<'a> {
                 let dst = res.unwrap();
                 self.wait_vstores_for_ptr(ptr);
                 let (p, off) = self.get_mem_ptr(ptr, 4);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 let fb_tok = self.scalar_op_tok(fb, 2, true);
                 let base_v = self.dst_quad(dst);
                 for k in 0..4u8 {
                     self.line(format!("v_mov_b32 v{}, {fb_tok}", base_v + k));
                 }
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                let load_op = self.global_load_b128_op();
+                self.emit_save_exec_and_mask(&sm_tok);
                 if off > 0 {
                     self.line(format!(
-                        "global_load_b128 v[{}:{}], v2, s[{}:{}] offset:{off}",
+                        "{load_op} v[{}:{}], v2, s[{}:{}] offset:{off}",
                         base_v,
                         base_v + 3,
                         p,
@@ -2826,14 +3181,14 @@ impl<'a> RdnaIrLower<'a> {
                     ));
                 } else {
                     self.line(format!(
-                        "global_load_b128 v[{}:{}], v2, s[{}:{}]",
+                        "{load_op} v[{}:{}], v2, s[{}:{}]",
                         base_v,
                         base_v + 3,
                         p,
                         p + 1
                     ));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 for k in 0..4u8 {
                     self.mark_pending_vload(base_v + k);
                 }
@@ -2850,7 +3205,7 @@ impl<'a> RdnaIrLower<'a> {
                 self.wait_vstores_for_ptr(ptr);
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let mut vo = self.get_v32(v_off, 3);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 let fb_tok = self.scalar_op_tok(fb, 2, true);
                 let base_v = self.dst_quad(dst);
                 if vo >= base_v && vo <= base_v + 3 {
@@ -2860,10 +3215,11 @@ impl<'a> RdnaIrLower<'a> {
                 for k in 0..4u8 {
                     self.line(format!("v_mov_b32 v{}, {fb_tok}", base_v + k));
                 }
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                let load_op = self.global_load_b128_op();
+                self.emit_save_exec_and_mask(&sm_tok);
                 if imm_off > 0 {
                     self.line(format!(
-                        "global_load_b128 v[{}:{}], v{vo}, s[{}:{}] offset:{imm_off}",
+                        "{load_op} v[{}:{}], v{vo}, s[{}:{}] offset:{imm_off}",
                         base_v,
                         base_v + 3,
                         p,
@@ -2871,14 +3227,14 @@ impl<'a> RdnaIrLower<'a> {
                     ));
                 } else {
                     self.line(format!(
-                        "global_load_b128 v[{}:{}], v{vo}, s[{}:{}]",
+                        "{load_op} v[{}:{}], v{vo}, s[{}:{}]",
                         base_v,
                         base_v + 3,
                         p,
                         p + 1
                     ));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 for k in 0..4u8 {
                     self.mark_pending_vload(base_v + k);
                 }
@@ -2892,8 +3248,9 @@ impl<'a> RdnaIrLower<'a> {
                 } else {
                     String::new()
                 };
+                let store_op = self.global_store_b128_op();
                 self.line(format!(
-                    "global_store_b128 v2, v[{}:{}], s[{}:{}]{off_s}",
+                    "{store_op} v2, v[{}:{}], s[{}:{}]{off_s}",
                     base_v,
                     base_v + 3,
                     p,
@@ -2907,21 +3264,22 @@ impl<'a> RdnaIrLower<'a> {
             } => {
                 let (p, off) = self.get_mem_ptr(ptr, 4);
                 let base_v = self.pack_quad_vals(vals);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 let off_s = if off > 0 {
                     format!(" offset:{off}")
                 } else {
                     String::new()
                 };
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                let store_op = self.global_store_b128_op();
+                self.emit_save_exec_and_mask(&sm_tok);
                 self.line(format!(
-                    "global_store_b128 v2, v[{}:{}], s[{}:{}]{off_s}",
+                    "{store_op} v2, v[{}:{}], s[{}:{}]{off_s}",
                     base_v,
                     base_v + 3,
                     p,
                     p + 1
                 ));
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 self.mark_pending_vstore(ptr);
             }
 
@@ -2935,21 +3293,22 @@ impl<'a> RdnaIrLower<'a> {
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let vo = self.get_v32(v_off, 3);
                 let base_v = self.pack_quad_vals(vals);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 let off_s = if imm_off > 0 {
                     format!(" offset:{imm_off}")
                 } else {
                     String::new()
                 };
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                let store_op = self.global_store_b128_op();
+                self.emit_save_exec_and_mask(&sm_tok);
                 self.line(format!(
-                    "global_store_b128 v{vo}, v[{}:{}], s[{}:{}]{off_s}",
+                    "{store_op} v{vo}, v[{}:{}], s[{}:{}]{off_s}",
                     base_v,
                     base_v + 3,
                     p,
                     p + 1
                 ));
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 self.mark_pending_vstore(ptr);
             }
 
@@ -3003,12 +3362,13 @@ impl<'a> RdnaIrLower<'a> {
                 let dst = res.unwrap();
                 let base_off = self.m.shared_bufs[buf as usize].byte_offset;
                 let itok = self.scalar_op_tok(idx, 2, true);
+                let ds_rd = self.ds_read_op(4);
                 self.line(format!("v_mov_b32 v3, {itok}"));
                 self.line("v_lshlrev_b32 v3, 2, v3");
                 if base_off > 0 {
-                    self.line(format!("ds_load_b32 v4, v3 offset:{base_off}"));
+                    self.line(format!("{ds_rd} v4, v3 offset:{base_off}"));
                 } else {
-                    self.line("ds_load_b32 v4, v3");
+                    self.line(format!("{ds_rd} v4, v3"));
                 }
                 self.emit_wait_ds();
                 let d = self.dst_s32(dst);
@@ -3019,18 +3379,18 @@ impl<'a> RdnaIrLower<'a> {
                 let base_off = self.m.shared_bufs[buf as usize].byte_offset;
                 let itok = self.scalar_op_tok(idx, 2, true);
                 let vtok = self.scalar_op_tok(val, 3, true);
+                let ds_wr = self.ds_write_op(4);
                 self.wait_all_pending_ds();
                 self.line(format!("v_mov_b32 v3, {itok}"));
                 self.line("v_lshlrev_b32 v3, 2, v3");
                 self.line(format!("v_mov_b32 v4, {vtok}"));
-                self.line("s_mov_b32 s2, exec_lo");
-                self.line("s_mov_b32 exec_lo, 1");
+                self.emit_save_exec_lane0();
                 if base_off > 0 {
-                    self.line(format!("ds_store_b32 v3, v4 offset:{base_off}"));
+                    self.line(format!("{ds_wr} v3, v4 offset:{base_off}"));
                 } else {
-                    self.line("ds_store_b32 v3, v4");
+                    self.line(format!("{ds_wr} v3, v4"));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
             }
 
             IrOp::SVLoad { buf, idx } => {
@@ -3038,12 +3398,14 @@ impl<'a> RdnaIrLower<'a> {
                 let base_off = self.m.shared_bufs[buf as usize].byte_offset;
                 let itok = self.scalar_op_tok(idx, 2, true);
                 let d = self.dst_v32(dst);
-                self.line(format!("v_add_nc_u32 v3, {itok}, v0"));
+                let vadd = self.v_add_u32_op();
+                let ds_rd = self.ds_read_op(4);
+                self.line(format!("{vadd} v3, {itok}, v0"));
                 self.line("v_lshlrev_b32 v3, 2, v3");
                 if base_off > 0 {
-                    self.line(format!("ds_load_b32 v{d}, v3 offset:{base_off}"));
+                    self.line(format!("{ds_rd} v{d}, v3 offset:{base_off}"));
                 } else {
-                    self.line(format!("ds_load_b32 v{d}, v3"));
+                    self.line(format!("{ds_rd} v{d}, v3"));
                 }
                 self.mark_pending_ds(d);
             }
@@ -3052,13 +3414,15 @@ impl<'a> RdnaIrLower<'a> {
                 let base_off = self.m.shared_bufs[buf as usize].byte_offset;
                 let itok = self.scalar_op_tok(idx, 2, true);
                 let vv = self.get_v32(val, 4);
+                let vadd = self.v_add_u32_op();
+                let ds_wr = self.ds_write_op(4);
                 self.wait_all_pending_ds();
-                self.line(format!("v_add_nc_u32 v3, {itok}, v0"));
+                self.line(format!("{vadd} v3, {itok}, v0"));
                 self.line("v_lshlrev_b32 v3, 2, v3");
                 if base_off > 0 {
-                    self.line(format!("ds_store_b32 v3, v{vv} offset:{base_off}"));
+                    self.line(format!("{ds_wr} v3, v{vv} offset:{base_off}"));
                 } else {
-                    self.line(format!("ds_store_b32 v3, v{vv}"));
+                    self.line(format!("{ds_wr} v3, v{vv}"));
                 }
             }
 
@@ -3067,11 +3431,12 @@ impl<'a> RdnaIrLower<'a> {
                 let base_off = self.m.shared_bufs[buf as usize].byte_offset;
                 let vi = self.get_v32(idx, 3);
                 let d = self.dst_v32(dst);
+                let ds_rd = self.ds_read_op(4);
                 self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
                 if base_off > 0 {
-                    self.line(format!("ds_load_b32 v{d}, v3 offset:{base_off}"));
+                    self.line(format!("{ds_rd} v{d}, v3 offset:{base_off}"));
                 } else {
-                    self.line(format!("ds_load_b32 v{d}, v3"));
+                    self.line(format!("{ds_rd} v{d}, v3"));
                 }
                 self.mark_pending_ds(d);
             }
@@ -3080,12 +3445,13 @@ impl<'a> RdnaIrLower<'a> {
                 let base_off = self.m.shared_bufs[buf as usize].byte_offset;
                 let vi = self.get_v32(idx, 3);
                 let vv = self.get_v32(val, 4);
+                let ds_wr = self.ds_write_op(4);
                 self.wait_all_pending_ds();
                 self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
                 if base_off > 0 {
-                    self.line(format!("ds_store_b32 v3, v{vv} offset:{base_off}"));
+                    self.line(format!("{ds_wr} v3, v{vv} offset:{base_off}"));
                 } else {
-                    self.line(format!("ds_store_b32 v3, v{vv}"));
+                    self.line(format!("{ds_wr} v3, v{vv}"));
                 }
             }
 
@@ -3094,15 +3460,16 @@ impl<'a> RdnaIrLower<'a> {
                 let base_off = self.m.shared_bufs[buf as usize].byte_offset;
                 let vi = self.get_v32(idx, 3);
                 let base_v = self.dst_quad(dst);
+                let ds_rd = self.ds_read_op(16);
                 self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
                 if base_off > 0 {
                     self.line(format!(
-                        "ds_load_b128 v[{}:{}], v3 offset:{base_off}",
+                        "{ds_rd} v[{}:{}], v3 offset:{base_off}",
                         base_v,
                         base_v + 3
                     ));
                 } else {
-                    self.line(format!("ds_load_b128 v[{}:{}], v3", base_v, base_v + 3));
+                    self.line(format!("{ds_rd} v[{}:{}], v3", base_v, base_v + 3));
                 }
                 for k in 0..4u8 {
                     self.mark_pending_ds(base_v + k);
@@ -3113,17 +3480,18 @@ impl<'a> RdnaIrLower<'a> {
                 let base_off = self.m.shared_bufs[buf as usize].byte_offset;
                 let base_v = self.pack_quad_vals(vals);
                 let vi = self.get_v32(idx, 3);
+                let ds_wr = self.ds_write_op(16);
                 self.wait_all_pending_ds();
                 self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
                 if base_off > 0 {
                     self.line(format!(
-                        "ds_store_b128 v3, v[{}:{}] offset:{base_off}",
+                        "{ds_wr} v3, v[{}:{}] offset:{base_off}",
                         base_v,
                         base_v + 3
                     ));
                 } else {
                     self.line(format!(
-                        "ds_store_b128 v3, v[{}:{}]",
+                        "{ds_wr} v3, v[{}:{}]",
                         base_v,
                         base_v + 3
                     ));
@@ -3140,7 +3508,7 @@ impl<'a> RdnaIrLower<'a> {
                 let base_off = self.m.shared_bufs[buf as usize].byte_offset;
                 let vi = self.get_v32(idx, 3);
                 let mut vv = self.get_v32(val, 4);
-                let sm = self.get_s32(mask, 3);
+                let sm_tok = self.get_mask_tok(mask, 6);
                 self.wait_all_pending_ds();
                 let d = self.dst_v32(dst);
                 self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
@@ -3149,13 +3517,13 @@ impl<'a> RdnaIrLower<'a> {
                     vv = 4;
                 }
                 self.line(format!("v_mov_b32 v{d}, 0"));
-                self.line(format!("s_and_saveexec_b32 s2, s{sm}"));
+                self.emit_save_exec_and_mask(&sm_tok);
                 if base_off > 0 {
                     self.line(format!("ds_add_rtn_u32 v{d}, v3, v{vv} offset:{base_off}"));
                 } else {
                     self.line(format!("ds_add_rtn_u32 v{d}, v3, v{vv}"));
                 }
-                self.line("s_mov_b32 exec_lo, s2");
+                self.emit_restore_exec();
                 self.emit_wait_ds();
             }
 
@@ -3470,19 +3838,46 @@ impl<'a> RdnaIrLower<'a> {
 
         // Mask logical ops
         if lty == IrType::Mask && rty == IrType::Mask {
-            let l = self.get_s32(lhs, 2);
-            let r = self.scalar_op_tok(rhs, 3, true);
-            let d = self.dst_s32(dst);
-            match op {
-                BinOp::LogAnd | BinOp::BitAnd => self.line(format!("s_and_b32 s{d}, s{l}, {r}")),
-                BinOp::LogOr | BinOp::BitOr => self.line(format!("s_or_b32 s{d}, s{l}, {r}")),
-                BinOp::BitXor => self.line(format!("s_xor_b32 s{d}, s{l}, {r}")),
-                _ => {
-                    return Err(LangError::new(
-                        sp.line,
-                        sp.col,
-                        format!("invalid mask operator {op:?}"),
-                    ))
+            if self.is_gcn5() {
+                let l = self.get_s64(lhs, 4);
+                let r = self.get_s64(rhs, 6);
+                let d = self.dst_s64(dst);
+                let sop = match op {
+                    BinOp::LogAnd | BinOp::BitAnd => "s_and_b64",
+                    BinOp::LogOr | BinOp::BitOr => "s_or_b64",
+                    BinOp::BitXor => "s_xor_b64",
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("invalid mask operator {op:?}"),
+                        ))
+                    }
+                };
+                self.line(format!(
+                    "{sop} s[{}:{}], s[{}:{}], s[{}:{}]",
+                    d,
+                    d + 1,
+                    l,
+                    l + 1,
+                    r,
+                    r + 1
+                ));
+            } else {
+                let l = self.get_s32(lhs, 2);
+                let r = self.scalar_op_tok(rhs, 3, true);
+                let d = self.dst_s32(dst);
+                match op {
+                    BinOp::LogAnd | BinOp::BitAnd => self.line(format!("s_and_b32 s{d}, s{l}, {r}")),
+                    BinOp::LogOr | BinOp::BitOr => self.line(format!("s_or_b32 s{d}, s{l}, {r}")),
+                    BinOp::BitXor => self.line(format!("s_xor_b32 s{d}, s{l}, {r}")),
+                    _ => {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!("invalid mask operator {op:?}"),
+                        ))
+                    }
                 }
             }
             return Ok(());
@@ -3495,7 +3890,7 @@ impl<'a> RdnaIrLower<'a> {
             let l_sp = self.folds.folded_splat.get(&rl).copied();
             let r_sp = self.folds.folded_splat.get(&rr).copied();
 
-            // Vector comparisons -> Mask (SGPR32)
+            // Vector comparisons -> Mask (SGPR32 on RDNA, even SGPR64 on GCN5)
             if matches!(
                 op,
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
@@ -3515,11 +3910,17 @@ impl<'a> RdnaIrLower<'a> {
                     (BinOp::Ge, _) => "ge",
                     _ => unreachable!(),
                 };
-                let d = self.dst_s32(dst);
+                let d_tok = if self.is_gcn5() {
+                    let d = self.dst_s64(dst);
+                    format!("s[{}:{}]", d, d + 1)
+                } else {
+                    let d = self.dst_s32(dst);
+                    format!("s{d}")
+                };
                 if let Some(ls) = l_sp {
                     let s0 = self.scalar_op_tok(ls, 2, false);
                     let rv = self.get_v32(rr, 3);
-                    self.line(format!("v_cmp_{}_{suf}_e64 s{d}, {s0}, v{rv}", cmp_cc(op)));
+                    self.line(format!("v_cmp_{}_{suf}_e64 {d_tok}, {s0}, v{rv}", cmp_cc(op)));
                 } else if let Some(rs) = r_sp {
                     let s0 = self.scalar_op_tok(rs, 2, false);
                     let lv = self.get_v32(rl, 3);
@@ -3531,13 +3932,13 @@ impl<'a> RdnaIrLower<'a> {
                         other => other,
                     };
                     self.line(format!(
-                        "v_cmp_{}_{suf}_e64 s{d}, {s0}, v{lv}",
+                        "v_cmp_{}_{suf}_e64 {d_tok}, {s0}, v{lv}",
                         cmp_cc(flipped)
                     ));
                 } else {
                     let lv = self.get_v32(rl, 3);
                     let rv = self.get_v32(rr, 4);
-                    self.line(format!("v_cmp_{}_{suf}_e64 s{d}, v{lv}, v{rv}", cmp_cc(op)));
+                    self.line(format!("v_cmp_{}_{suf}_e64 {d_tok}, v{lv}, v{rv}", cmp_cc(op)));
                 }
                 return Ok(());
             }
@@ -3569,7 +3970,8 @@ impl<'a> RdnaIrLower<'a> {
                         return Ok(());
                     }
                     (BinOp::Add, _) => {
-                        self.line(format!("v_add_nc_u32 v{d}, {s0}, v{v}"));
+                        let vadd = self.v_add_u32_op();
+                        self.line(format!("{vadd} v{d}, {s0}, v{v}"));
                         return Ok(());
                     }
                     (BinOp::Mul, _) => {
@@ -3578,9 +3980,9 @@ impl<'a> RdnaIrLower<'a> {
                     }
                     (BinOp::Sub, _) => {
                         let sop = if lhs_is_s {
-                            "v_sub_nc_u32"
+                            self.v_sub_u32_op()
                         } else {
-                            "v_subrev_nc_u32"
+                            self.v_subrev_u32_op()
                         };
                         self.line(format!("{sop} v{d}, {s0}, v{v}"));
                         return Ok(());
@@ -3624,8 +4026,14 @@ impl<'a> RdnaIrLower<'a> {
                     self.line(format!("v_rcp_f32 v3, v{rv}"));
                     self.line(format!("v_mul_f32 v{d}, v{lv}, v3"));
                 }
-                (BinOp::Add, _) => self.line(format!("v_add_nc_u32 v{d}, v{lv}, v{rv}")),
-                (BinOp::Sub, _) => self.line(format!("v_sub_nc_u32 v{d}, v{lv}, v{rv}")),
+                (BinOp::Add, _) => {
+                    let vadd = self.v_add_u32_op();
+                    self.line(format!("{vadd} v{d}, v{lv}, v{rv}"));
+                }
+                (BinOp::Sub, _) => {
+                    let vsub = self.v_sub_u32_op();
+                    self.line(format!("{vsub} v{d}, v{lv}, v{rv}"));
+                }
                 (BinOp::Mul, _) => self.line(format!("v_mul_lo_u32 v{d}, v{lv}, v{rv}")),
                 (BinOp::BitAnd, _) => self.line(format!("v_and_b32 v{d}, v{lv}, v{rv}")),
                 (BinOp::BitOr, _) => self.line(format!("v_or_b32 v{d}, v{lv}, v{rv}")),
@@ -3792,7 +4200,11 @@ impl<'a> RdnaIrLower<'a> {
                 };
                 self.line(format!("v_mov_b32 v3, {lt}"));
                 self.line(format!("v_mov_b32 v4, {rt}"));
-                self.line(format!("v_cmp_{cc}_f32_e64 s2, v3, v4"));
+                if self.is_gcn5() {
+                    self.line(format!("v_cmp_{cc}_f32_e64 s[2:3], v3, v4"));
+                } else {
+                    self.line(format!("v_cmp_{cc}_f32_e64 s2, v3, v4"));
+                }
                 let d = self.dst_s32(dst);
                 self.line(format!("s_and_b32 s{d}, s2, 1"));
                 return Ok(());
@@ -3931,8 +4343,9 @@ impl<'a> RdnaIrLower<'a> {
             }
         }
 
+        let max_s: u8 = if self.is_gcn5() { 101 } else { 103 };
         let pick_free_s32 = |busy: &mut [bool; 104]| -> Result<u8, LangError> {
-            for r in (2u8..=7).chain(8u8..=103) {
+            for r in (2u8..=7).chain(8u8..=max_s) {
                 if !busy[r as usize] {
                     busy[r as usize] = true;
                     return Ok(r);
@@ -3945,7 +4358,7 @@ impl<'a> RdnaIrLower<'a> {
             ))
         };
         let pick_free_s64 = |busy: &mut [bool; 104]| -> Result<u8, LangError> {
-            for r in (2u8..=6).step_by(2).chain((8u8..=102).step_by(2)) {
+            for r in (2u8..=6).step_by(2).chain((8u8..=max_s - 1).step_by(2)) {
                 if !busy[r as usize] && !busy[(r + 1) as usize] {
                     busy[r as usize] = true;
                     busy[(r + 1) as usize] = true;
@@ -3984,7 +4397,7 @@ impl<'a> RdnaIrLower<'a> {
                     self.get_v32(val, fv)
                 };
                 subs.insert(nm.clone(), format!("v{v}"));
-            } else if is_64bit_scalar_ty(ty) {
+            } else if is_64bit_scalar_ty(ty, self.is_gcn5()) {
                 let s = if let Some(r) = self.fixed_s64(val) {
                     r
                 } else {
@@ -4017,7 +4430,7 @@ impl<'a> RdnaIrLower<'a> {
                 if let Some(tup) = res {
                     self.asm_inout_locs.insert((tup, idx as u8), (true, false, fv));
                 }
-            } else if is_64bit_scalar_ty(ty) {
+            } else if is_64bit_scalar_ty(ty, self.is_gcn5()) {
                 let fs = pick_free_s64(&mut busy_s)?;
                 let ss = self.get_s64(val, fs);
                 if ss != fs {
@@ -4097,33 +4510,63 @@ fn rdna_inline_f32_bits(bits: u32) -> Option<&'static str> {
     }
 }
 
-fn global_load_op(elem: ScalarType, sp: Span) -> Result<&'static str, LangError> {
-    match elem {
-        ScalarType::U8 | ScalarType::Bool => Ok("global_load_u8"),
-        ScalarType::I8 => Ok("global_load_i8"),
-        ScalarType::U16 | ScalarType::F16 | ScalarType::BF16 => Ok("global_load_u16"),
-        ScalarType::I16 => Ok("global_load_i16"),
-        ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => Ok("global_load_b32"),
-        _ => Err(LangError::new(
-            sp.line,
-            sp.col,
-            format!("vload does not support 64-bit element type '{elem}' in v0.1"),
-        )),
+fn global_load_op(is_gcn5: bool, elem: ScalarType, sp: Span) -> Result<&'static str, LangError> {
+    if is_gcn5 {
+        match elem {
+            ScalarType::U8 | ScalarType::Bool => Ok("global_load_ubyte"),
+            ScalarType::I8 => Ok("global_load_sbyte"),
+            ScalarType::U16 | ScalarType::F16 | ScalarType::BF16 => Ok("global_load_ushort"),
+            ScalarType::I16 => Ok("global_load_sshort"),
+            ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => Ok("global_load_dword"),
+            _ => Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("vload does not support 64-bit element type '{elem}' in v0.1"),
+            )),
+        }
+    } else {
+        match elem {
+            ScalarType::U8 | ScalarType::Bool => Ok("global_load_u8"),
+            ScalarType::I8 => Ok("global_load_i8"),
+            ScalarType::U16 | ScalarType::F16 | ScalarType::BF16 => Ok("global_load_u16"),
+            ScalarType::I16 => Ok("global_load_i16"),
+            ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => Ok("global_load_b32"),
+            _ => Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("vload does not support 64-bit element type '{elem}' in v0.1"),
+            )),
+        }
     }
 }
 
-fn global_store_op(elem: ScalarType, sp: Span) -> Result<&'static str, LangError> {
-    match elem {
-        ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => Ok("global_store_b8"),
-        ScalarType::U16 | ScalarType::I16 | ScalarType::F16 | ScalarType::BF16 => {
-            Ok("global_store_b16")
+fn global_store_op(is_gcn5: bool, elem: ScalarType, sp: Span) -> Result<&'static str, LangError> {
+    if is_gcn5 {
+        match elem {
+            ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => Ok("global_store_byte"),
+            ScalarType::U16 | ScalarType::I16 | ScalarType::F16 | ScalarType::BF16 => {
+                Ok("global_store_short")
+            }
+            ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => Ok("global_store_dword"),
+            _ => Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("vstore does not support 64-bit element type '{elem}' in v0.1"),
+            )),
         }
-        ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => Ok("global_store_b32"),
-        _ => Err(LangError::new(
-            sp.line,
-            sp.col,
-            format!("vstore does not support 64-bit element type '{elem}' in v0.1"),
-        )),
+    } else {
+        match elem {
+            ScalarType::U8 | ScalarType::I8 | ScalarType::Bool => Ok("global_store_b8"),
+            ScalarType::U16 | ScalarType::I16 | ScalarType::F16 | ScalarType::BF16 => {
+                Ok("global_store_b16")
+            }
+            ScalarType::U32 | ScalarType::I32 | ScalarType::F32 => Ok("global_store_b32"),
+            _ => Err(LangError::new(
+                sp.line,
+                sp.col,
+                format!("vstore does not support 64-bit element type '{elem}' in v0.1"),
+            )),
+        }
     }
 }
 

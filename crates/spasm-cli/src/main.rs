@@ -438,6 +438,8 @@ fn main() {
                 spasm_isa::nv::disassemble_to_string(&l.words)
             } else if l.arch.is_x86_64() {
                 spasm_isa::x86_64::disassemble_to_string(&l.code)
+            } else if l.arch.is_gcn5() {
+                spasm_isa::gcn5::disassemble_to_string(&l.words)
             } else if l.arch.is_rdna35() {
                 rdna35::disassemble_to_string(&l.words, false)
             } else {

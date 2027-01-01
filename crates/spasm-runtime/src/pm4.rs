@@ -59,6 +59,24 @@ const ACQ_GCR_GLV_INV: u32 = 1 << 8;
 const ACQ_GCR_GL1_INV: u32 = 1 << 9;
 const ACQ_GCR_GL2_INV: u32 = 1 << 14;
 
+// GFX9 (Vega / GCN 5) ACQUIRE_MEM CP_COHER_CNTL bits (DW1)
+const GFX9_COHER_TC_WB_ACTION_ENA: u32 = 1 << 18;
+const GFX9_COHER_TCL1_ACTION_ENA: u32 = 1 << 22;
+const GFX9_COHER_TC_ACTION_ENA: u32 = 1 << 23;
+const GFX9_COHER_SH_KCACHE_ACTION_ENA: u32 = 1 << 27;
+const GFX9_COHER_SH_ICACHE_ACTION_ENA: u32 = 1 << 29;
+const GFX9_COHER_INTER_OP: u32 = GFX9_COHER_TCL1_ACTION_ENA | GFX9_COHER_SH_KCACHE_ACTION_ENA;
+const GFX9_COHER_FULL: u32 = GFX9_COHER_TC_WB_ACTION_ENA
+    | GFX9_COHER_TC_ACTION_ENA
+    | GFX9_COHER_TCL1_ACTION_ENA
+    | GFX9_COHER_SH_KCACHE_ACTION_ENA
+    | GFX9_COHER_SH_ICACHE_ACTION_ENA;
+
+// GFX9 (Vega / GCN 5) RELEASE_MEM DW1 cache-action bits (soc15d.h: EOP_TC_*_ACTION_EN)
+const GFX9_REL_TC_WB_ACTION_ENA: u32 = 1 << 15;
+const GFX9_REL_TCL1_ACTION_ENA: u32 = 1 << 16;
+const GFX9_REL_TC_ACTION_ENA: u32 = 1 << 17;
+
 // Fast inter-op barrier: invalidate L0/L1/K$ only, keeping GL2 hot!
 const ACQ_GCR_INTER_OP: u32 = ACQ_GCR_GLK_INV | ACQ_GCR_GLV_INV | ACQ_GCR_GL1_INV;
 // Start-of-graph acquire: ensure CPU uploads to VRAM/GTT are visible across all GPU caches.
@@ -86,6 +104,7 @@ const fn packet3(op: u32, payload_dwords: u32) -> u32 {
 }
 
 struct Pm4Capture {
+    is_gcn5: bool,
     dwords: Vec<u32>,
     kernarg_bytes: Vec<u8>,
     kernarg_patches: Vec<(usize, u64)>,
@@ -99,8 +118,9 @@ struct Pm4Capture {
 }
 
 impl Pm4Capture {
-    fn new() -> Self {
+    fn new(is_gcn5: bool) -> Self {
         let mut cap = Self {
+            is_gcn5,
             dwords: Vec::with_capacity(4096),
             kernarg_bytes: Vec::with_capacity(16384),
             kernarg_patches: Vec::with_capacity(256),
@@ -114,7 +134,7 @@ impl Pm4Capture {
         };
         cap.emit_set_sh_reg(SH_COMPUTE_START_X, &[0, 0, 0]);
         cap.emit_set_sh_reg(SH_COMPUTE_RESOURCE_LIMITS, &[0]);
-        cap.emit_acquire_mem(ACQ_GCR_FULL);
+        cap.emit_acquire_mem(true);
         cap
     }
 
@@ -132,15 +152,25 @@ impl Pm4Capture {
     }
 
     #[inline]
-    fn emit_acquire_mem(&mut self, gcr_cntl: u32) {
-        self.dwords.push(packet3(PACKET3_ACQUIRE_MEM, 7));
-        self.dwords.push(0);
-        self.dwords.push(0xFFFF_FFFF);
-        self.dwords.push(0x00FF_FFFF);
-        self.dwords.push(0);
-        self.dwords.push(0);
-        self.dwords.push(0x0000_000A);
-        self.dwords.push(gcr_cntl);
+    fn emit_acquire_mem(&mut self, full: bool) {
+        if self.is_gcn5 {
+            self.dwords.push(packet3(PACKET3_ACQUIRE_MEM, 6));
+            self.dwords.push(if full { GFX9_COHER_FULL } else { GFX9_COHER_INTER_OP });
+            self.dwords.push(0xFFFF_FFFF);
+            self.dwords.push(0x0000_00FF);
+            self.dwords.push(0);
+            self.dwords.push(0);
+            self.dwords.push(0x0000_000A);
+        } else {
+            self.dwords.push(packet3(PACKET3_ACQUIRE_MEM, 7));
+            self.dwords.push(0);
+            self.dwords.push(0xFFFF_FFFF);
+            self.dwords.push(0x00FF_FFFF);
+            self.dwords.push(0);
+            self.dwords.push(0);
+            self.dwords.push(0x0000_000A);
+            self.dwords.push(if full { ACQ_GCR_FULL } else { ACQ_GCR_INTER_OP });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,7 +188,7 @@ impl Pm4Capture {
         }
         if self.dispatch_count > 0 && barrier {
             self.emit_cs_partial_flush();
-            self.emit_acquire_mem(ACQ_GCR_INTER_OP);
+            self.emit_acquire_mem(false);
         }
 
         let wg_x = (workgroup[0] as u32).max(1);
@@ -188,7 +218,7 @@ impl Pm4Capture {
             self.last_rsrc1 = rsrc1;
             self.last_rsrc2 = rsrc2;
         }
-        if rsrc3 != self.last_rsrc3 {
+        if !self.is_gcn5 && rsrc3 != self.last_rsrc3 {
             self.emit_set_sh_reg(SH_COMPUTE_PGM_RSRC3, &[rsrc3]);
             self.last_rsrc3 = rsrc3;
         }
@@ -370,6 +400,7 @@ impl Pm4CmdBuf {
 
 pub struct Pm4Queue {
     dev: Arc<crate::Device>,
+    is_gcn5: bool,
     queue_id: u32,
     doorbell_map: *mut c_void,
     doorbell_ptr: *const AtomicU64,
@@ -552,8 +583,10 @@ impl Pm4Queue {
             }
         };
 
+        let is_gcn5 = dev.arch().is_some_and(spasm_isa::Arch::is_gcn5);
         Ok(Self {
             dev,
+            is_gcn5,
             queue_id: qargs.queue_id,
             doorbell_map: db_map,
             doorbell_ptr,
@@ -621,27 +654,44 @@ impl Pm4Queue {
     }
 
     #[inline]
-    fn emit_acquire_mem(&mut self, gcr_cntl: u32) {
-        self.ensure_contiguous(8);
-        self.write_dw(packet3(PACKET3_ACQUIRE_MEM, 7));
-        self.write_dw(0);
-        self.write_dw(0xFFFF_FFFF);
-        self.write_dw(0x00FF_FFFF);
-        self.write_dw(0);
-        self.write_dw(0);
-        self.write_dw(0x0000_000A);
-        self.write_dw(gcr_cntl);
+    fn emit_acquire_mem(&mut self, full: bool) {
+        if self.is_gcn5 {
+            self.ensure_contiguous(7);
+            self.write_dw(packet3(PACKET3_ACQUIRE_MEM, 6));
+            self.write_dw(if full { GFX9_COHER_FULL } else { GFX9_COHER_INTER_OP });
+            self.write_dw(0xFFFF_FFFF);
+            self.write_dw(0x0000_00FF);
+            self.write_dw(0);
+            self.write_dw(0);
+            self.write_dw(0x0000_000A);
+        } else {
+            self.ensure_contiguous(8);
+            self.write_dw(packet3(PACKET3_ACQUIRE_MEM, 7));
+            self.write_dw(0);
+            self.write_dw(0xFFFF_FFFF);
+            self.write_dw(0x00FF_FFFF);
+            self.write_dw(0);
+            self.write_dw(0);
+            self.write_dw(0x0000_000A);
+            self.write_dw(if full { ACQ_GCR_FULL } else { ACQ_GCR_INTER_OP });
+        }
     }
 
     #[inline]
     fn emit_release_mem(&mut self, fence_va: u64, seq: u64, flush_gl2: bool, int_ctxid: Option<u32>) {
         let mut dw1 = if int_ctxid.is_some() && !flush_gl2 {
             REL_EVENT_BOTTOM_OF_PIPE_TS | REL_EVENT_INDEX_EOP
+        } else if self.is_gcn5 {
+            REL_EVENT_CS_DONE | REL_EVENT_INDEX_EOP | GFX9_REL_TCL1_ACTION_ENA
         } else {
             REL_EVENT_CS_DONE | REL_EVENT_INDEX_EOP | REL_GCR_GLV_INV | REL_GCR_GL1_INV
         };
         if flush_gl2 {
-            dw1 |= REL_GCR_GLM_WB | REL_GCR_GLM_INV | REL_GCR_GL2_INV | REL_GCR_GL2_WB | REL_GCR_SEQ;
+            if self.is_gcn5 {
+                dw1 |= GFX9_REL_TC_WB_ACTION_ENA | GFX9_REL_TC_ACTION_ENA;
+            } else {
+                dw1 |= REL_GCR_GLM_WB | REL_GCR_GLM_INV | REL_GCR_GL2_INV | REL_GCR_GL2_WB | REL_GCR_SEQ;
+            }
         }
         let mut dw2 = REL_DATA_SEL_IMM64;
         if int_ctxid.is_some() {
@@ -708,7 +758,7 @@ impl Pm4Queue {
                 self.sync(PM4_INTERNAL_SYNC_TIMEOUT_MS)?;
             }
             self.emit_wait_reg_mem_ge(ev.gpu_va(), target);
-            self.emit_acquire_mem(ACQ_GCR_FULL);
+            self.emit_acquire_mem(true);
             self.need_full_acquire = false;
             self.in_flight += 1;
             self.unflushed_dispatches += 1;
@@ -893,11 +943,11 @@ impl Pm4Queue {
             if self.in_flight > 0 && barrier {
                 self.emit_cs_partial_flush();
             }
-            self.emit_acquire_mem(ACQ_GCR_FULL);
+            self.emit_acquire_mem(true);
             self.need_full_acquire = false;
         } else if barrier {
             self.emit_cs_partial_flush();
-            self.emit_acquire_mem(ACQ_GCR_INTER_OP);
+            self.emit_acquire_mem(false);
         }
 
         let wg_x = (workgroup[0] as u32).max(1);
@@ -927,7 +977,7 @@ impl Pm4Queue {
             self.last_rsrc1 = rsrc1;
             self.last_rsrc2 = rsrc2;
         }
-        if rsrc3 != self.last_rsrc3 {
+        if !self.is_gcn5 && rsrc3 != self.last_rsrc3 {
             self.emit_set_sh_reg(SH_COMPUTE_PGM_RSRC3, &[rsrc3]);
             self.last_rsrc3 = rsrc3;
         }
@@ -963,7 +1013,7 @@ impl Pm4Queue {
     }
 
     pub fn capture_begin(&mut self) -> Result<(), RuntimeError> {
-        self.capture = Some(Pm4Capture::new());
+        self.capture = Some(Pm4Capture::new(self.is_gcn5));
         Ok(())
     }
 

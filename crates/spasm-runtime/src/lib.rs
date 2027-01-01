@@ -822,10 +822,11 @@ impl Device {
                 lds_bytes: l.lds_bytes,
             });
         }
-        let code_obj = spasm_isa::build_code_object_for_arch(
+        let code_obj = spasm_isa::build_code_object_for_arch_ex(
             l.arch,
             &l.words,
             l.vgpr_count,
+            l.sgpr_count,
             l.lds_bytes,
             l.kernarg_size,
             l.kernel_flags,
@@ -2073,7 +2074,12 @@ impl SdmaQueue {
     #[inline]
     fn emit_fence_packet(&mut self, fence_va: u64, seq: u32) {
         self.ensure_contiguous(4);
-        self.write_dw(SDMA_OP_FENCE | SDMA_FENCE_MTYPE_UC);
+        let hdr = if self.dev.arch().is_some_and(Arch::is_gcn5) {
+            SDMA_OP_FENCE
+        } else {
+            SDMA_OP_FENCE | SDMA_FENCE_MTYPE_UC
+        };
+        self.write_dw(hdr);
         self.write_dw(fence_va as u32);
         self.write_dw((fence_va >> 32) as u32);
         self.write_dw(seq);

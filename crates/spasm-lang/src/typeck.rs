@@ -15,6 +15,7 @@ pub struct TargetProps {
 impl TargetProps {
     pub fn for_arch(arch: Arch) -> Self {
         let lane_width = match arch {
+            Arch::Gcn5Gfx90c => 64,
             Arch::Rdna35Gfx1150
             | Arch::Rdna35Gfx1151
             | Arch::Rdna35Gfx1152
@@ -141,7 +142,7 @@ fn is_builtin_fn(name: &str) -> bool {
 
 pub fn check_program(
     prog: &Program,
-    target: TargetProps,
+    mut target: TargetProps,
     defines: &[(String, String)],
 ) -> Result<CheckedProgram, LangError> {
     let mut consts: HashMap<String, (ConstType, ConstVal)> = HashMap::new();
@@ -231,7 +232,29 @@ pub fn check_program(
     } else {
         1
     };
-    let num_waves = if target.arch.is_cpu() { 1 } else { req_waves };
+    let num_waves = if target.arch.is_cpu() {
+        1
+    } else if target.arch.is_gcn5() {
+        if req_waves == 1 {
+            // Single-wave32 workgroups (wg_x = 32) run in 1 Wave64 with HW EXEC = 0xFFFF_FFFF.
+            target.lane_width = 32;
+            consts.insert(
+                "W".to_owned(),
+                (ConstType::Scalar(ScalarType::U32), ConstVal::Int(32)),
+            );
+            1
+        } else {
+            // Multi-wave workgroups (wg_x = req_waves * 32) pack 2 Wave32s per Wave64.
+            target.lane_width = 64;
+            consts.insert(
+                "W".to_owned(),
+                (ConstType::Scalar(ScalarType::U32), ConstVal::Int(64)),
+            );
+            (req_waves / 2).max(1)
+        }
+    } else {
+        req_waves
+    };
     consts.insert(
         "NUM_WAVES".to_owned(),
         (
@@ -1700,11 +1723,15 @@ impl<'a> CheckCtx<'a> {
                     ));
                 }
                 let mask_val = self.eval_const_int(&args[1])?;
-                if !(0..32).contains(&mask_val) {
+                let max_mask = (self.target.lane_width.max(32)) as i64;
+                if !(0..max_mask).contains(&mask_val) {
                     return Err(LangError::new(
                         sp.line,
                         sp.col,
-                        format!("`wave_shuffle_xor` mask must be in 0..31, got {mask_val}"),
+                        format!(
+                            "`wave_shuffle_xor` mask must be in 0..{}, got {mask_val}",
+                            max_mask - 1
+                        ),
                     ));
                 }
                 let mask_lit = Expr {
@@ -3247,6 +3274,7 @@ fn subst_ident_expr(e: &Expr, var: &str, val: i64) -> Expr {
 /// Select the most specific `@target(...)` body in an `@asm` block for `arch`.
 pub fn select_asm_target<'a>(arch: Arch, targets: &'a [(String, String)]) -> Option<&'a str> {
     let prefs: &[&str] = match arch {
+        Arch::Gcn5Gfx90c => &["gfx90c", "gcn5", "vega", "gcn"],
         Arch::Rdna35Gfx1150 | Arch::Rdna35Gfx1151 | Arch::Rdna35Gfx1152 | Arch::Rdna35Gfx1153 => {
             &["gfx1150", "rdna35", "rdna"]
         }

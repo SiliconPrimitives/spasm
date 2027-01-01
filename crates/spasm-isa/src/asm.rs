@@ -18,6 +18,7 @@ use crate::rdna4::operand::{
     SGPR_TTMP0, SGPR_VCC_HI, SGPR_VCC_LO, SRC_EXECZ, SRC_PRIVATE_BASE, SRC_PRIVATE_LIMIT, SRC_SCC,
     SRC_SHARED_BASE, SRC_SHARED_LIMIT, SRC_VCCZ,
 };
+use crate::asm_gcn5;
 use crate::asm_rdna35;
 use crate::{Arch, Builder, IsaError};
 use std::collections::HashMap;
@@ -1221,6 +1222,11 @@ fn assemble_expanded(source: &str, default_arch: Option<Arch>) -> Result<Vec<u8>
 
         if arch.is_x86_64() {
             crate::x86_64::asm::assemble_line_x86_64(&mut builder, &label_map, raw)
+                .map_err(|msg| AsmError::new(line_no, msg))?;
+            continue;
+        }
+        if arch.is_gcn5() {
+            asm_gcn5::assemble_gcn5_line(raw, &mut builder, &label_map)
                 .map_err(|msg| AsmError::new(line_no, msg))?;
             continue;
         }
