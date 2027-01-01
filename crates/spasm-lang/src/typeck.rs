@@ -1021,7 +1021,15 @@ impl<'a> CheckCtx<'a> {
             });
 
         let (do_full_unroll, resolved_factor) = match unroll {
-            UnrollHint::None => (false, 1u32),
+            UnrollHint::None => {
+                // Auto-collapse constant `for` loops that execute 0 or 1 times (e.g. `for c in 0..32 step W`
+                // on Wave32/Wave64): strictly smaller code, zero loop branch/induction overhead.
+                let collapse_trivial = matches!(
+                    const_bounds,
+                    Some(((s, e), st)) if st > 0 && (e <= s || (e - s + st - 1) / st <= 1)
+                );
+                (collapse_trivial, 1u32)
+            }
             UnrollHint::Full => {
                 if const_bounds.is_none() {
                     return Err(LangError::new(

@@ -222,17 +222,9 @@ fn analyze_rdna_folds(m: &IrModule, ptr_alias: &PtrAliasInfo) -> RdnaFolds {
         for &iid in &b.insts {
             let inst = &m.insts[iid.0 as usize];
             match &inst.op {
-                IrOp::Load { ptr, elem } => {
+                IrOp::Load { ptr, elem: _ } => {
                     used_as_mem_ptr[ptr.0 as usize] = true;
-                    let is_kcache = (ptr_alias.is_readonly_ptr(*ptr) || !any_store_in_kernel)
-                        && matches!(
-                            elem,
-                            ScalarType::U32
-                                | ScalarType::I32
-                                | ScalarType::F32
-                                | ScalarType::U64
-                                | ScalarType::I64
-                        );
+                    let is_kcache = ptr_alias.is_readonly_ptr(*ptr) || !any_store_in_kernel;
                     let lim = if is_kcache { 0x7ffff } else { 4095 };
                     max_ptr_off[ptr.0 as usize] = max_ptr_off[ptr.0 as usize].min(lim);
                 }
@@ -2776,16 +2768,8 @@ impl<'a> RdnaIrLower<'a> {
             IrOp::Load { ptr, elem } => {
                 let dst = res.unwrap();
                 self.wait_vstores_for_ptr(ptr);
-                let can_kcache = (self.ptr_alias.is_readonly_ptr(ptr)
-                    || (bb == self.m.entry && !self.has_issued_store))
-                    && matches!(
-                        elem,
-                        ScalarType::U32
-                            | ScalarType::I32
-                            | ScalarType::F32
-                            | ScalarType::U64
-                            | ScalarType::I64
-                    );
+                let can_kcache = self.ptr_alias.is_readonly_ptr(ptr)
+                    || (bb == self.m.entry && !self.has_issued_store);
                 let (p, off) = self.get_mem_ptr(ptr, 4);
                 if can_kcache {
                     if elem.is_64bit() {
@@ -2800,11 +2784,44 @@ impl<'a> RdnaIrLower<'a> {
                         ));
                         self.mark_pending_sload(d);
                         self.mark_pending_sload(d + 1);
-                    } else {
+                    } else if matches!(elem, ScalarType::U32 | ScalarType::I32 | ScalarType::F32) {
                         let d = self.dst_s32(dst);
                         let sop = self.s_load_op(1);
                         self.line(format!("{sop} s{d}, s[{}:{}], 0x{off:x}", p, p + 1));
                         self.mark_pending_sload(d);
+                    } else {
+                        // Sub-32-bit read-only scalar load via K$ (`s_load_dword` + byte/half extract):
+                        // avoids vector L1 traffic, `v_readfirstlane_b32`, and draining pending `vmcnt`.
+                        // SMEM ignores bits [1:0] of base and offset separately, so add non-dword offsets first.
+                        let sop = self.s_load_op(1);
+                        if (off & 3) != 0 {
+                            let add_op = self.s_add_op();
+                            let addc_op = self.s_addc_op();
+                            self.line(format!("{add_op} s4, s{p}, 0x{off:x}"));
+                            self.line(format!("{addc_op} s5, s{}, 0", p + 1));
+                            self.line("s_and_b32 s6, s4, 3");
+                            self.line("s_lshl_b32 s6, s6, 3");
+                            self.line(format!("{sop} s7, s[4:5], 0x0"));
+                        } else {
+                            self.line(format!("s_and_b32 s6, s{p}, 3"));
+                            self.line("s_lshl_b32 s6, s6, 3");
+                            self.line(format!("{sop} s7, s[{}:{}], 0x{off:x}", p, p + 1));
+                        }
+                        self.emit_wait_km();
+                        self.line("s_lshr_b32 s7, s7, s6");
+                        let d = self.dst_s32(dst);
+                        match elem {
+                            ScalarType::U8 => self.line(format!("s_and_b32 s{d}, s7, 0xff")),
+                            ScalarType::I8 => self.line(format!("s_sext_i32_i8 s{d}, s7")),
+                            ScalarType::U16 => self.line(format!("s_and_b32 s{d}, s7, 0xffff")),
+                            ScalarType::I16 => self.line(format!("s_sext_i32_i16 s{d}, s7")),
+                            ScalarType::F16 => {
+                                self.line("v_cvt_f32_f16 v3, s7");
+                                self.line(format!("v_readfirstlane_b32 s{d}, v3"));
+                            }
+                            ScalarType::BF16 => self.line(format!("s_lshl_b32 s{d}, s7, 16")),
+                            _ => unreachable!(),
+                        }
                     }
                 } else {
                     let (p, off) = if off > 4095 {
