@@ -1014,4 +1014,60 @@ mod tests {
             assert!(!bc.is_empty());
         }
     }
+
+    #[test]
+    fn amd_elides_statically_all_true_masks() {
+        let src = r#"
+            @waves(2)
+            kernel test_all_true(a: ptr<f32>, b: ptr<f16>, out: ptr<f32>) {
+                let l = lane_id();
+                let m_all = l < splat(W);
+                let (x0, x1, x2, x3) = vgather4_masked(a, l << splat(4), m_all, 0.0);
+                let h = vgather_masked(b, l << splat(1), m_all, 1.0);
+                vscatter_masked(out, l << splat(2), ((x0 + x1) + (x2 + x3)) + h, m_all);
+            }
+        "#;
+        let gcn = compile_to_spasm(src, Arch::Gcn5Gfx90c, &[]).unwrap();
+        assert!(!gcn.contains("s_and_saveexec"), "expected all-true mask elision on gfx90c:\n{gcn}");
+        let rdna = compile_to_spasm(src, Arch::Rdna35Gfx1150, &[]).unwrap();
+        assert!(!rdna.contains("s_and_saveexec"), "expected all-true mask elision on gfx1150:\n{rdna}");
+
+        // Partial mask (l < 32 on Wave64, including @waves(1) half-wave) MUST still guard EXEC!
+        let partial = r#"
+            kernel test_partial(a: ptr<f32>, out: ptr<f32>) {
+                let l = lane_id();
+                let m = l < splat(32);
+                let x = vgather_masked(a, l << splat(2), m, 0.0);
+                vscatter_masked(out, l << splat(2), x, m);
+            }
+        "#;
+        let gcn_p = compile_to_spasm(partial, Arch::Gcn5Gfx90c, &[]).unwrap();
+        assert!(gcn_p.contains("s_and_saveexec_b64"), "expected EXEC mask for l<32 on Wave64:\n{gcn_p}");
+        let rdna_p = compile_to_spasm(partial, Arch::Rdna35Gfx1150, &[]).unwrap();
+        assert!(!rdna_p.contains("s_and_saveexec"), "expected all-true mask elision for l<32 on Wave32:\n{rdna_p}");
+    }
+
+    #[test]
+    fn amd_caches_consecutive_lds_vaddr_shift() {
+        let src = r#"
+            @waves(2)
+            kernel test_lds_cache(out: ptr<f32>) {
+                shared sm: [f32; 512];
+                let l = lane_id();
+                let base = l * splat(4);
+                svstore_at(sm, base, splat(1.0));
+                svstore_at(sm, base + splat(1), splat(2.0));
+                svstore_at(sm, base + splat(2), splat(3.0));
+                svstore_at(sm, base + splat(3), splat(4.0));
+                barrier();
+                let (a0, a1, a2, a3) = svload4_at(sm, base);
+                let (b0, b1, b2, b3) = svload4_at(sm, base + splat(16));
+                vstore(out, ((a0 + a1) + (a2 + a3)) + ((b0 + b1) + (b2 + b3)));
+            }
+        "#;
+        let gcn = compile_to_spasm(src, Arch::Gcn5Gfx90c, &[]).unwrap();
+        let shifts = gcn.matches("v_lshlrev_b32 v3, 2,").count();
+        // 1 shift for the 4 consecutive stores + 1 shift after barrier for the 2 consecutive loads = 2 total!
+        assert_eq!(shifts, 2, "expected 2 cached LDS vaddr shifts (was 6 uncached) in:\n{gcn}");
+    }
 }

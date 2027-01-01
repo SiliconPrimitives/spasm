@@ -752,6 +752,8 @@ struct RdnaIrLower<'a> {
     pending_store_roots: HashSet<u32>,
     pending_store_unknown: bool,
     has_issued_store: bool,
+    /// Scratch `v3` currently holds `v{vi} << 2` for consecutive LDS `SVLoadAt`/`SVStoreAt` ops.
+    cached_v3_shl2: Option<u8>,
     // Map `(inline_asm_tuple_val, inout_idx)` -> physical reg written by @asm
     asm_inout_locs: HashMap<(ValueId, u8), (bool, bool, u8)>, // (is_vec, is_64, reg)
 }
@@ -975,6 +977,7 @@ fn emit_rdna_from_ir(m: &IrModule, prog: &CheckedProgram) -> Result<String, Lang
         pending_store_roots: HashSet::new(),
         pending_store_unknown: false,
         has_issued_store: false,
+        cached_v3_shl2: None,
         asm_inout_locs: HashMap::new(),
     };
 
@@ -1172,14 +1175,82 @@ impl<'a> RdnaIrLower<'a> {
     }
 
     fn line(&mut self, s: impl AsRef<str>) {
+        let text = s.as_ref();
+        if let Some(src_vi) = self.cached_v3_shl2 {
+            let trimmed = text.trim();
+            let mut parts = trimmed.split_whitespace();
+            let mnem = parts.next().unwrap_or("");
+            let is_safe_no_vwrite = mnem.starts_with("ds_write")
+                || mnem.starts_with("ds_store")
+                || mnem.starts_with("global_store")
+                || mnem.starts_with("flat_store")
+                || mnem.starts_with("buffer_store")
+                || mnem.starts_with("v_cmp")
+                || mnem.starts_with("v_readfirstlane")
+                || mnem.starts_with("v_readlane")
+                || (mnem.starts_with("s_")
+                    && !mnem.starts_with("s_branch")
+                    && !mnem.starts_with("s_cbranch")
+                    && !mnem.starts_with("s_barrier")
+                    && !mnem.starts_with("s_endpgm")
+                    && !mnem.starts_with("s_setpc")
+                    && !mnem.starts_with("s_swappc"));
+            if !is_safe_no_vwrite {
+                let writes_v = mnem.starts_with("v_")
+                    || mnem.starts_with("global_load")
+                    || mnem.starts_with("flat_load")
+                    || mnem.starts_with("buffer_load")
+                    || mnem.starts_with("ds_read")
+                    || mnem.starts_with("ds_load")
+                    || mnem.starts_with("ds_add_rtn")
+                    || mnem.starts_with("ds_swizzle")
+                    || mnem.starts_with("ds_bpermute")
+                    || mnem.starts_with("ds_permute");
+                let mut clobbers = !writes_v;
+                if writes_v {
+                    let dst = parts.next().unwrap_or("").trim_end_matches(',');
+                    if let Some(rest) = dst.strip_prefix("v[") {
+                        if let Some((lo_s, hi_s)) = rest.strip_suffix(']').and_then(|r| r.split_once(':')) {
+                            if let (Ok(lo), Ok(hi)) = (lo_s.parse::<u8>(), hi_s.parse::<u8>()) {
+                                clobbers = (lo <= 3 && 3 <= hi) || (lo <= src_vi && src_vi <= hi);
+                            } else {
+                                clobbers = true;
+                            }
+                        } else {
+                            clobbers = true;
+                        }
+                    } else if let Some(n_s) = dst.strip_prefix('v') {
+                        if let Ok(n) = n_s.parse::<u8>() {
+                            clobbers = n == 3 || n == src_vi;
+                        } else {
+                            clobbers = true;
+                        }
+                    } else {
+                        clobbers = true;
+                    }
+                }
+                if clobbers {
+                    self.cached_v3_shl2 = None;
+                }
+            }
+        }
         self.out.push_str("    ");
-        self.out.push_str(s.as_ref());
+        self.out.push_str(text);
         self.out.push('\n');
     }
 
     fn raw(&mut self, s: impl AsRef<str>) {
+        self.cached_v3_shl2 = None;
         self.out.push_str(s.as_ref());
         self.out.push('\n');
+    }
+
+    fn emit_lds_vaddr_v3(&mut self, vi: u8) {
+        if vi != 3 && self.cached_v3_shl2 == Some(vi) {
+            return;
+        }
+        self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
+        self.cached_v3_shl2 = if vi != 3 { Some(vi) } else { None };
     }
 
     fn new_label(&mut self, prefix: &str) -> String {
@@ -1442,6 +1513,62 @@ impl<'a> RdnaIrLower<'a> {
 
     fn is_zero_const(&self, v: ValueId) -> bool {
         self.const_u32_bits(v) == Some(0)
+    }
+
+    /// Return true if `mask` is statically guaranteed to be true for all active lanes in the wave
+    /// (`0..W-1`), e.g. `lane_id() < splat(W)` or `splat(true)`.
+    fn is_all_true_mask(&self, mask: ValueId) -> bool {
+        let m = self.resolve_alias(mask);
+        let w = if self.is_gcn5() { 64i64 } else { 32i64 };
+        let ValueOrigin::Inst(iid) = self.m.values[m.0 as usize].origin else {
+            return false;
+        };
+        let vec_const_i64 = |v: ValueId| -> Option<i64> {
+            let rv = self.resolve_alias(v);
+            if let ValueOrigin::Inst(ciid) = self.m.values[rv.0 as usize].origin {
+                if let IrOp::Splat(s) = self.m.insts[ciid.0 as usize].op {
+                    return self.const_int(s);
+                }
+            }
+            None
+        };
+        let is_lane_id = |v: ValueId| -> bool {
+            let rv = self.resolve_alias(v);
+            matches!(
+                self.m.values[rv.0 as usize].origin,
+                ValueOrigin::Inst(liid) if matches!(self.m.insts[liid.0 as usize].op, IrOp::LaneId)
+            )
+        };
+        match self.m.insts[iid.0 as usize].op {
+            IrOp::ConstBool(true) => true,
+            IrOp::Splat(s) => self.const_int(s) == Some(1),
+            IrOp::Binary { op, lhs, rhs } => {
+                let is_signed = matches!(self.m.val_ty(lhs), IrType::Vec(ScalarType::I32));
+                let bound_ok = |k: i64, min_k: i64| -> bool {
+                    if is_signed {
+                        k >= min_k && k <= i32::MAX as i64
+                    } else {
+                        (k as u32) as i64 >= min_k
+                    }
+                };
+                match op {
+                    BinOp::Lt if is_lane_id(lhs) => {
+                        vec_const_i64(rhs).is_some_and(|k| bound_ok(k, w))
+                    }
+                    BinOp::Le if is_lane_id(lhs) => {
+                        vec_const_i64(rhs).is_some_and(|k| bound_ok(k, w - 1))
+                    }
+                    BinOp::Gt if is_lane_id(rhs) => {
+                        vec_const_i64(lhs).is_some_and(|k| bound_ok(k, w))
+                    }
+                    BinOp::Ge if is_lane_id(rhs) => {
+                        vec_const_i64(lhs).is_some_and(|k| bound_ok(k, w - 1))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Return RDNA inline constant token (does not consume the literal slot) if representable.
@@ -3130,26 +3257,37 @@ impl<'a> RdnaIrLower<'a> {
                 let dst = res.unwrap();
                 self.wait_vstores_for_ptr(ptr);
                 let (p, off) = self.get_mem_ptr(ptr, 4);
-                let sm_tok = self.get_mask_tok(mask, 6);
-                let d = self.dst_v32(dst);
-                if elem.is_half() {
-                    self.line(format!("v_mov_b32 v{d}, 0"));
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
                 } else {
-                    let fb_tok = self.scalar_op_tok(fb, 2, true);
-                    self.line(format!("v_mov_b32 v{d}, {fb_tok}"));
+                    self.get_mask_tok(mask, 6)
+                };
+                let d = self.dst_v32(dst);
+                if !all_true {
+                    if elem.is_half() {
+                        self.line(format!("v_mov_b32 v{d}, 0"));
+                    } else {
+                        let fb_tok = self.scalar_op_tok(fb, 2, true);
+                        self.line(format!("v_mov_b32 v{d}, {fb_tok}"));
+                    }
                 }
                 let voff = self.lane_byte_offset_v(elem);
                 let load_op = global_load_op(self.is_gcn5(), elem, sp)?;
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 if off > 0 {
                     self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}] offset:{off}", p, p + 1));
                 } else {
                     self.line(format!("{load_op} v{d}, v{voff}, s[{}:{}]", p, p + 1));
                 }
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 self.mark_pending_vload(d);
                 if elem.is_half() {
-                    if self.is_zero_const(fb) {
+                    if all_true || self.is_zero_const(fb) {
                         self.pending_half_widens[d as usize] = Some(elem);
                     } else {
                         self.emit_widen_half_vec(d, elem, Some((&sm_tok, fb)));
@@ -3168,20 +3306,29 @@ impl<'a> RdnaIrLower<'a> {
                 self.wait_vstores_for_ptr(ptr);
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let mut vo = self.get_v32(v_off, 3);
-                let sm_tok = self.get_mask_tok(mask, 6);
-                let d = self.dst_v32(dst);
-                if vo == d {
-                    self.line(format!("v_mov_b32 v3, v{vo}"));
-                    vo = 3;
-                }
-                if elem.is_half() {
-                    self.line(format!("v_mov_b32 v{d}, 0"));
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
                 } else {
-                    let fb_tok = self.scalar_op_tok(fb, 2, true);
-                    self.line(format!("v_mov_b32 v{d}, {fb_tok}"));
+                    self.get_mask_tok(mask, 6)
+                };
+                let d = self.dst_v32(dst);
+                if !all_true {
+                    if vo == d {
+                        self.line(format!("v_mov_b32 v3, v{vo}"));
+                        vo = 3;
+                    }
+                    if elem.is_half() {
+                        self.line(format!("v_mov_b32 v{d}, 0"));
+                    } else {
+                        let fb_tok = self.scalar_op_tok(fb, 2, true);
+                        self.line(format!("v_mov_b32 v{d}, {fb_tok}"));
+                    }
                 }
                 let load_op = global_load_op(self.is_gcn5(), elem, sp)?;
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 if imm_off > 0 {
                     self.line(format!(
                         "{load_op} v{d}, v{vo}, s[{}:{}] offset:{imm_off}",
@@ -3191,10 +3338,12 @@ impl<'a> RdnaIrLower<'a> {
                 } else {
                     self.line(format!("{load_op} v{d}, v{vo}, s[{}:{}]", p, p + 1));
                 }
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 self.mark_pending_vload(d);
                 if elem.is_half() {
-                    if self.is_zero_const(fb) {
+                    if all_true || self.is_zero_const(fb) {
                         self.pending_half_widens[d as usize] = Some(elem);
                     } else {
                         self.emit_widen_half_vec(d, elem, Some((&sm_tok, fb)));
@@ -3215,7 +3364,12 @@ impl<'a> RdnaIrLower<'a> {
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let vlo = self.get_v32(off_lo, 3);
                 let vhi = self.get_v32(off_hi, 6);
-                let sm_tok = self.get_mask_tok(mask, 6);
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
+                } else {
+                    self.get_mask_tok(mask, 6)
+                };
                 // Compute 64-bit lane addresses into v[4:5] BEFORE touching dst v{d}
                 if self.is_gcn5() {
                     self.line(format!("v_add_co_u32 v4, vcc, s{p}, v{vlo}"));
@@ -3231,23 +3385,29 @@ impl<'a> RdnaIrLower<'a> {
                     ));
                 }
                 let d = self.dst_v32(dst);
-                if elem.is_half() {
-                    self.line(format!("v_mov_b32 v{d}, 0"));
-                } else {
-                    let fb_tok = self.scalar_op_tok(fb, 2, true);
-                    self.line(format!("v_mov_b32 v{d}, {fb_tok}"));
+                if !all_true {
+                    if elem.is_half() {
+                        self.line(format!("v_mov_b32 v{d}, 0"));
+                    } else {
+                        let fb_tok = self.scalar_op_tok(fb, 2, true);
+                        self.line(format!("v_mov_b32 v{d}, {fb_tok}"));
+                    }
                 }
                 let load_op = global_load_op(self.is_gcn5(), elem, sp)?;
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 if imm_off > 0 {
                     self.line(format!("{load_op} v{d}, v[4:5], off offset:{imm_off}"));
                 } else {
                     self.line(format!("{load_op} v{d}, v[4:5], off"));
                 }
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 self.mark_pending_vload(d);
                 if elem.is_half() {
-                    if self.is_zero_const(fb) {
+                    if all_true || self.is_zero_const(fb) {
                         self.pending_half_widens[d as usize] = Some(elem);
                     } else {
                         self.emit_widen_half_vec(d, elem, Some((&sm_tok, fb)));
@@ -3281,11 +3441,18 @@ impl<'a> RdnaIrLower<'a> {
             } => {
                 let (p, off) = self.get_mem_ptr(ptr, 4);
                 let vv = self.get_v32(val, 4);
-                let sm_tok = self.get_mask_tok(mask, 6);
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
+                } else {
+                    self.get_mask_tok(mask, 6)
+                };
                 let sv = self.emit_narrow_half_vec(vv, elem, 4);
                 let voff = self.lane_byte_offset_v(elem);
                 let store_op = global_store_op(self.is_gcn5(), elem, sp)?;
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 if off > 0 {
                     self.line(format!(
                         "{store_op} v{voff}, v{sv}, s[{}:{}] offset:{off}",
@@ -3295,7 +3462,9 @@ impl<'a> RdnaIrLower<'a> {
                 } else {
                     self.line(format!("{store_op} v{voff}, v{sv}, s[{}:{}]", p, p + 1));
                 }
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 self.mark_pending_vstore(ptr);
             }
 
@@ -3309,10 +3478,17 @@ impl<'a> RdnaIrLower<'a> {
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let vo = self.get_v32(v_off, 3);
                 let vv = self.get_v32(val, 4);
-                let sm_tok = self.get_mask_tok(mask, 6);
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
+                } else {
+                    self.get_mask_tok(mask, 6)
+                };
                 let sv = self.emit_narrow_half_vec(vv, elem, 4);
                 let store_op = global_store_op(self.is_gcn5(), elem, sp)?;
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 if imm_off > 0 {
                     self.line(format!(
                         "{store_op} v{vo}, v{sv}, s[{}:{}] offset:{imm_off}",
@@ -3322,7 +3498,9 @@ impl<'a> RdnaIrLower<'a> {
                 } else {
                     self.line(format!("{store_op} v{vo}, v{sv}, s[{}:{}]", p, p + 1));
                 }
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 self.mark_pending_vstore(ptr);
             }
 
@@ -3338,7 +3516,12 @@ impl<'a> RdnaIrLower<'a> {
                 let vlo = self.get_v32(off_lo, 3);
                 let vhi = self.get_v32(off_hi, 6);
                 let vv = self.get_v32(val, 7);
-                let sm_tok = self.get_mask_tok(mask, 6);
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
+                } else {
+                    self.get_mask_tok(mask, 6)
+                };
                 let sv = self.emit_narrow_half_vec(vv, elem, 7);
                 if self.is_gcn5() {
                     self.line(format!("v_add_co_u32 v4, vcc, s{p}, v{vlo}"));
@@ -3354,13 +3537,17 @@ impl<'a> RdnaIrLower<'a> {
                     ));
                 }
                 let store_op = global_store_op(self.is_gcn5(), elem, sp)?;
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 if imm_off > 0 {
                     self.line(format!("{store_op} v[4:5], v{sv}, off offset:{imm_off}"));
                 } else {
                     self.line(format!("{store_op} v[4:5], v{sv}, off"));
                 }
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 self.mark_pending_vstore(ptr);
             }
 
@@ -3396,14 +3583,23 @@ impl<'a> RdnaIrLower<'a> {
                 let dst = res.unwrap();
                 self.wait_vstores_for_ptr(ptr);
                 let (p, off) = self.get_mem_ptr(ptr, 4);
-                let sm_tok = self.get_mask_tok(mask, 6);
-                let fb_tok = self.scalar_op_tok(fb, 2, true);
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
+                } else {
+                    self.get_mask_tok(mask, 6)
+                };
                 let base_v = self.dst_quad(dst);
-                for k in 0..4u8 {
-                    self.line(format!("v_mov_b32 v{}, {fb_tok}", base_v + k));
+                if !all_true {
+                    let fb_tok = self.scalar_op_tok(fb, 2, true);
+                    for k in 0..4u8 {
+                        self.line(format!("v_mov_b32 v{}, {fb_tok}", base_v + k));
+                    }
                 }
                 let load_op = self.global_load_b128_op();
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 if off > 0 {
                     self.line(format!(
                         "{load_op} v[{}:{}], v2, s[{}:{}] offset:{off}",
@@ -3421,7 +3617,9 @@ impl<'a> RdnaIrLower<'a> {
                         p + 1
                     ));
                 }
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 for k in 0..4u8 {
                     self.mark_pending_vload(base_v + k);
                 }
@@ -3438,18 +3636,27 @@ impl<'a> RdnaIrLower<'a> {
                 self.wait_vstores_for_ptr(ptr);
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let mut vo = self.get_v32(v_off, 3);
-                let sm_tok = self.get_mask_tok(mask, 6);
-                let fb_tok = self.scalar_op_tok(fb, 2, true);
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
+                } else {
+                    self.get_mask_tok(mask, 6)
+                };
                 let base_v = self.dst_quad(dst);
                 if vo >= base_v && vo <= base_v + 3 {
                     self.line(format!("v_mov_b32 v3, v{vo}"));
                     vo = 3;
                 }
-                for k in 0..4u8 {
-                    self.line(format!("v_mov_b32 v{}, {fb_tok}", base_v + k));
+                if !all_true {
+                    let fb_tok = self.scalar_op_tok(fb, 2, true);
+                    for k in 0..4u8 {
+                        self.line(format!("v_mov_b32 v{}, {fb_tok}", base_v + k));
+                    }
                 }
                 let load_op = self.global_load_b128_op();
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 if imm_off > 0 {
                     self.line(format!(
                         "{load_op} v[{}:{}], v{vo}, s[{}:{}] offset:{imm_off}",
@@ -3467,7 +3674,9 @@ impl<'a> RdnaIrLower<'a> {
                         p + 1
                     ));
                 }
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 for k in 0..4u8 {
                     self.mark_pending_vload(base_v + k);
                 }
@@ -3497,14 +3706,21 @@ impl<'a> RdnaIrLower<'a> {
             } => {
                 let (p, off) = self.get_mem_ptr(ptr, 4);
                 let base_v = self.pack_quad_vals(vals);
-                let sm_tok = self.get_mask_tok(mask, 6);
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
+                } else {
+                    self.get_mask_tok(mask, 6)
+                };
                 let off_s = if off > 0 {
                     format!(" offset:{off}")
                 } else {
                     String::new()
                 };
                 let store_op = self.global_store_b128_op();
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 self.line(format!(
                     "{store_op} v2, v[{}:{}], s[{}:{}]{off_s}",
                     base_v,
@@ -3512,7 +3728,9 @@ impl<'a> RdnaIrLower<'a> {
                     p,
                     p + 1
                 ));
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 self.mark_pending_vstore(ptr);
             }
 
@@ -3526,14 +3744,21 @@ impl<'a> RdnaIrLower<'a> {
                 let (p, imm_off) = self.get_mem_ptr(ptr, 4);
                 let vo = self.get_v32(v_off, 3);
                 let base_v = self.pack_quad_vals(vals);
-                let sm_tok = self.get_mask_tok(mask, 6);
+                let all_true = self.is_all_true_mask(mask);
+                let sm_tok = if all_true {
+                    String::new()
+                } else {
+                    self.get_mask_tok(mask, 6)
+                };
                 let off_s = if imm_off > 0 {
                     format!(" offset:{imm_off}")
                 } else {
                     String::new()
                 };
                 let store_op = self.global_store_b128_op();
-                self.emit_save_exec_and_mask(&sm_tok);
+                if !all_true {
+                    self.emit_save_exec_and_mask(&sm_tok);
+                }
                 self.line(format!(
                     "{store_op} v{vo}, v[{}:{}], s[{}:{}]{off_s}",
                     base_v,
@@ -3541,7 +3766,9 @@ impl<'a> RdnaIrLower<'a> {
                     p,
                     p + 1
                 ));
-                self.emit_restore_exec();
+                if !all_true {
+                    self.emit_restore_exec();
+                }
                 self.mark_pending_vstore(ptr);
             }
 
@@ -3666,7 +3893,7 @@ impl<'a> RdnaIrLower<'a> {
                 let vi = self.get_v32(idx_base, 3);
                 let d = self.dst_v32(dst);
                 let ds_rd = self.ds_read_op(4);
-                self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
+                self.emit_lds_vaddr_v3(vi);
                 if total_off > 0 {
                     self.line(format!("{ds_rd} v{d}, v3 offset:{total_off}"));
                 } else {
@@ -3682,7 +3909,7 @@ impl<'a> RdnaIrLower<'a> {
                 let vv = self.get_v32(val, 4);
                 let ds_wr = self.ds_write_op(4);
                 self.wait_all_pending_ds();
-                self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
+                self.emit_lds_vaddr_v3(vi);
                 if total_off > 0 {
                     self.line(format!("{ds_wr} v3, v{vv} offset:{total_off}"));
                 } else {
@@ -3697,7 +3924,7 @@ impl<'a> RdnaIrLower<'a> {
                 let vi = self.get_v32(idx_base, 3);
                 let base_v = self.dst_quad(dst);
                 let ds_rd = self.ds_read_op(16);
-                self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
+                self.emit_lds_vaddr_v3(vi);
                 if total_off > 0 {
                     self.line(format!(
                         "{ds_rd} v[{}:{}], v3 offset:{total_off}",
@@ -3719,7 +3946,7 @@ impl<'a> RdnaIrLower<'a> {
                 let vi = self.get_v32(idx_base, 3);
                 let ds_wr = self.ds_write_op(16);
                 self.wait_all_pending_ds();
-                self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
+                self.emit_lds_vaddr_v3(vi);
                 if total_off > 0 {
                     self.line(format!(
                         "{ds_wr} v3, v[{}:{}] offset:{total_off}",
