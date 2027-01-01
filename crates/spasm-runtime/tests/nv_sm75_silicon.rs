@@ -1387,3 +1387,56 @@ fn nv_sm75_opt_addressing_bmsk_ulea_and_reuse() {
     }
     assert_eq!(got_ulea[0], 0x0000_000A_0000_0020, "ULEA + ULEA.HI.X mismatch");
 }
+
+#[test]
+#[ignore = "requires NVIDIA Turing (sm_75) GPU with /dev/nvidiactl"]
+fn nv_sm75_spcl_svload4_svstore4() {
+    let (_ctx, dev) = open_nvidia_sm75();
+    let mut comp_q = dev.create_queue_kind(QueueKind::Compute).unwrap();
+
+    // Verify SPCL `svstore4_at` (`STS.128`) + `svload4_at` (`LDS.128`) with constant
+    // index-offset folding on real TU116M silicon.
+    let spcl = r#"
+kernel test_sv4(out_p: ptr<u32>) {
+    shared sm: [u32; 128];
+    let l = lane_id();
+    let idx = l << splat(2);
+    svstore4_at(sm, idx, l * splat(10) + splat(1), l * splat(10) + splat(2), l * splat(10) + splat(3), l * splat(10) + splat(4));
+    barrier();
+    let rev = (splat(31) - l) << splat(2);
+    let (a, b, c, d) = svload4_at(sm, rev);
+    let (e, f, g, h) = svload4_at(sm, ((l & splat(15)) << splat(2)) + splat(64));
+    vstore(out_p, a + b * splat(10) + c * splat(100) + d * splat(1000) + e + f + g + h);
+}
+"#;
+    let sass = spasm_lang::compile_to_spasm(spcl, Arch::NvTuringSm75, &[]).unwrap();
+    assert!(sass.contains("STS.128"), "expected STS.128 in:\n{sass}");
+    assert!(sass.contains("LDS.128"), "expected LDS.128 in:\n{sass}");
+    let bc = assemble(&sass, Some(Arch::NvTuringSm75)).unwrap();
+    let kern = dev.load_kernel(&bc).unwrap();
+
+    let b_out = dev.alloc_buffer_ex(32 * 4, MemKind::HostCoherent).unwrap();
+    b_out.memset(0, 0, 32 * 4).unwrap();
+    let mut args = [0u8; 8];
+    args[0..8].copy_from_slice(&b_out.gpu_va().to_le_bytes());
+
+    comp_q
+        .dispatch_sync(&kern, [1, 1, 1], [32, 1, 1], Some(&args), 5_000)
+        .unwrap();
+
+    let got: Vec<u32> = download_vec(&b_out, 32);
+    for l in 0..32u32 {
+        let rev = 31 - l;
+        let a = rev * 10 + 1;
+        let b = rev * 10 + 2;
+        let c = rev * 10 + 3;
+        let d = rev * 10 + 4;
+        let r2 = (l & 15) + 16;
+        let e = r2 * 10 + 1;
+        let f = r2 * 10 + 2;
+        let g = r2 * 10 + 3;
+        let h = r2 * 10 + 4;
+        let exp = a + b * 10 + c * 100 + d * 1000 + e + f + g + h;
+        assert_eq!(got[l as usize], exp, "svload4_at/svstore4_at mismatch at lane {l}");
+    }
+}

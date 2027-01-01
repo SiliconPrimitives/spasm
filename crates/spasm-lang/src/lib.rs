@@ -833,4 +833,38 @@ mod tests {
             assert!(!bc.is_empty());
         }
     }
+
+    #[test]
+    fn svload4_svstore4_all_targets() {
+        let src = r#"
+            kernel test_sv4(out_p: ptr<f32>) {
+                shared sm: [f32; 256];
+                let l = lane_id();
+                let idx = l << splat(2);
+                let lf = l as vec<f32>;
+                svstore4_at(sm, idx, lf, lf + splat(1.0), lf + splat(2.0), lf + splat(3.0));
+                barrier();
+                let (a, b, c, d) = svload4_at(sm, ((l & splat(15)) << splat(2)) + splat(64));
+                vstore(out_p, (a + b) + (c + d));
+            }
+        "#;
+        let nv = compile_to_spasm(src, Arch::NvTuringSm75, &[]).unwrap();
+        assert!(nv.contains("STS.128"), "expected STS.128 in:\n{nv}");
+        assert!(nv.contains("LDS.128"), "expected LDS.128 in:\n{nv}");
+        let rdna = compile_to_spasm(src, Arch::Rdna35Gfx1150, &[]).unwrap();
+        assert!(rdna.contains("ds_store_b128"), "expected ds_store_b128 in:\n{rdna}");
+        assert!(rdna.contains("ds_load_b128"), "expected ds_load_b128 in:\n{rdna}");
+
+        for arch in [
+            Arch::Rdna35Gfx1150,
+            Arch::Rdna4Gfx1201,
+            Arch::X86_64Avx512,
+            Arch::X86_64Avx2,
+            Arch::NvTuringSm75,
+        ] {
+            let bc = compile_to_bytecode(src, arch, &[])
+                .unwrap_or_else(|e| panic!("failed svload4/svstore4 arch={}: {e}", arch.model()));
+            assert!(!bc.is_empty());
+        }
+    }
 }

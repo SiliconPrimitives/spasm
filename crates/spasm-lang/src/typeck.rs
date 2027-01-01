@@ -73,6 +73,8 @@ fn is_builtin_fn(name: &str) -> bool {
             | "svstore"
             | "svload_at"
             | "svstore_at"
+            | "svload4_at"
+            | "svstore4_at"
             | "svatomic_add"
             | "splat"
             | "mul_wide"
@@ -1399,6 +1401,56 @@ impl<'a> CheckCtx<'a> {
                     Type::Scalar(ScalarType::U32),
                 ))
             }
+            "svstore4_at" => {
+                expect_n(6)?;
+                let ExprKind::Ident(ref bname) = args[0].kind else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`svstore4_at` 1st argument must be a `shared` array name",
+                    ));
+                };
+                let Some(&elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
+                };
+                if !matches!(elem, ScalarType::F32 | ScalarType::U32 | ScalarType::I32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svstore4_at` expects shared<f32/u32/i32>, got 'shared<{elem}>'"),
+                    ));
+                }
+                let (idx_e, idx_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                if !matches!(idx_ty, Type::Vec(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svstore4_at` index must be vec<u32>/vec<i32>, got '{idx_ty}'"),
+                    ));
+                }
+                let mut out_args = vec![args[0].clone(), idx_e];
+                for i in 2..6 {
+                    let (ve, vt) =
+                        self.check_and_inline_expr(&args[i], Some(Type::Vec(elem)))?;
+                    if vt != Type::Vec(elem) {
+                        return Err(LangError::new(
+                            sp.line,
+                            sp.col,
+                            format!(
+                                "`svstore4_at` value arg {} mismatch: expected 'vec<{elem}>', got '{vt}'",
+                                i - 1
+                            ),
+                        ));
+                    }
+                    out_args.push(ve);
+                }
+                Ok((make_call(out_args), Type::Scalar(ScalarType::U32)))
+            }
             "svload" => {
                 expect_n(2)?;
                 let ExprKind::Ident(ref bname) = args[0].kind else {
@@ -2411,10 +2463,50 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok((make_call(vec![a0, a1, a2, a3]), elem))
             }
+            "svload4_at" => {
+                if args.len() != 2 {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svload4_at` expects 2 arguments, got {}", args.len()),
+                    ));
+                }
+                let ExprKind::Ident(ref bname) = args[0].kind else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        "`svload4_at` 1st argument must be a `shared` array name",
+                    ));
+                };
+                let Some(&elem) = self.shared_map.get(bname) else {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("unknown `shared` array '{bname}'"),
+                    ));
+                };
+                if !matches!(elem, ScalarType::F32 | ScalarType::U32 | ScalarType::I32) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svload4_at` expects shared<f32/u32/i32>, got 'shared<{elem}>'"),
+                    ));
+                }
+                let (idx_e, idx_ty) =
+                    self.check_and_inline_expr(&args[1], Some(Type::Vec(ScalarType::U32)))?;
+                if !matches!(idx_ty, Type::Vec(ScalarType::U32 | ScalarType::I32)) {
+                    return Err(LangError::new(
+                        sp.line,
+                        sp.col,
+                        format!("`svload4_at` index must be vec<u32>/vec<i32>, got '{idx_ty}'"),
+                    ));
+                }
+                Ok((make_call(vec![args[0].clone(), idx_e]), elem))
+            }
             _ => Err(LangError::new(
                 sp.line,
                 sp.col,
-                format!("4-tuple `let` does not support `{name}` (use `vload4`, `vload4_masked`, or `vgather4_masked`)"),
+                format!("4-tuple `let` does not support `{name}` (use `vload4`, `vload4_masked`, `vgather4_masked`, or `svload4_at`)"),
             )),
         }
     }

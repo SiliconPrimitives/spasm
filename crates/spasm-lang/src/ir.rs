@@ -337,6 +337,15 @@ pub enum IrOp {
         idx: ValueId,
         val: ValueId,
     },
+    SVLoad4At {
+        buf: u32,
+        idx: ValueId,
+    },
+    SVStore4At {
+        buf: u32,
+        idx: ValueId,
+        vals: [ValueId; 4],
+    },
     SVAtomicAdd {
         buf: u32,
         idx: ValueId,
@@ -415,6 +424,7 @@ impl IrOp {
                 | Self::SStore { .. }
                 | Self::SVStore { .. }
                 | Self::SVStoreAt { .. }
+                | Self::SVStore4At { .. }
                 | Self::SVAtomicAdd { .. }
                 | Self::Barrier
                 | Self::InlineAsm { .. }
@@ -435,6 +445,7 @@ impl IrOp {
                 | Self::SLoad { .. }
                 | Self::SVLoad { .. }
                 | Self::SVLoadAt { .. }
+                | Self::SVLoad4At { .. }
         )
     }
 
@@ -469,7 +480,8 @@ impl IrOp {
             | Self::Extract { src: a, .. }
             | Self::SLoad { idx: a, .. }
             | Self::SVLoad { idx: a, .. }
-            | Self::SVLoadAt { idx: a, .. } => f(a),
+            | Self::SVLoadAt { idx: a, .. }
+            | Self::SVLoad4At { idx: a, .. } => f(a),
             Self::Binary { lhs: a, rhs: b, .. }
             | Self::PtrAdd { base: a, idx: b, .. }
             | Self::ByteOffset { base: a, off: b }
@@ -517,6 +529,12 @@ impl IrOp {
             }
             Self::VStore4 { ptr, vals, .. } => {
                 f(ptr);
+                for v in vals {
+                    f(v);
+                }
+            }
+            Self::SVStore4At { idx, vals, .. } => {
+                f(idx);
                 for v in vals {
                     f(v);
                 }
@@ -578,7 +596,8 @@ impl IrOp {
             | Self::Extract { src: a, .. }
             | Self::SLoad { idx: a, .. }
             | Self::SVLoad { idx: a, .. }
-            | Self::SVLoadAt { idx: a, .. } => *a = f(*a),
+            | Self::SVLoadAt { idx: a, .. }
+            | Self::SVLoad4At { idx: a, .. } => *a = f(*a),
             Self::Binary { lhs: a, rhs: b, .. }
             | Self::PtrAdd { base: a, idx: b, .. }
             | Self::ByteOffset { base: a, off: b }
@@ -626,6 +645,12 @@ impl IrOp {
             }
             Self::VStore4 { ptr, vals, .. } => {
                 *ptr = f(*ptr);
+                for v in vals.iter_mut() {
+                    *v = f(*v);
+                }
+            }
+            Self::SVStore4At { idx, vals, .. } => {
+                *idx = f(*idx);
                 for v in vals.iter_mut() {
                     *v = f(*v);
                 }
@@ -1749,9 +1774,16 @@ impl<'a> IrBuilder<'a> {
             return Err(LangError::new(
                 expr.span.line,
                 expr.span.col,
-                "expected vload4 / vload4_masked / vgather4_masked",
+                "expected vload4 / vload4_masked / vgather4_masked / svload4_at",
             ));
         };
+        if name == "svload4_at" {
+            let (buf, elem) = self.shared_buf_id(&args[0])?;
+            let (idx, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
+            let q_ty = IrType::Quad(elem);
+            let v = self.emit_val(q_ty, IrOp::SVLoad4At { buf, idx }, expr.span);
+            return Ok((v, q_ty));
+        }
         let (ptr, IrType::Ptr(elem)) = self.lower_expr(&args[0], None)? else {
             unreachable!()
         };
@@ -2062,6 +2094,23 @@ impl<'a> IrBuilder<'a> {
                 let (idx, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
                 let (val, _) = self.lower_expr(&args[2], Some(IrType::Vec(elem)))?;
                 self.emit_void(IrOp::SVStoreAt { buf, idx, val }, sp);
+                Ok(dummy_void(self))
+            }
+            "svstore4_at" => {
+                let (buf, elem) = self.shared_buf_id(&args[0])?;
+                let (idx, _) = self.lower_expr(&args[1], Some(IrType::Vec(ScalarType::U32)))?;
+                let (v0, _) = self.lower_expr(&args[2], Some(IrType::Vec(elem)))?;
+                let (v1, _) = self.lower_expr(&args[3], Some(IrType::Vec(elem)))?;
+                let (v2, _) = self.lower_expr(&args[4], Some(IrType::Vec(elem)))?;
+                let (v3, _) = self.lower_expr(&args[5], Some(IrType::Vec(elem)))?;
+                self.emit_void(
+                    IrOp::SVStore4At {
+                        buf,
+                        idx,
+                        vals: [v0, v1, v2, v3],
+                    },
+                    sp,
+                );
                 Ok(dummy_void(self))
             }
             "svatomic_add" => {

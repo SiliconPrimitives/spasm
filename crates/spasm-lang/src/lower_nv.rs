@@ -388,12 +388,18 @@ fn analyze_nv_folds(
         for &iid in &b.insts {
             let inst = &m.insts[iid.0 as usize];
             match &inst.op {
-                IrOp::SVLoadAt { idx, .. } => {
+                IrOp::SVLoadAt { idx, .. } | IrOp::SVLoad4At { idx, .. } => {
                     used_as_smem_idx[idx.0 as usize] = true;
                 }
                 IrOp::SVStoreAt { idx, val, .. } => {
                     used_as_smem_idx[idx.0 as usize] = true;
                     smem_idx_only[val.0 as usize] = false;
+                }
+                IrOp::SVStore4At { idx, vals, .. } => {
+                    used_as_smem_idx[idx.0 as usize] = true;
+                    for &v in vals {
+                        smem_idx_only[v.0 as usize] = false;
+                    }
                 }
                 other => {
                     other.for_each_operand(|opv| {
@@ -2642,6 +2648,39 @@ impl<'a> NvEmitter<'a> {
                     "STS {}, {}",
                     Self::fmt_smem_x4(None, Some(ri), base_off as u32),
                     Self::fmt_reg(rv)
+                ));
+            }
+
+            IrOp::SVLoad4At { buf, idx } => {
+                let dst = res.unwrap();
+                let mut base_off = self.m.shared_bufs[buf as usize].byte_offset as i32;
+                let real_idx = if let Some(&(b, disp)) = self.folds.folded_smem_idx.get(&idx) {
+                    base_off += disp;
+                    b
+                } else {
+                    idx
+                };
+                let ri = self.get_r32(real_idx, 1);
+                let base_q = self.dst_quad(dst);
+                self.line(format!(
+                    "LDS.128 R{base_q}, {}",
+                    Self::fmt_smem_x4(None, Some(ri), base_off as u32)
+                ));
+            }
+
+            IrOp::SVStore4At { buf, idx, vals } => {
+                let mut base_off = self.m.shared_bufs[buf as usize].byte_offset as i32;
+                let real_idx = if let Some(&(b, disp)) = self.folds.folded_smem_idx.get(&idx) {
+                    base_off += disp;
+                    b
+                } else {
+                    idx
+                };
+                let ri = self.get_r32(real_idx, 1);
+                let base_q = self.pack_quad_vals(vals);
+                self.line(format!(
+                    "STS.128 {}, R{base_q}",
+                    Self::fmt_smem_x4(None, Some(ri), base_off as u32)
                 ));
             }
 

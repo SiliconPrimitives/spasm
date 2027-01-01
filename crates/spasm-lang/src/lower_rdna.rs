@@ -3032,6 +3032,47 @@ impl<'a> RdnaIrLower<'a> {
                 }
             }
 
+            IrOp::SVLoad4At { buf, idx } => {
+                let dst = res.unwrap();
+                let base_off = self.m.shared_bufs[buf as usize].byte_offset;
+                let vi = self.get_v32(idx, 3);
+                let base_v = self.dst_quad(dst);
+                self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
+                if base_off > 0 {
+                    self.line(format!(
+                        "ds_load_b128 v[{}:{}], v3 offset:{base_off}",
+                        base_v,
+                        base_v + 3
+                    ));
+                } else {
+                    self.line(format!("ds_load_b128 v[{}:{}], v3", base_v, base_v + 3));
+                }
+                for k in 0..4u8 {
+                    self.mark_pending_ds(base_v + k);
+                }
+            }
+
+            IrOp::SVStore4At { buf, idx, vals } => {
+                let base_off = self.m.shared_bufs[buf as usize].byte_offset;
+                let base_v = self.pack_quad_vals(vals);
+                let vi = self.get_v32(idx, 3);
+                self.wait_all_pending_ds();
+                self.line(format!("v_lshlrev_b32 v3, 2, v{vi}"));
+                if base_off > 0 {
+                    self.line(format!(
+                        "ds_store_b128 v3, v[{}:{}] offset:{base_off}",
+                        base_v,
+                        base_v + 3
+                    ));
+                } else {
+                    self.line(format!(
+                        "ds_store_b128 v3, v[{}:{}]",
+                        base_v,
+                        base_v + 3
+                    ));
+                }
+            }
+
             IrOp::SVAtomicAdd {
                 buf,
                 idx,

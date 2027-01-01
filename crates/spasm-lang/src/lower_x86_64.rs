@@ -2656,7 +2656,8 @@ impl<'a> X86IrEmit<'a> {
                 match self.m.insts[siid.0 as usize].op {
                     IrOp::VLoad4 { .. }
                     | IrOp::VLoad4Masked { .. }
-                    | IrOp::VGather4Masked { .. } => {
+                    | IrOp::VGather4Masked { .. }
+                    | IrOp::SVLoad4At { .. } => {
                         let bufs = [SLOT_VEC4_0, SLOT_VEC4_1, SLOT_VEC4_2, SLOT_VEC4_3];
                         let slot = bufs[idx as usize];
                         let dv = self.dst_vec_reg(dst, 0);
@@ -2798,6 +2799,60 @@ impl<'a> X86IrEmit<'a> {
                 self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
                 self.line(format!("mov eax, [rbp - {SLOT_GATHER_VAL} + rcx*4]"));
                 self.line(format!("mov [rbp - {buf_rbp_off} + rdx*4], eax"));
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl}"));
+            }
+            IrOp::SVLoad4At { buf, idx } => {
+                let sh = &self.m.shared_bufs[buf as usize];
+                let buf_rbp_off = self.lds_base_off - sh.byte_offset;
+                let iv = self.get_vec_reg(idx, 0);
+                let ri = self.vreg(iv);
+                let mov_int = self.vmov_int();
+                self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ri}"));
+                let lbl = self.new_label("svld4");
+                let w = self.width();
+                self.line("xor ecx, ecx");
+                self.raw(format!("{lbl}:"));
+                self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                self.line(format!("mov eax, [rbp - {buf_rbp_off} + rdx*4]"));
+                self.line(format!("mov [rbp - {SLOT_VEC4_0} + rcx*4], eax"));
+                self.line(format!("mov eax, [rbp - {buf_rbp_off} + rdx*4 + 4]"));
+                self.line(format!("mov [rbp - {SLOT_VEC4_1} + rcx*4], eax"));
+                self.line(format!("mov eax, [rbp - {buf_rbp_off} + rdx*4 + 8]"));
+                self.line(format!("mov [rbp - {SLOT_VEC4_2} + rcx*4], eax"));
+                self.line(format!("mov eax, [rbp - {buf_rbp_off} + rdx*4 + 12]"));
+                self.line(format!("mov [rbp - {SLOT_VEC4_3} + rcx*4], eax"));
+                self.line("inc ecx");
+                self.line(format!("cmp ecx, {w}"));
+                self.line(format!("jl {lbl}"));
+            }
+            IrOp::SVStore4At { buf, idx, vals } => {
+                let sh = &self.m.shared_bufs[buf as usize];
+                let buf_rbp_off = self.lds_base_off - sh.byte_offset;
+                let iv = self.get_vec_reg(idx, 0);
+                let ri = self.vreg(iv);
+                let mov_int = self.vmov_int();
+                self.line(format!("{mov_int} [rbp - {SLOT_GATHER_OFF}], {ri}"));
+                let slots = [SLOT_VEC4_0, SLOT_VEC4_1, SLOT_VEC4_2, SLOT_VEC4_3];
+                for (k, &v) in vals.iter().enumerate() {
+                    let vv = self.get_vec_reg(v, 1);
+                    let rv = self.vreg(vv);
+                    self.line(format!("vmovups [rbp - {}], {rv}", slots[k]));
+                }
+                let lbl = self.new_label("svst4");
+                let w = self.width();
+                self.line("xor ecx, ecx");
+                self.raw(format!("{lbl}:"));
+                self.line(format!("mov edx, [rbp - {SLOT_GATHER_OFF} + rcx*4]"));
+                self.line(format!("mov eax, [rbp - {SLOT_VEC4_0} + rcx*4]"));
+                self.line(format!("mov [rbp - {buf_rbp_off} + rdx*4], eax"));
+                self.line(format!("mov eax, [rbp - {SLOT_VEC4_1} + rcx*4]"));
+                self.line(format!("mov [rbp - {buf_rbp_off} + rdx*4 + 4], eax"));
+                self.line(format!("mov eax, [rbp - {SLOT_VEC4_2} + rcx*4]"));
+                self.line(format!("mov [rbp - {buf_rbp_off} + rdx*4 + 8], eax"));
+                self.line(format!("mov eax, [rbp - {SLOT_VEC4_3} + rcx*4]"));
+                self.line(format!("mov [rbp - {buf_rbp_off} + rdx*4 + 12], eax"));
                 self.line("inc ecx");
                 self.line(format!("cmp ecx, {w}"));
                 self.line(format!("jl {lbl}"));
