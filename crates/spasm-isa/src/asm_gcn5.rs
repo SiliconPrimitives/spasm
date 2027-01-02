@@ -32,6 +32,52 @@ fn track_src_regs(max_v: &mut u16, max_s: &mut u16, src: Src, cnt: u8) {
     }
 }
 
+/// AMD GCN 5 (GFX9) VALU instructions share a single scalar constant bus:
+/// at most one unique SGPR/special scalar or 32-bit literal may be read per instruction
+/// (including implicit `vcc` reads on VOP2 carry/cndmask ops and mandatory literals).
+fn check_gcn5_const_bus(
+    mnem: &str,
+    srcs: &[Src],
+    has_implicit_vcc_read: bool,
+    has_mand_lit: bool,
+) -> Result<(), String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BusUser {
+        Scalar(u8),
+        Literal(u32),
+    }
+    let mut user: Option<BusUser> = if has_implicit_vcc_read {
+        Some(BusUser::Scalar(GFX9_SGPR_VCC_LO))
+    } else {
+        None
+    };
+    let mut claim = |u: BusUser| -> Result<(), String> {
+        if let Some(prev) = user {
+            if prev != u {
+                return Err(format!(
+                    "GFX9 constant bus violation in '{mnem}': VALU can read at most 1 unique SGPR/special/literal"
+                ));
+            }
+        } else {
+            user = Some(u);
+        }
+        Ok(())
+    };
+    for &s in srcs {
+        match s {
+            Src::Scalar(r) => claim(BusUser::Scalar(r))?,
+            Src::Literal(v) => claim(BusUser::Literal(v))?,
+            _ => {}
+        }
+    }
+    if has_mand_lit && matches!(user, Some(BusUser::Scalar(_))) {
+        return Err(format!(
+            "GFX9 constant bus violation in '{mnem}': cannot combine SGPR with 32-bit literal"
+        ));
+    }
+    Ok(())
+}
+
 /// Parse a GFX9 scalar destination or register range (with GFX9 `m0 = 0x7C`, `s0..s101`).
 fn parse_gfx9_scalar_range(tok: &str) -> Result<(u8, u8), String> {
     let t = tok.trim().to_ascii_lowercase();
@@ -612,6 +658,9 @@ fn try_encode_gcn5(
             if oi != ops.len() {
                 return Err(format!("VOP2 trailing operands (consumed {oi}/{})", ops.len()));
             }
+            let has_vcc_read = (0..(desc.n_ops as usize))
+                .any(|si| desc.ops[si].role == OpRole::Vcc && !desc.ops[si].is_out);
+            check_gcn5_const_bus(desc.mnemonic, &[src0], has_vcc_read, mand_lit.is_some())?;
             let dpp = if let Src::Vgpr(v0) = src0 {
                 parse_dpp_mods(mods, v0)?
             } else {
@@ -709,6 +758,11 @@ fn try_encode_gcn5(
                     _ => {}
                 }
             }
+            let srcs = match src2 {
+                Some(s2) => [src0, src1, s2],
+                None => [src0, src1, Src::InlineInt(0)],
+            };
+            check_gcn5_const_bus(desc.mnemonic, &srcs, false, false)?;
             let enc = if desc.fmt == EncFmt::Vop3Sdst {
                 encode_full::enc_vop3_sdst(desc.opcode, vdst, sdst, src0, src1, src2, vmods, DppExt::None)
             } else {
@@ -778,6 +832,11 @@ fn try_encode_gcn5(
                     _ => {}
                 }
             }
+            let srcs = match src2 {
+                Some(s2) => [src0, src1, s2],
+                None => [src0, src1, Src::InlineInt(0)],
+            };
+            check_gcn5_const_bus(desc.mnemonic, &srcs, false, false)?;
             let enc = encode_full::enc_vop3p(desc.opcode, vdst, src0, src1, src2, pmods, DppExt::None)
                 .map_err(|e| e.to_string())?;
             Ok(EmitResult::Inst(enc, max_v, max_s))

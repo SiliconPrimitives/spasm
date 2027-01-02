@@ -3372,11 +3372,11 @@ impl<'a> RdnaIrLower<'a> {
                 };
                 // Compute 64-bit lane addresses into v[4:5] BEFORE touching dst v{d}
                 if self.is_gcn5() {
+                    // GFX9 has a single VALU scalar constant bus: `v_addc_co_u32` reads `vcc`
+                    // as carry-in, so `s{p+1}` cannot also be read directly as src0.
+                    self.line(format!("v_mov_b32 v5, s{}", p + 1));
                     self.line(format!("v_add_co_u32 v4, vcc, s{p}, v{vlo}"));
-                    self.line(format!(
-                        "v_addc_co_u32 v5, vcc, s{}, v{vhi}, vcc",
-                        p + 1
-                    ));
+                    self.line(format!("v_addc_co_u32 v5, vcc, v5, v{vhi}, vcc"));
                 } else {
                     self.line(format!("v_add_co_u32 v4, vcc_lo, s{p}, v{vlo}"));
                     self.line(format!(
@@ -3524,11 +3524,11 @@ impl<'a> RdnaIrLower<'a> {
                 };
                 let sv = self.emit_narrow_half_vec(vv, elem, 7);
                 if self.is_gcn5() {
+                    // GFX9 has a single VALU scalar constant bus: `v_addc_co_u32` reads `vcc`
+                    // as carry-in, so `s{p+1}` cannot also be read directly as src0.
+                    self.line(format!("v_mov_b32 v5, s{}", p + 1));
                     self.line(format!("v_add_co_u32 v4, vcc, s{p}, v{vlo}"));
-                    self.line(format!(
-                        "v_addc_co_u32 v5, vcc, s{}, v{vhi}, vcc",
-                        p + 1
-                    ));
+                    self.line(format!("v_addc_co_u32 v5, vcc, v5, v{vhi}, vcc"));
                 } else {
                     self.line(format!("v_add_co_u32 v4, vcc_lo, s{p}, v{vlo}"));
                     self.line(format!(

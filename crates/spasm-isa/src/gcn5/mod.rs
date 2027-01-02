@@ -221,8 +221,9 @@ mod tests {
             s_bcnt1_i32_b64 s11, s[8:9]
             s_mov_b64 exec, s[2:3]
             v_add_u32 v1, s10, v0
+            v_mov_b32 v5, s5
             v_add_co_u32 v4, vcc, s4, v0
-            v_addc_co_u32 v5, vcc, s5, v1, vcc
+            v_addc_co_u32 v5, vcc, v5, v1, vcc
             v_cmp_lt_u32_e64 s[12:13], v0, 32
             v_cndmask_b32_e64 v2, v0, v1, s[12:13]
             v_mbcnt_lo_u32_b32 v3, s12, 0
@@ -267,5 +268,17 @@ mod tests {
             .unwrap_or_else(|e| panic!("reassemble failed: {e}\n--- dis ---\n{dis}"));
         let l2 = lower_detailed(&bc2).expect("lower roundtrip");
         assert_eq!(l1.words, l2.words, "roundtrip binary mismatch!\n--- dis ---\n{dis}");
+    }
+
+    #[test]
+    fn gcn5_rejects_constant_bus_violations() {
+        // VOP2 carry-in reads implicit `vcc`, so `s5` cannot also use the single scalar bus.
+        assert!(assemble(".arch gfx90c\nv_addc_co_u32 v5, vcc, s5, v1, vcc\n", Some(Arch::Gcn5Gfx90c)).is_err());
+        // VOP3 cannot read two distinct SGPRs.
+        assert!(assemble(".arch gfx90c\nv_fma_f32 v0, s4, s5, v1\n", Some(Arch::Gcn5Gfx90c)).is_err());
+        // Same SGPR twice is legal on GFX9.
+        assert!(assemble(".arch gfx90c\nv_fma_f32 v0, s4, s4, v1\n", Some(Arch::Gcn5Gfx90c)).is_ok());
+        // VOP2 carry-in with VGPR + inline constant is legal.
+        assert!(assemble(".arch gfx90c\nv_addc_co_u32 v5, vcc, 0, v1, vcc\n", Some(Arch::Gcn5Gfx90c)).is_ok());
     }
 }
